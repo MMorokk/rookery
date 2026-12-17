@@ -1,4 +1,4 @@
-{ pkgs ? import <nixpkgs> { } }:
+{ pkgs ? import <nixpkgs> { config.allowUnfree = true; } }:
 
 pkgs.mkShell {
   name = "rookery-dev";
@@ -21,6 +21,14 @@ pkgs.mkShell {
     python3
     git
     tmux
+
+    # Native agent CLIs driven by the provider adapters (antigravity-cli is unfree)
+    codex
+    antigravity-cli # provides `agy`
+    gemini-cli
+    qwen-code
+    opencode
+    ollama
   ];
 
   # Keep parallel builds within this machine's memory budget.
