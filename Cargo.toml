@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "tests/fake-drivers",
     "crates/rookery-cli",
     "crates/rookery-core",
     "crates/rookery-store",

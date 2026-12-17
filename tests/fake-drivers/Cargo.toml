@@ -1,0 +1,17 @@
+[package]
+name = "rookery-fake-drivers"
+version.workspace = true
+edition.workspace = true
+publish = false
+[lints]
+workspace = true
+[dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+rookery-adapters.workspace = true
+rookery-core.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["process", "macros", "rt", "sync", "net", "io-util", "time"] }
+tempfile.workspace = true
+futures.workspace = true
