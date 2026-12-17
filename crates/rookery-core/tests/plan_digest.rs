@@ -75,8 +75,11 @@ fn digest() -> ContentDigest {
 /// Golden value: if this changes, every stored approval is invalidated.
 /// Bump `PLAN_DIGEST_SCHEMA` deliberately instead of editing this constant.
 /// Cross-checked with an independent Python canonical-JSON implementation
-/// (`json.dumps(sort_keys=True, separators=(",", ":"))`).
-const GOLDEN: &str = "sha256:1926bf9c4275700db48cac84427e8ad721c2dbcab6c508e4f038e9b3959604e6";
+/// (`json.dumps(sort_keys=True, separators=(",", ":"))` after dropping
+/// null/empty object members).
+/// Re-baselined in Task 1 fix round 1 (absent ≡ null/empty canonical form)
+/// before any revision was persisted; cross-checked the same way.
+const GOLDEN: &str = "sha256:58a9b0e45674acdcac28b88460cb710b21f3d8241af68e0a7b4890f1222b9e19";
 
 #[test]
 fn digest_matches_golden_value() {
@@ -194,4 +197,57 @@ fn tampering_is_detected() {
     );
     rev.content.tasks[0].risk = RiskLevel::Critical;
     assert!(!rev.verify_digest());
+}
+
+/// Review M2: adding an optional/collection field to a digested type (an
+/// additive contract change) must not change existing digests, and records
+/// written before `digest_schema` existed must still verify.
+#[test]
+fn additive_fields_do_not_change_existing_digests() {
+    let rev = PlanRevision::new(
+        plan_id(),
+        RevisionNumber::FIRST,
+        basis(),
+        content(),
+        Actor::Daemon,
+        Timestamp::from_unix_millis(0).unwrap(),
+    );
+    // Simulate a future schema: content and basis gain an `Option` field
+    // (serialized as null), a `Vec` field and a nested struct of defaults.
+    let mut v = serde_json::to_value(&rev).unwrap();
+    for part in ["content", "basis"] {
+        let obj = v[part].as_object_mut().unwrap();
+        obj.insert("future_note".into(), serde_json::Value::Null);
+        obj.insert("future_tags".into(), serde_json::json!([]));
+        obj.insert(
+            "future_meta".into(),
+            serde_json::json!({"x": null, "y": []}),
+        );
+    }
+    let digest_input = |v: &serde_json::Value| {
+        serde_json::json!({
+            "schema": 1,
+            "plan_id": v["plan_id"],
+            "revision": v["revision"],
+            "basis": v["basis"],
+            "content": v["content"],
+        })
+    };
+    assert_eq!(
+        ContentDigest::of_canonical(&digest_input(&v)).unwrap(),
+        rev.digest,
+        "added null/empty fields must not change the digest"
+    );
+
+    // A record stored before `digest_schema` existed still verifies.
+    let mut old = serde_json::to_value(&rev).unwrap();
+    old.as_object_mut().unwrap().remove("digest_schema");
+    let back: PlanRevision = serde_json::from_value(old).unwrap();
+    assert_eq!(back.digest_schema, 1);
+    assert!(back.verify_digest());
+
+    // An unknown digest schema never verifies.
+    let mut future = rev.clone();
+    future.digest_schema = 99;
+    assert!(!future.verify_digest());
 }

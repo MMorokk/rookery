@@ -238,6 +238,15 @@ impl MachineConfig {
         Ok(cfg)
     }
 
+    /// Machine-wide inference pool limits: each local model's `max_concurrent`.
+    /// Use as `BudgetLimits::inference_pools`.
+    pub fn inference_pool_limits(&self) -> BTreeMap<LocalModelRef, u32> {
+        self.local_models
+            .iter()
+            .map(|(k, lm)| (k.clone(), lm.max_concurrent))
+            .collect()
+    }
+
     /// Provider of a route (via its profile binding).
     pub fn route_provider(&self, route: &RouteId) -> Option<ProviderKind> {
         let r = self.model_routes.get(route)?;
@@ -296,6 +305,7 @@ impl MachineConfig {
             measured: None,
             verification,
             allowed_projects: r.allowed_projects.clone(),
+            local_inference_only: self.route_is_local(id),
         })
     }
 
@@ -546,10 +556,30 @@ impl MachineConfig {
                         ),
                     ))
                 }
+                Some(_) if p.data_policy == DataPolicy::LocalOnly && !self.profile_is_local(prof) => {
+                    issues.push(ConfigIssue::new(
+                        format!("{path}.allowed_profiles"),
+                        format!(
+                            "local-only project cannot allow profile `{prof}`: its local model is not \
+                             defined with `local_inference_only = true`"
+                        ),
+                    ))
+                }
                 Some(_) => {}
             }
         }
         for route in &p.allowed_routes {
+            if p.data_policy == DataPolicy::LocalOnly
+                && self.model_routes.contains_key(route)
+                && !self.route_is_local(route)
+            {
+                issues.push(ConfigIssue::new(
+                    format!("{path}.allowed_routes"),
+                    format!(
+                        "local-only project cannot allow route `{route}`: it does not keep inference local"
+                    ),
+                ));
+            }
             match self.model_routes.get(route) {
                 None => issues.push(ConfigIssue::new(
                     format!("{path}.allowed_routes"),

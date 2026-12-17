@@ -21,7 +21,7 @@ Status: accepted contract (Task 1). DTOs: `rookery_core::api::worker`
 | MCP tool | Method & path | Request → Response | Authorization |
 | --- | --- | --- | --- |
 | `list_peers()` | `GET /worker/v1/peers` | → `PeerList` | same run only |
-| `send_message(to, task_id, body, correlation_id)` | `POST /worker/v1/messages` | `SendMessageRequest` → `SendMessageResponse` (`pending`; never "read") | recipient in same run; data policy |
+| `send_message(to, task_id, body, correlation_id, kind, idempotency_key)` | `POST /worker/v1/messages` | `SendMessageRequest` → `SendMessageResponse` (`pending`; never "read") | recipient in same run; data policy |
 | `check_messages(after_sequence)` | `GET /worker/v1/messages?after_sequence=&limit=` | → `CheckMessagesResponse` | own inbox; marks returned messages `delivered` |
 | `ack_message(message_id)` | `POST /worker/v1/messages/{message_id}/ack` | → `AckMessageResponse` | recipient only (409 otherwise) |
 | `task_status(task_id)` | `GET /worker/v1/tasks/{task_id}` | → `TaskStatusResponse` | tasks of the run |
@@ -42,7 +42,22 @@ Plan approval, scope approval and approval resolution are **not** available
 here; they exist only on the operator API.
 
 ## Message semantics
-At-least-once with deduplication on `(run_id, idempotency_key)`; states
-`pending → delivered → acked` (`delivered → pending` on redelivery,
-`failed` after bounded retries). Bodies ≤ 64 KiB. Delivery to harnesses that
-cannot accept mid-turn input is queued and injected between turns.
+At-least-once. States `pending → delivered → acked` (`delivered → pending`
+on redelivery, `failed` after bounded retries).
+
+- **Deduplication** is on `(run_id, sender, idempotency_key)`, where `sender`
+  is the authenticated caller. Keys of different senders never collide. A
+  retry with the same key and identical recipient/task/correlation/kind/body
+  returns the original `message_id`; the same key with different content is
+  `409 conflict`.
+- **Kinds:** `SendMessageRequest.kind` is a `PeerMessageKind`
+  (`direct` | `question` | `answer`). `operator` and `system` are not
+  representable on this API and are rejected as `400 validation` by
+  deserialization; only the operator API and the daemon create them.
+- **Cursor and redelivery:** `check_messages` returns unacked messages with
+  `sequence > after_sequence`. A requeued message (`delivered → pending`) is
+  given a fresh, higher per-recipient sequence, so it always reappears after
+  the worker's cursor. Its `message_id` is unchanged; workers dedupe on it.
+
+Bodies ≤ 64 KiB. Delivery to harnesses that cannot accept mid-turn input is
+queued and injected between turns.

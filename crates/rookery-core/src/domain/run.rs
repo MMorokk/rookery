@@ -63,7 +63,7 @@ impl StateMachine for RunState {
                     Paused,
                     Running | Planning | Stopping | Interrupted | Canceled | Failed
                 )
-                | (Stopping, Canceled | Failed)
+                | (Stopping, Canceled | Failed | Interrupted)
                 | (
                     Interrupted,
                     Running | Planning | Paused | Stopping | Canceled | Failed
@@ -120,6 +120,10 @@ mod tests {
         assert!(Paused.can_transition_to(&Running));
         assert!(Interrupted.can_transition_to(&Running));
         assert!(Stopping.can_transition_to(&Canceled));
+        assert!(
+            Stopping.can_transition_to(&Interrupted),
+            "checkpoint stop (and crash recovery during Stopping) ends Interrupted"
+        );
         assert!(
             !Running.can_transition_to(&Canceled),
             "must stop via Stopping"

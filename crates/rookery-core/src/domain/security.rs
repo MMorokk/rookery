@@ -69,6 +69,13 @@ fn default_operations() -> Vec<String> {
     vec!["read".to_owned()]
 }
 
+/// Scope digest schema version; bump if the digested structure changes.
+pub const SCOPE_DIGEST_SCHEMA: u32 = 1;
+
+fn scope_digest_schema_v1() -> u32 {
+    1
+}
+
 /// A stored scope revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecurityScope {
@@ -80,6 +87,9 @@ pub struct SecurityScope {
     pub document: ScopeDocument,
     /// Digest of the body (approvals bind to it).
     pub digest: ContentDigest,
+    /// Digest schema the digest was computed with (absent in old records = 1).
+    #[serde(default = "scope_digest_schema_v1")]
+    pub digest_schema: u32,
     /// State.
     pub state: ScopeState,
     /// Creation time.
@@ -90,6 +100,12 @@ impl SecurityScope {
     /// Digest of a scope document.
     pub fn digest_of(document: &ScopeDocument) -> ContentDigest {
         ContentDigest::of_canonical(document).expect("scope documents always serialize")
+    }
+
+    /// Recompute and compare the stored digest. A scope recorded under an
+    /// unknown digest schema never verifies.
+    pub fn verify_digest(&self) -> bool {
+        self.digest_schema == SCOPE_DIGEST_SCHEMA && Self::digest_of(&self.document) == self.digest
     }
 
     /// Whether this revision currently authorizes work (approved and unexpired).

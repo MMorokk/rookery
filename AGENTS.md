@@ -28,6 +28,9 @@ The binding specification is `docs/development-plan.md`; task breakdown is in
 - Changes to `rookery-core` contracts must be additive: new types, new optional
   fields (`#[serde(default)]`), new trait methods with default impls. Match
   `#[non_exhaustive]` enums with a wildcard arm.
+- New fields on digested types (plan basis/content, scope documents, effective
+  policy inputs) must serialize as `null`/`[]` when unset or carry
+  `skip_serializing_if` (ADR 0005 §7), so existing digests stay valid.
 - Add crate features in your own `Cargo.toml` (`dep = { workspace = true,
   features = [...] }`); versions live in the root `[workspace.dependencies]`.
 

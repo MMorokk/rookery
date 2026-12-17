@@ -4,12 +4,13 @@
 //! and reported values are distinguished; subscription token counts are never
 //! converted to money.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::domain::provider::BillingMode;
-use crate::ids::{ReservationId, RouteId, RunId, TaskId, WorkerId};
+use crate::ids::{LocalModelRef, ReservationId, RouteId, RunId, TaskId, WorkerId};
 use crate::timestamp::Timestamp;
 
 /// ISO 4217 currency code (three upper-case ASCII letters).
@@ -97,10 +98,11 @@ pub enum Provenance {
 pub enum ReservationKind {
     /// A worker (agent process) slot counted against `max_agents`.
     WorkerSlot,
-    /// An inference turn slot on a local model pool (distinct from worker slots).
+    /// An inference turn slot on a local model pool (distinct from worker
+    /// slots). Pools are **machine-wide**: held slots of every run count.
     InferenceSlot {
-        /// Pool key (local model reference).
-        pool: String,
+        /// The local model (`[local_models.<ref>]`) whose GPU pool is used.
+        pool: LocalModelRef,
     },
     /// Estimated metered spend.
     Spend {
@@ -149,15 +151,82 @@ pub struct Reservation {
     pub updated_at: Timestamp,
 }
 
-/// Limits a reservation request is checked against (from effective policy).
+/// Limits a reservation request is checked against.
+///
+/// `max_workers` and `max_spend_usd_micros` are **per run** (effective
+/// policy). `inference_pools` is **machine-wide**: each local model's
+/// `max_concurrent` (see `MachineConfig::inference_pool_limits`), checked
+/// against held `InferenceSlot` reservations of *all* runs (spec 6.10.4: the
+/// local GPU pool is global and separate from account limits). A pool absent
+/// from the map admits nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetLimits {
     /// Max concurrent worker slots for the run.
     pub max_workers: u32,
     /// Max estimated metered spend for the run, USD micros.
     pub max_spend_usd_micros: u64,
-    /// Max concurrent inference turns per local pool.
-    pub max_inference_per_pool: u32,
+    /// Max concurrent inference turns per local model pool, across all runs.
+    pub inference_pools: BTreeMap<LocalModelRef, u32>,
+}
+
+impl BudgetLimits {
+    /// Reference admission rule every `BudgetStore::reserve` implements
+    /// atomically. `held_all_runs` must contain the held reservations of
+    /// **every** run (only `Held` ones are counted): worker slots and spend
+    /// are counted for `request_run` only, inference slots for the pool across
+    /// all runs. Quota reservations are not limited here. Returns a message
+    /// for `CapacityExceeded` on refusal.
+    pub fn admits(
+        &self,
+        held_all_runs: &[Reservation],
+        request_run: RunId,
+        kind: &ReservationKind,
+    ) -> Result<(), String> {
+        let held = held_all_runs
+            .iter()
+            .filter(|r| r.state == ReservationState::Held);
+        match kind {
+            ReservationKind::WorkerSlot => {
+                let n = held
+                    .filter(|r| r.run_id == request_run && r.kind == ReservationKind::WorkerSlot)
+                    .count() as u64;
+                if n >= u64::from(self.max_workers) {
+                    return Err(format!(
+                        "run already holds {n} of {} worker slots",
+                        self.max_workers
+                    ));
+                }
+            }
+            ReservationKind::InferenceSlot { pool } => {
+                let limit = self.inference_pools.get(pool).copied().unwrap_or(0);
+                let n = held
+                    .filter(|r| matches!(&r.kind, ReservationKind::InferenceSlot { pool: p } if p == pool))
+                    .count() as u64;
+                if n >= u64::from(limit) {
+                    return Err(format!(
+                        "local model pool `{pool}` is at capacity ({n} of {limit} slots held machine-wide)"
+                    ));
+                }
+            }
+            ReservationKind::Spend { amount } => {
+                let reserved: u64 = held
+                    .filter(|r| r.run_id == request_run)
+                    .filter_map(|r| match &r.kind {
+                        ReservationKind::Spend { amount } => Some(amount.micros),
+                        _ => None,
+                    })
+                    .fold(0u64, u64::saturating_add);
+                if reserved.saturating_add(amount.micros) > self.max_spend_usd_micros {
+                    return Err(format!(
+                        "estimated spend {} + reserved {reserved} exceeds {} USD micros",
+                        amount.micros, self.max_spend_usd_micros
+                    ));
+                }
+            }
+            ReservationKind::Quota { .. } => {}
+        }
+        Ok(())
+    }
 }
 
 /// Recorded usage. Unknown metrics stay `None` and are displayed as unknown.

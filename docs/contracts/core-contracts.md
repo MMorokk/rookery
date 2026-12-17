@@ -6,7 +6,7 @@ Status: accepted (Task 1). Rustdoc is authoritative; this is the index.
 | --- | --- | --- |
 | `ids` | `RunId`, `TaskId`, `WorkerId` (`agent-`), `PlanId`, `MessageId`, `CorrelationId`, `ScopeId`, `ReservationId`, `FindingId`, `QuestionId`, `DecisionId`, `ApprovalId`, `WorkspaceId`, `ProcessId`, `ProviderRequestId`; names `ProfileName`, `RouteId`, `ProjectId`, `TeamName`, `RoleName`, `RuntimeLabel`, `AccountRef`, `LocalModelRef`, `TaskKey`; `RevisionNumber`, `SessionId`, `IdempotencyKey`, `CommitSha` | all |
 | `timestamp` | `Timestamp` (UTC ms, RFC 3339, `unix_millis`) | all |
-| `digest` | `ContentDigest` (`sha256:`), `canonical_json` | plans, scopes, policy |
+| `digest` | `ContentDigest` (`sha256:`), `canonical_json` (null/empty members omitted, ADR 0005 §7) | plans, scopes, policy |
 | `domain::provider` | `ProviderKind`, `HarnessKind`, `BillingMode`, `DataPolicy`, `ModelCapability`, `QualityTier`, `ComplexityBand`, `RiskLevel`, `Actor` | all |
 | `domain::{task,run,worker,message,plan,security}` | records + state machines (`StateMachine::{can_transition_to,transition,is_terminal}`) | store, server, UIs |
 | `domain::catalog` | `RouteEntry`, `ModelSelector`, `CostInfo`, `RouteDecision`, `CandidateEvaluation` | routing (T3), store, UIs |

@@ -9,9 +9,13 @@
 //!   per [`crate::domain::StateMachine`].
 //! * IDs and timestamps inside passed records are authoritative (callers use
 //!   a [`crate::traits::Clock`]); sequences are assigned by the store.
-//! * Message enqueue is idempotent on `(run_id, idempotency_key)`.
+//! * Message enqueue is idempotent on `(run_id, sender, idempotency_key)`; a
+//!   matching key with different content (see [`Message::matches_request`])
+//!   is [`StoreError::Conflict`].
 //! * Reservations are checked and inserted atomically: concurrent callers can
-//!   never overbook [`BudgetLimits`].
+//!   never overbook [`BudgetLimits`]. Inference-slot pools are machine-wide, so
+//!   the check and insert are serialized across **all** runs
+//!   ([`BudgetLimits::admits`] is the reference rule).
 //! * Implementations never store credentials; text fields arrive redacted.
 
 use std::path::Path;
@@ -162,8 +166,11 @@ pub trait WorkerStore: Send + Sync {
 /// Durable messages.
 #[async_trait]
 pub trait MessageStore: Send + Sync {
-    /// Enqueue; returns `(message, inserted)`. A repeated idempotency key in
-    /// the same run returns the existing message with `inserted = false`.
+    /// Enqueue; returns `(message, inserted)`. Deduplicates on
+    /// `(run_id, sender, idempotency_key)`: an identical repeat returns the
+    /// existing message with `inserted = false`; the same key with different
+    /// recipient/task/correlation/kind/body is [`StoreError::Conflict`]. Keys
+    /// of different senders never interact.
     async fn enqueue_message(
         &self,
         message: &NewMessage,
@@ -172,7 +179,8 @@ pub trait MessageStore: Send + Sync {
     /// Get a message.
     async fn get_message(&self, id: MessageId) -> StoreResult<Message>;
     /// Unacked messages (pending or delivered) for a recipient with
-    /// `sequence > after_sequence`, ascending.
+    /// `sequence > after_sequence`, ascending. Because requeued messages get a
+    /// fresh sequence, a cursor never hides a redelivery.
     async fn inbox(
         &self,
         recipient: WorkerId,
@@ -195,7 +203,9 @@ pub trait MessageStore: Send + Sync {
         at: Timestamp,
     ) -> StoreResult<Message>;
     /// Move `Delivered` messages delivered before `before` back to `Pending`
-    /// (redelivery after backoff/restart). Returns how many.
+    /// (redelivery after backoff/restart), assigning each the next
+    /// per-recipient sequence exactly as [`Message::requeued`] does, so it
+    /// reappears after any `after_sequence` cursor. Returns how many.
     async fn requeue_unacked(&self, run: RunId, before: Timestamp) -> StoreResult<u64>;
     /// Messages of a run (dashboard), ascending by creation.
     async fn list_messages(&self, run: RunId, limit: u32) -> StoreResult<Vec<Message>>;
@@ -330,8 +340,10 @@ pub struct ReservationRequest {
 /// Budgets, reservations, usage and routing decisions.
 #[async_trait]
 pub trait BudgetStore: Send + Sync {
-    /// Atomically check `limits` against held reservations of the run and insert.
-    /// [`StoreError::CapacityExceeded`] if it would overbook.
+    /// Atomically check `limits` with [`BudgetLimits::admits`] semantics and
+    /// insert: worker slots and spend against the run's held reservations,
+    /// `InferenceSlot { pool }` against held slots of that pool in **every**
+    /// run. [`StoreError::CapacityExceeded`] if it would overbook.
     async fn reserve(
         &self,
         request: &ReservationRequest,

@@ -13,6 +13,7 @@
 //!
 //! All files carry `schema_version`; only [`SCHEMA_VERSION`] is accepted.
 
+mod access;
 mod authorize;
 mod deps;
 mod machine;
@@ -23,6 +24,7 @@ use std::fmt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub use access::AccessProblem;
 pub use authorize::{authorize, EffectivePolicy, ResolvedRole, RouteSelection};
 pub use deps::{DependencyLock, ToolPin};
 pub use machine::{

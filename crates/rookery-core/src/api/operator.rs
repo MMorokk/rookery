@@ -31,6 +31,9 @@ use crate::traits::adapter::DiscoveredModel;
 pub mod paths {
     /// `POST` one-time web UI bootstrap (code in body → HttpOnly session cookie).
     pub const AUTH_BOOTSTRAP: &str = "/v1/auth/bootstrap";
+    /// `POST` mint a single-use web bootstrap code. Requires the operator
+    /// bearer token (never a session cookie); returns [`super::BootstrapCodeResponse`].
+    pub const AUTH_BOOTSTRAP_CODE: &str = "/v1/auth/bootstrap-code";
     /// `GET` daemon status.
     pub const DAEMON_STATUS: &str = "/v1/daemon/status";
     /// `POST` daemon stop.
@@ -112,6 +115,31 @@ pub mod paths {
 }
 
 // ---- auth / daemon ---------------------------------------------------------
+
+/// Lifetime of a web bootstrap code, in seconds.
+pub const BOOTSTRAP_CODE_TTL_SECS: u64 = 60;
+
+/// Response of `POST /v1/auth/bootstrap-code` (operator token required).
+/// The code is single-use, expires at `expires_at` (at most
+/// [`BOOTSTRAP_CODE_TTL_SECS`] after issue), is registered with the redactor,
+/// and is only ever sent in request/response bodies, never in a URL. Its
+/// `Debug` output hides the code.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapCodeResponse {
+    /// Single-use code to post to `/v1/auth/bootstrap`.
+    pub code: String,
+    /// Expiry.
+    pub expires_at: Timestamp,
+}
+
+impl std::fmt::Debug for BootstrapCodeResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootstrapCodeResponse")
+            .field("code", &crate::redact::REDACTED)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
 
 /// One-time bootstrap exchange for the web UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,8 +1,11 @@
 # Pinned external tools for `rookery doctor` / `deps plan` / `deps install`.
 #
 # `version` values were observed on the reference development machine on
-# 2026-12-17; `version = ...` absent means not yet pinned (tool not installed
-# there). `verified = true` may only be set once the adapter conformance suite
+# 2026-12-17 (harness CLIs via the nix dev shell: `codex --version` →
+# `codex-cli 0.174.0`, `agy --version` → `1.5.21`, `qwen --version` →
+# `0.28.7`, `opencode --version` → `opencode v2.5.0`). Every harness tool must
+# pin a version; `version` may be absent only for optional non-harness tools.
+# `verified = true` may only be set once the adapter conformance suite
 # (Task 6) has passed against that exact version.
 schema_version = 1
 
@@ -16,6 +19,7 @@ verified = false
 
 [tools.codex]
 executable = "codex"
+version = "0.174.0"
 harness = "codex"
 required = true
 install = "npm install -g @openai/codex@<pinned version>"
@@ -23,6 +27,7 @@ verified = false
 
 [tools.antigravity]
 executable = "agy"
+version = "1.5.21"
 harness = "antigravity"
 required = true
 install = "Install the Antigravity CLI (agy) from Google's official distribution"
@@ -30,6 +35,7 @@ verified = false
 
 [tools.qwen-code]
 executable = "qwen"
+version = "0.28.7"
 harness = "qwen-code"
 required = true
 install = "npm install -g @qwen-code/qwen-code@<pinned version>"

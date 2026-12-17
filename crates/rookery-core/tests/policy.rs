@@ -110,7 +110,7 @@ fn local_only_rule() {
     let (eff, m) = effective("private-demo", "local-only");
     let engine = PolicyEngine::new(&eff, &m);
     assert!(engine
-        .check_data_destination(ProviderKind::Local)
+        .check_data_destination(&id("qwen-economy"))
         .is_allowed());
     for cloud in [
         ProviderKind::Claude,
@@ -118,7 +118,7 @@ fn local_only_rule() {
         ProviderKind::Google,
     ] {
         assert_eq!(
-            denied(engine.check_data_destination(cloud)),
+            denied(engine.check_provider(cloud)),
             DenyCode::LocalOnlyViolation
         );
     }
@@ -193,5 +193,139 @@ fn decisions_combine_deny_first() {
     assert!(
         json.contains(r#""decision":"deny""#) && json.contains("concurrency_limit"),
         "{json}"
+    );
+}
+
+const REMOTE_LOCAL: &str = r#"
+[local_models.remote-qwen]
+backend = "ollama"
+model = "qwen3.5:9b"
+endpoint = "https://inference.example.com"
+local_inference_only = false
+max_context_tokens = 8192
+capabilities = ["read", "review", "message"]
+
+[bindings.remote-lab]
+provider = "local"
+harness = "qwen-code"
+runtime = "isolated-local"
+model_ref = "remote-qwen"
+
+[model_routes.remote-economy]
+profile = "remote-lab"
+model_ref = "remote-qwen"
+tier = "economy"
+billing_mode = "local"
+"#;
+
+/// Example machine plus a `local`-provider profile whose endpoint is a public
+/// host (`local_inference_only = false`). Valid on its own.
+fn machine_with_remote_local() -> MachineConfig {
+    let text = format!("{}\n{REMOTE_LOCAL}", read("config/machine.example.toml"));
+    MachineConfig::from_toml_str(&text, "machine").unwrap()
+}
+
+#[test]
+fn local_only_project_cannot_list_a_remote_local_route() {
+    let text = format!("{}\n{REMOTE_LOCAL}", read("config/machine.example.toml")).replace(
+        "allowed_profiles = [\"qwen-lab\"]\nallowed_routes = [\"qwen-economy\"]",
+        "allowed_profiles = [\"qwen-lab\", \"remote-lab\"]\nallowed_routes = [\"qwen-economy\", \"remote-economy\"]",
+    );
+    let err = MachineConfig::from_toml_str(&text, "machine").unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("cannot allow profile `remote-lab`"), "{msg}");
+    assert!(msg.contains("cannot allow route `remote-economy`"), "{msg}");
+}
+
+#[test]
+fn engine_local_only_rule_matches_authorize_for_remote_local_routes() {
+    // Even if a remote "local" route reaches a local-only project's lists
+    // (e.g. config edited after validation), every engine check refuses it.
+    let mut machine = machine_with_remote_local();
+    let mut ws = workspace_with_presets();
+    for p in [
+        machine.projects.get_mut(&id("private-demo")).unwrap(),
+        ws.projects.get_mut(&id("private-demo")).unwrap(),
+    ] {
+        p.allowed_profiles.push(id("remote-lab"));
+        p.allowed_routes.push(id("remote-economy"));
+    }
+    let eff = authorize(&ws, &machine, &id("private-demo"), &id("local-only")).unwrap();
+    let engine = PolicyEngine::new(&eff, &machine);
+    assert_eq!(
+        denied(engine.check_profile(&id("remote-lab"))),
+        DenyCode::LocalOnlyViolation
+    );
+    assert_eq!(
+        denied(engine.check_route(&id("remote-economy"))),
+        DenyCode::LocalOnlyViolation
+    );
+    assert_eq!(
+        denied(engine.check_data_destination(&id("remote-economy"))),
+        DenyCode::LocalOnlyViolation
+    );
+    assert!(engine.check_route(&id("qwen-economy")).is_allowed());
+
+    // The router's view agrees: the route is not local.
+    let entry = machine
+        .route_entry(
+            &id("remote-economy"),
+            rookery_core::domain::VerificationStatus::Unverified,
+        )
+        .unwrap();
+    assert!(!entry.is_local());
+    assert!(machine
+        .route_entry(
+            &id("qwen-economy"),
+            rookery_core::domain::VerificationStatus::Unverified
+        )
+        .unwrap()
+        .is_local());
+
+    // And authorize rejects a team that names it.
+    let lead = ws
+        .teams
+        .get_mut(&id("local-only"))
+        .unwrap()
+        .roles
+        .get_mut(&id("lead"))
+        .unwrap();
+    lead.profile = Some(id("remote-lab"));
+    lead.route = Some(id("remote-economy"));
+    let err = authorize(&ws, &machine, &id("private-demo"), &id("local-only")).unwrap_err();
+    assert!(err.to_string().contains("local_inference_only"), "{err}");
+}
+
+#[test]
+fn engine_enforces_route_and_local_model_project_allowlists() {
+    let mut machine = machine();
+    machine
+        .model_routes
+        .get_mut(&id("qwen-economy"))
+        .unwrap()
+        .allowed_projects = vec![id("private-demo")];
+    let eff = authorize(
+        &workspace_with_presets(),
+        &machine,
+        &id("demo"),
+        &id("feature"),
+    )
+    .unwrap();
+    let engine = PolicyEngine::new(&eff, &machine);
+    assert_eq!(
+        denied(engine.check_route(&id("qwen-economy"))),
+        DenyCode::RouteNotAllowed
+    );
+
+    let mut machine = common::machine();
+    machine
+        .local_models
+        .get_mut(&id("qwen-small"))
+        .unwrap()
+        .allowed_projects = vec![id("private-demo")];
+    let engine = PolicyEngine::new(&eff, &machine);
+    assert_eq!(
+        denied(engine.check_route(&id("qwen-economy"))),
+        DenyCode::RouteNotAllowed
     );
 }

@@ -6,6 +6,18 @@
 //! digest is `sha256:` + lower-case hex of SHA-256 over those bytes. Sorting is
 //! done here explicitly so the result does not depend on serde_json's
 //! `preserve_order` feature being enabled elsewhere in the dependency graph.
+//!
+//! **Absent ≡ default for additive fields.** Object members whose value is
+//! `null`, `[]` or an object with only such members are omitted (array
+//! elements are kept). Adding an
+//! `Option`, `Vec` or map field to a digested type (the permitted, additive
+//! kind of contract change) therefore leaves the digest of every existing value
+//! unchanged, so old revisions keep verifying. Rules for digested types: new
+//! fields must be `Option`, collections, or carry
+//! `skip_serializing_if` for their default; map *values* in digested types must
+//! never be null/empty (an entry would be indistinguishable from no entry).
+//! Changing the meaning of digested data still requires bumping the owning
+//! digest schema (`PLAN_DIGEST_SCHEMA`, `SCOPE_DIGEST_SCHEMA`).
 
 use std::fmt;
 
@@ -73,7 +85,8 @@ impl From<ContentDigest> for String {
     }
 }
 
-/// Serialize `value` to canonical JSON (sorted keys, compact).
+/// Serialize `value` to canonical JSON (sorted keys, compact, `null`/`[]`/`{}`
+/// object members omitted).
 pub fn canonical_json<T: Serialize + ?Sized>(value: &T) -> Result<String, serde_json::Error> {
     let value = serde_json::to_value(value)?;
     let mut out = String::new();
@@ -81,10 +94,19 @@ pub fn canonical_json<T: Serialize + ?Sized>(value: &T) -> Result<String, serde_
     Ok(out)
 }
 
+fn is_absent(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.values().all(is_absent),
+        _ => false,
+    }
+}
+
 fn write_canonical(value: &Value, out: &mut String) -> Result<(), serde_json::Error> {
     match value {
         Value::Object(map) => {
-            let mut entries: Vec<_> = map.iter().collect();
+            let mut entries: Vec<_> = map.iter().filter(|(_, v)| !is_absent(v)).collect();
             entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
             out.push('{');
             for (i, (k, v)) in entries.into_iter().enumerate() {
@@ -124,6 +146,19 @@ mod tests {
             canonical_json(&v).unwrap(),
             r#"{"a":{"c":"x","d":[3,{"y":2,"z":1}]},"b":1}"#
         );
+    }
+
+    #[test]
+    fn added_optional_or_empty_members_do_not_change_the_digest() {
+        let old = json!({"a": 1, "list": [null, []], "o": {"x": "y"}});
+        let new = json!({"a": 1, "list": [null, []], "o": {"x": "y", "n": null}, "added": null, "tags": [], "extra": {"deep": null, "e": []}});
+        assert_eq!(canonical_json(&old).unwrap(), canonical_json(&new).unwrap());
+        assert_eq!(
+            canonical_json(&old).unwrap(),
+            r#"{"a":1,"list":[null,[]],"o":{"x":"y"}}"#
+        );
+        let set = json!({"a": 1, "list": [null, []], "o": {"x": "y"}, "added": "v"});
+        assert_ne!(canonical_json(&old).unwrap(), canonical_json(&set).unwrap());
     }
 
     #[test]

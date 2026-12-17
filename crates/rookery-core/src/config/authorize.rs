@@ -9,7 +9,6 @@ use super::{
     RoleRouting, SecurityPresetConfig, TeamRouting, WorkspaceManifest,
 };
 use crate::digest::ContentDigest;
-use crate::domain::provider::DataPolicy;
 use crate::domain::worker::RoleKind;
 use crate::ids::{ProfileName, ProjectId, RoleName, RouteId, TeamName};
 
@@ -383,104 +382,37 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    fn push(
+        &self,
+        path: &str,
+        problems: Vec<super::AccessProblem>,
+        issues: &mut Vec<ConfigIssue>,
+    ) -> bool {
+        let ok = problems.is_empty();
+        issues.extend(
+            problems
+                .into_iter()
+                .map(|p| ConfigIssue::new(path, p.message)),
+        );
+        ok
+    }
+
     fn check_profile(
         &self,
         path: &str,
         profile: &ProfileName,
         issues: &mut Vec<ConfigIssue>,
     ) -> bool {
-        if !self.limits.allowed_profiles.contains(profile) {
-            issues.push(ConfigIssue::new(
-                path,
-                format!(
-                    "profile `{profile}` is not in projects.{}.allowed_profiles",
-                    self.project
-                ),
-            ));
-            return false;
-        }
-        let Some(binding) = self.machine.bindings.get(profile) else {
-            issues.push(ConfigIssue::new(
-                path,
-                format!("profile `{profile}` has no machine binding; run `rookery profiles add`"),
-            ));
-            return false;
-        };
-        if !self.limits.data_policy.permits(binding.provider) {
-            issues.push(ConfigIssue::new(
-                path,
-                format!(
-                    "profile `{profile}` uses cloud provider `{}` but the project is local-only",
-                    binding.provider
-                ),
-            ));
-            return false;
-        }
-        true
+        let problems = self
+            .machine
+            .profile_access_problems(self.project, self.limits, profile);
+        self.push(path, problems, issues)
     }
 
     fn check_route(&self, path: &str, route: &RouteId, issues: &mut Vec<ConfigIssue>) -> bool {
-        if !self.limits.allowed_routes.contains(route) {
-            issues.push(ConfigIssue::new(
-                path,
-                format!(
-                    "route `{route}` is not in projects.{}.allowed_routes",
-                    self.project
-                ),
-            ));
-            return false;
-        }
-        let Some(r) = self.machine.model_routes.get(route) else {
-            issues.push(ConfigIssue::new(
-                path,
-                format!("route `{route}` is not defined in the machine catalog"),
-            ));
-            return false;
-        };
-        let mut ok = self.check_profile(path, &r.profile, issues);
-        if !self.limits.allowed_billing_modes.contains(&r.billing_mode) {
-            issues.push(ConfigIssue::new(
-                path,
-                format!(
-                    "route `{route}` uses billing mode `{}`, which the project does not allow",
-                    r.billing_mode
-                ),
-            ));
-            ok = false;
-        }
-        if !r.allowed_projects.is_empty() && !r.allowed_projects.contains(self.project) {
-            issues.push(ConfigIssue::new(
-                path,
-                format!(
-                    "route `{route}` is not available to project `{}`",
-                    self.project
-                ),
-            ));
-            ok = false;
-        }
-        if let Some(lm) = r
-            .model_ref
-            .as_ref()
-            .and_then(|m| self.machine.local_models.get(m))
-        {
-            if !lm.allowed_projects.is_empty() && !lm.allowed_projects.contains(self.project) {
-                issues.push(ConfigIssue::new(
-                    path,
-                    format!(
-                        "local model behind route `{route}` is not available to project `{}`",
-                        self.project
-                    ),
-                ));
-                ok = false;
-            }
-            if self.limits.data_policy == DataPolicy::LocalOnly && !lm.local_inference_only {
-                issues.push(ConfigIssue::new(
-                    path,
-                    format!("route `{route}` uses a local model without `local_inference_only`; a local-only project requires it"),
-                ));
-                ok = false;
-            }
-        }
-        ok
+        let problems = self
+            .machine
+            .route_access_problems(self.project, self.limits, route);
+        self.push(path, problems, issues)
     }
 }

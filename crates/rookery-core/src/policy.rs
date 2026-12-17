@@ -11,7 +11,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{EffectivePolicy, MachineConfig};
+use crate::config::{AccessProblem, EffectivePolicy, MachineConfig};
 use crate::domain::budget::Money;
 use crate::domain::provider::{BillingMode, ProviderKind};
 use crate::domain::run::RunMode;
@@ -131,28 +131,28 @@ impl<'a> PolicyEngine<'a> {
         self.effective
     }
 
-    /// May this profile be used (allowed, bound, provider permitted)?
-    pub fn check_profile(&self, profile: &ProfileName) -> PolicyDecision {
-        let limits = &self.effective.limits;
-        if !limits.allowed_profiles.contains(profile) {
-            return PolicyDecision::deny(
-                DenyCode::ProfileNotAllowed,
-                format!(
-                    "profile `{profile}` is not allowed for project `{}`",
-                    self.effective.project
-                ),
-            );
+    fn from_problems(problems: Vec<AccessProblem>) -> PolicyDecision {
+        match problems.into_iter().next() {
+            None => PolicyDecision::Allow,
+            Some(p) => PolicyDecision::deny(p.code, p.message),
         }
-        let Some(binding) = self.machine.bindings.get(profile) else {
-            return PolicyDecision::deny(
-                DenyCode::ProfileUnbound,
-                format!("profile `{profile}` has no machine binding"),
-            );
-        };
-        self.check_provider(binding.provider)
     }
 
-    /// May data/inference go to this provider (allowed profiles + data policy)?
+    /// May this profile be used? Same rules as [`crate::config::authorize`]
+    /// (allowed, bound, and for local-only projects a truly local model with
+    /// `local_inference_only = true`).
+    pub fn check_profile(&self, profile: &ProfileName) -> PolicyDecision {
+        Self::from_problems(self.machine.profile_access_problems(
+            &self.effective.project,
+            &self.effective.limits,
+            profile,
+        ))
+    }
+
+    /// Coarse pre-filter: could *any* allowed profile of this provider kind be
+    /// permitted? Necessary but not sufficient — a `local` provider kind says
+    /// nothing about where inference actually runs. Use [`Self::check_profile`],
+    /// [`Self::check_route`] or [`Self::check_data_destination`] for decisions.
     pub fn check_provider(&self, provider: ProviderKind) -> PolicyDecision {
         let limits = &self.effective.limits;
         if !limits.data_policy.permits(provider) {
@@ -182,25 +182,16 @@ impl<'a> PolicyEngine<'a> {
         }
     }
 
-    /// May this route be used (allowed, profile permitted, billing allowed, data policy)?
+    /// May this route be used? Same rules as [`crate::config::authorize`]:
+    /// allowed and defined, profile permitted, billing mode allowed, route and
+    /// local-model project allowlists, and for local-only projects inference
+    /// that provably stays local.
     pub fn check_route(&self, route: &RouteId) -> PolicyDecision {
-        let limits = &self.effective.limits;
-        let Some(r) = self
-            .machine
-            .model_routes
-            .get(route)
-            .filter(|_| limits.allowed_routes.contains(route))
-        else {
-            return PolicyDecision::deny(
-                DenyCode::RouteNotAllowed,
-                format!(
-                    "route `{route}` is not allowed for project `{}`",
-                    self.effective.project
-                ),
-            );
-        };
-        self.check_profile(&r.profile)
-            .and(self.check_billing_mode(r.billing_mode))
+        Self::from_problems(self.machine.route_access_problems(
+            &self.effective.project,
+            &self.effective.limits,
+            route,
+        ))
     }
 
     /// Is this billing mode allowed?
@@ -268,9 +259,11 @@ impl<'a> PolicyEngine<'a> {
         }
     }
 
-    /// May a message/artifact be sent to a worker on `recipient_provider`?
-    pub fn check_data_destination(&self, recipient_provider: ProviderKind) -> PolicyDecision {
-        self.check_provider(recipient_provider)
+    /// May a message/artifact be sent to a worker running `recipient_route`
+    /// (its inference destination)? Identical to [`Self::check_route`]: in a
+    /// local-only project the route must provably keep inference local.
+    pub fn check_data_destination(&self, recipient_route: &RouteId) -> PolicyDecision {
+        self.check_route(recipient_route)
     }
 
     /// May a high-impact operation proceed? Even when allowed, push/deploy

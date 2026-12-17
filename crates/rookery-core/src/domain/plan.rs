@@ -188,6 +188,9 @@ pub struct PlanRevision {
     pub content: PlanContent,
     /// Digest of `(plan_id, revision, basis, content)`.
     pub digest: ContentDigest,
+    /// Digest schema the digest was computed with (absent in old records = 1).
+    #[serde(default = "plan_digest_schema_v1")]
+    pub digest_schema: u32,
     /// Author (assigned lead or operator).
     pub author: Actor,
     /// Creation time.
@@ -196,6 +199,10 @@ pub struct PlanRevision {
 
 /// Digest schema version; bump if the digested structure changes.
 pub const PLAN_DIGEST_SCHEMA: u32 = 1;
+
+fn plan_digest_schema_v1() -> u32 {
+    1
+}
 
 #[derive(Serialize)]
 struct DigestInput<'a> {
@@ -240,13 +247,18 @@ impl PlanRevision {
             basis,
             content,
             digest,
+            digest_schema: PLAN_DIGEST_SCHEMA,
             author,
             created_at,
         }
     }
 
     /// Recompute and compare the stored digest (tamper/corruption check).
+    /// A revision recorded under an unknown digest schema never verifies.
     pub fn verify_digest(&self) -> bool {
+        if self.digest_schema != PLAN_DIGEST_SCHEMA {
+            return false;
+        }
         Self::compute_digest(&self.plan_id, self.revision, &self.basis, &self.content)
             == self.digest
     }

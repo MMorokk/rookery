@@ -33,11 +33,26 @@ fn examples_and_dependency_lock_validate() {
     assert_eq!(m.bindings.len(), 4);
     let ws = workspace();
     assert!(ws.projects.contains_key(&id("demo")));
-    DependencyLock::from_toml_str(
+    let lock = DependencyLock::from_toml_str(
         &read("config/dependencies.lock.toml"),
         "dependencies.lock.toml",
     )
     .unwrap();
+    for (tool, version) in [
+        ("codex", "0.174.0"),
+        ("antigravity", "1.5.21"),
+        ("qwen-code", "0.28.7"),
+        ("opencode", "2.5.0"),
+    ] {
+        assert_eq!(lock.tools[tool].version.as_deref(), Some(version), "{tool}");
+    }
+}
+
+#[test]
+fn harness_tools_must_pin_a_version() {
+    let text = read("config/dependencies.lock.toml").replace("version = \"0.174.0\"\n", "");
+    let err = DependencyLock::from_toml_str(&text, "deps").unwrap_err();
+    assert_issue(&err, "tools.codex.version", "must pin");
 }
 
 #[test]

@@ -92,7 +92,7 @@ fn records_round_trip() {
         task_id: Some(task.id),
         route: None,
         kind: ReservationKind::InferenceSlot {
-            pool: "qwen-small".into(),
+            pool: LocalModelRef::new("qwen-small").unwrap(),
         },
         state: ReservationState::Held,
         created_at: t(),
@@ -204,4 +204,42 @@ fn api_dtos_round_trip() {
         r#"{"code":"forbidden","message":"denied"}"#
     );
     round_trip(&err);
+}
+
+#[test]
+fn workers_cannot_send_operator_or_system_messages() {
+    use rookery_core::api::worker::{PeerMessageKind, SendMessageRequest};
+    use rookery_core::domain::MessageKind;
+    let to = WorkerId::new();
+    let req = |kind: &str| {
+        format!(
+            r#"{{"to":"{to}","task_id":null,"body":"hi","correlation_id":null,"kind":"{kind}","idempotency_key":"q1"}}"#
+        )
+    };
+    for allowed in ["direct", "question", "answer"] {
+        let r: SendMessageRequest = serde_json::from_str(&req(allowed)).unwrap();
+        let kind: MessageKind = r.kind.unwrap().into();
+        assert!(!matches!(kind, MessageKind::Operator | MessageKind::System));
+    }
+    for forbidden in ["operator", "system"] {
+        assert!(
+            serde_json::from_str::<SendMessageRequest>(&req(forbidden)).is_err(),
+            "a worker must not be able to label a message `{forbidden}`"
+        );
+    }
+    assert_eq!(PeerMessageKind::default(), PeerMessageKind::Direct);
+}
+
+#[test]
+fn bootstrap_code_endpoint_exists_and_hides_code() {
+    use rookery_core::api::operator::{paths, BootstrapCodeResponse, BOOTSTRAP_CODE_TTL_SECS};
+    assert_eq!(paths::AUTH_BOOTSTRAP_CODE, "/v1/auth/bootstrap-code");
+    assert_ne!(paths::AUTH_BOOTSTRAP_CODE, paths::AUTH_BOOTSTRAP);
+    const { assert!(BOOTSTRAP_CODE_TTL_SECS > 0 && BOOTSTRAP_CODE_TTL_SECS <= 300) };
+    let resp = BootstrapCodeResponse {
+        code: "one-time-code-123456".into(),
+        expires_at: t(),
+    };
+    round_trip(&resp);
+    assert!(!format!("{resp:?}").contains("one-time-code"));
 }

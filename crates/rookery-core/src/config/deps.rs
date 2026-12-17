@@ -14,7 +14,9 @@ use crate::domain::provider::HarnessKind;
 pub struct ToolPin {
     /// Executable name looked up on PATH (or overridden per binding).
     pub executable: String,
-    /// Pinned version string as printed by the tool; `None` = not yet pinned.
+    /// Pinned version (`MAJOR.MINOR.PATCH`), matched against the version token
+    /// in the tool's output (e.g. `codex-cli 0.174.0`, `opencode v2.5.0`);
+    /// `None` = not yet pinned (only allowed for non-harness tools).
     #[serde(default)]
     pub version: Option<String>,
     /// Arguments that print the version.
@@ -57,6 +59,12 @@ impl DependencyLock {
                 issues.push(ConfigIssue::new(
                     format!("tools.{name}.executable"),
                     "must be a single executable name or path",
+                ));
+            }
+            if t.harness.is_some() && t.version.is_none() {
+                issues.push(ConfigIssue::new(
+                    format!("tools.{name}.version"),
+                    "a harness tool must pin the `version` its adapter is built against",
                 ));
             }
             if t.verified && t.version.is_none() {

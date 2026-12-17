@@ -127,12 +127,17 @@ pub struct RouteEntry {
     pub verification: VerificationStatus,
     /// Projects allowed to use it (empty: any project whose policy allows it).
     pub allowed_projects: Vec<ProjectId>,
+    /// True only for a local profile whose local model has
+    /// `local_inference_only = true` (private endpoint enforced by validation).
+    /// Equals [`crate::config::MachineConfig::route_is_local`].
+    pub local_inference_only: bool,
 }
 
 impl RouteEntry {
-    /// True if the route's inference stays local.
+    /// True if the route's inference provably stays local. A `local`
+    /// provider kind alone is not enough (the endpoint might be remote).
     pub fn is_local(&self) -> bool {
-        !self.provider.is_cloud()
+        !self.provider.is_cloud() && self.local_inference_only
     }
 
     /// Effective tier for a task family (override or default).

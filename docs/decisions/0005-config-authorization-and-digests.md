@@ -35,3 +35,11 @@ Status: Accepted (Task 1)
    The effective policy digest (`EffectivePolicy::version`) is the "policy
    version" referenced by plans and routing decisions. Approvals bind to a
    digest (`Approval::authorizes`).
+7. **Absent ≡ default in digests** (fix round 1, review M2). Canonical JSON
+   omits object members that are `null`, `[]` or objects made only of such
+   members, so adding an `Option`/collection field to a digested type leaves
+   existing digests unchanged. `PlanRevision` and `SecurityScope` record
+   `digest_schema` (default 1); `verify_digest` refuses unknown schemas. New
+   non-collection, non-`Option` fields in digested types need
+   `skip_serializing_if` for their default; map values must never be
+   null/empty.

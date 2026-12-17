@@ -120,6 +120,31 @@ pub struct PeerList {
     pub peers: Vec<PeerView>,
 }
 
+/// Message kinds a worker may send. Deliberately excludes
+/// [`MessageKind::Operator`] and [`MessageKind::System`], which only the
+/// operator API and the daemon can produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerMessageKind {
+    /// Direct peer message.
+    #[default]
+    Direct,
+    /// Question expecting an answer.
+    Question,
+    /// Answer to a question.
+    Answer,
+}
+
+impl From<PeerMessageKind> for MessageKind {
+    fn from(k: PeerMessageKind) -> Self {
+        match k {
+            PeerMessageKind::Direct => MessageKind::Direct,
+            PeerMessageKind::Question => MessageKind::Question,
+            PeerMessageKind::Answer => MessageKind::Answer,
+        }
+    }
+}
+
 /// `send_message`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMessageRequest {
@@ -131,8 +156,9 @@ pub struct SendMessageRequest {
     pub body: String,
     /// Correlation.
     pub correlation_id: Option<CorrelationId>,
-    /// Kind (default `direct`).
-    pub kind: Option<MessageKind>,
+    /// Kind (default `direct`). Only peer kinds exist here: a worker can never
+    /// label a message as `operator` or `system`.
+    pub kind: Option<PeerMessageKind>,
     /// Idempotency key (retries must reuse it).
     pub idempotency_key: Option<IdempotencyKey>,
 }
