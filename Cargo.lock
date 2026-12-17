@@ -605,6 +605,71 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "rookery-adapters"
+version = "0.1.0"
+dependencies = [
+ "rookery-core",
+]
+
+[[package]]
+name = "rookery-cli"
+version = "0.1.0"
+dependencies = [
+ "assert_cmd",
+ "clap",
+ "rookery-core",
+]
+
+[[package]]
+name = "rookery-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-core",
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "time",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "rookery-runtime"
+version = "0.1.0"
+dependencies = [
+ "rookery-core",
+]
+
+[[package]]
+name = "rookery-server"
+version = "0.1.0"
+dependencies = [
+ "rookery-core",
+]
+
+[[package]]
+name = "rookery-store"
+version = "0.1.0"
+dependencies = [
+ "rookery-core",
+]
+
+[[package]]
+name = "rookery-tui"
+version = "0.1.0"
+dependencies = [
+ "rookery-core",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -705,71 +770,6 @@ name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
-
-[[package]]
-name = "swarm-adapters"
-version = "0.1.0"
-dependencies = [
- "swarm-core",
-]
-
-[[package]]
-name = "swarm-cli"
-version = "0.1.0"
-dependencies = [
- "assert_cmd",
- "clap",
- "swarm-core",
-]
-
-[[package]]
-name = "swarm-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures-core",
- "hex",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "time",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "swarm-runtime"
-version = "0.1.0"
-dependencies = [
- "swarm-core",
-]
-
-[[package]]
-name = "swarm-server"
-version = "0.1.0"
-dependencies = [
- "swarm-core",
-]
-
-[[package]]
-name = "swarm-store"
-version = "0.1.0"
-dependencies = [
- "swarm-core",
-]
-
-[[package]]
-name = "swarm-tui"
-version = "0.1.0"
-dependencies = [
- "swarm-core",
-]
 
 [[package]]
 name = "syn"

@@ -1,4 +1,4 @@
-# Pinned external tools for `swarmctl doctor` / `deps plan` / `deps install`.
+# Pinned external tools for `rookery doctor` / `deps plan` / `deps install`.
 #
 # `version` values were observed on the reference development machine on
 # 2026-12-17; `version = ...` absent means not yet pinned (tool not installed

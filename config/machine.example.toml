@@ -5,7 +5,7 @@
 # values are opaque labels for provider-native logins performed inside each
 # runtime. Model IDs below are placeholders and the `verified` flags are
 # operator assertions only — real verification comes from
-# `swarmctl profiles verify` / `swarmctl catalog verify`.
+# `rookery profiles verify` / `rookery catalog verify`.
 schema_version = 1
 
 [daemon]
@@ -15,22 +15,22 @@ bind = "127.0.0.1:0"          # loopback only; 0 = ephemeral port
 [runtimes.isolated-claude]
 kind = "oci"
 engine = "podman"
-image = "localhost/swarmctl-worker-claude:latest"
+image = "localhost/rookery-worker-claude:latest"
 
 [runtimes.isolated-codex]
 kind = "oci"
 engine = "podman"
-image = "localhost/swarmctl-worker-codex:latest"
+image = "localhost/rookery-worker-codex:latest"
 
 [runtimes.isolated-google]
 kind = "oci"
 engine = "podman"
-image = "localhost/swarmctl-worker-google:latest"
+image = "localhost/rookery-worker-google:latest"
 
 [runtimes.isolated-local]
 kind = "oci"
 engine = "podman"
-image = "localhost/swarmctl-worker-local:latest"
+image = "localhost/rookery-worker-local:latest"
 
 # ---- profile bindings ------------------------------------------------------
 [bindings.claude-lab]

@@ -1,0 +1,15 @@
+[package]
+name = "rookery-runtime"
+description = "Process, OCI/VM supervision and Git workspaces for rookery (implements rookery-core RuntimeManager)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rookery-core.workspace = true

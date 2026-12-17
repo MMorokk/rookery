@@ -1,0 +1,15 @@
+[package]
+name = "rookery-store"
+description = "SQLite persistence for rookery (implements rookery-core store traits)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rookery-core.workspace = true
