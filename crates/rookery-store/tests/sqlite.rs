@@ -1,0 +1,370 @@
+use rookery_core::{
+    digest::ContentDigest, domain::*, ids::*, timestamp::Timestamp, traits::store::*,
+};
+use rookery_store::SqliteStore;
+use std::sync::Arc;
+fn at(n: i64) -> Timestamp {
+    Timestamp::from_unix_millis(n).unwrap()
+}
+fn request() -> NewMessage {
+    NewMessage {
+        run_id: RunId::new(),
+        sender: Actor::Worker(WorkerId::new()),
+        recipient: WorkerId::new(),
+        task_id: None,
+        correlation_id: None,
+        idempotency_key: IdempotencyKey("key".into()),
+        kind: MessageKind::Direct,
+        body: "hello".into(),
+    }
+}
+#[tokio::test]
+async fn durable_delivery_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let _: &dyn Store = &db;
+    assert!(matches!(
+        SqliteStore::open(dir.path()).await,
+        Err(StoreError::Locked(_))
+    ));
+    let mut req = request();
+    let (m, inserted) = db.enqueue_message(&req, at(1)).await.unwrap();
+    assert!(inserted);
+    assert_eq!(
+        db.enqueue_message(&req, at(2)).await.unwrap(),
+        (m.clone(), false)
+    );
+    req.body.push('!');
+    assert!(matches!(
+        db.enqueue_message(&req, at(2)).await,
+        Err(StoreError::Conflict(_))
+    ));
+    req.sender = Actor::Operator;
+    let (second, _) = db.enqueue_message(&req, at(2)).await.unwrap();
+    use MessageState::*;
+    assert!(matches!(
+        db.transition_message(m.id, Pending, Acked, at(2)).await,
+        Err(StoreError::Transition(_))
+    ));
+    db.transition_message(m.id, Pending, Delivered, at(3))
+        .await
+        .unwrap();
+    let snapshot = tempfile::tempdir().unwrap();
+    db.backup_to(&snapshot.path().join("rookery.sqlite3"))
+        .await
+        .unwrap();
+    drop(db);
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    assert_eq!(db.requeue_unacked(m.run_id, at(3)).await.unwrap(), 0);
+    assert_eq!(db.requeue_unacked(m.run_id, at(4)).await.unwrap(), 1);
+    let rows = db.inbox(req.recipient, second.sequence, 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, m.id);
+    assert_eq!(rows[0].state, Pending);
+    assert_eq!(
+        db.transition_message(m.id, Pending, Delivered, at(5))
+            .await
+            .unwrap()
+            .attempts,
+        2
+    );
+    assert!(db.ack_message(m.id, WorkerId::new(), at(6)).await.is_err());
+    db.ack_message(m.id, m.recipient, at(6)).await.unwrap();
+    assert_eq!(db.inbox(m.recipient, 0, 10).await.unwrap(), vec![second]);
+    let events = db.read_events(1, Some(m.run_id), 10).await.unwrap();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0].sequence, 2);
+    let copy = SqliteStore::open(snapshot.path()).await.unwrap();
+    assert_eq!(copy.get_message(m.id).await.unwrap().state, Delivered);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn inference_pool_is_shared_across_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(SqliteStore::open(dir.path()).await.unwrap());
+    let pool = LocalModelRef::new("local").unwrap();
+    let limits = BudgetLimits {
+        max_workers: 2,
+        max_spend_usd_micros: 5,
+        inference_pools: [(pool.clone(), 1)].into(),
+    };
+    let mut jobs = tokio::task::JoinSet::new();
+    for _ in 0..24 {
+        let db = db.clone();
+        let limits = limits.clone();
+        let pool = pool.clone();
+        jobs.spawn(async move {
+            db.reserve(
+                &ReservationRequest {
+                    run_id: RunId::new(),
+                    task_id: None,
+                    route: None,
+                    kind: ReservationKind::InferenceSlot { pool },
+                },
+                &limits,
+                at(0),
+            )
+            .await
+        });
+    }
+    let mut winners = vec![];
+    while let Some(result) = jobs.join_next().await {
+        match result.unwrap() {
+            Ok(r) => winners.push(r),
+            Err(StoreError::CapacityExceeded(_)) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    let r = &winners[0];
+    db.settle_reservation(r.id, ReservationState::Released, at(1))
+        .await
+        .unwrap();
+    assert!(db
+        .settle_reservation(r.id, ReservationState::Consumed, at(2))
+        .await
+        .is_err());
+    db.reserve(
+        &ReservationRequest {
+            run_id: RunId::new(),
+            task_id: None,
+            route: None,
+            kind: r.kind.clone(),
+        },
+        &limits,
+        at(2),
+    )
+    .await
+    .unwrap();
+}
+#[tokio::test]
+async fn immutable_revisions_invalidate_approvals() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let id = PlanId::new();
+    let p = Plan {
+        id,
+        project: ProjectId::new("demo").unwrap(),
+        team: TeamName::new("adaptive").unwrap(),
+        state: PlanState::Draft,
+        current_revision: RevisionNumber(0),
+        review_rounds: 0,
+        created_at: at(0),
+        updated_at: at(0),
+    };
+    db.insert_plan(&p).await.unwrap();
+    let revision = |n| {
+        PlanRevision::new(
+            id,
+            RevisionNumber(n),
+            PlanBasis {
+                goal: "goal".into(),
+                constraints: vec![],
+                base_commit: None,
+                policy_version: ContentDigest::of_bytes(b"v1"),
+                review_mode: PlanReviewMode::Auto,
+                scope: None,
+            },
+            PlanContent {
+                summary: format!("draft {n}"),
+                tasks: vec![],
+                assumptions: vec![],
+                risks: vec![],
+                alternatives: vec![],
+                required_reviews: vec![],
+                verification: vec![],
+                rollback: vec![],
+                estimated_workload: None,
+            },
+            Actor::Operator,
+            at(n.into()),
+        )
+    };
+    assert!(db.append_revision(&revision(2)).await.is_err());
+    let first = revision(1);
+    db.append_revision(&first).await.unwrap();
+    assert!(db.append_revision(&first).await.is_err());
+    assert!(db.update_plan(&p, PlanState::Draft).await.is_err());
+    let a = Approval {
+        id: ApprovalId::new(),
+        run_id: None,
+        subject: ApprovalSubject::PlanRevision {
+            plan_id: id,
+            revision: first.revision,
+            digest: first.digest.clone(),
+        },
+        state: ApprovalState::Pending,
+        requested_at: at(1),
+        resolved_by: None,
+        resolved_at: None,
+        reason: None,
+    };
+    db.insert_approval(&a).await.unwrap();
+    db.resolve_approval(a.id, ApprovalState::Granted, &Actor::Operator, None, at(1))
+        .await
+        .unwrap();
+    let mut bad = revision(2);
+    bad.content.summary.clear();
+    assert!(db.append_revision(&bad).await.is_err());
+    assert_eq!(
+        db.get_approval(a.id).await.unwrap().state,
+        ApprovalState::Granted
+    );
+    db.append_revision(&revision(2)).await.unwrap();
+    assert_eq!(
+        db.get_approval(a.id).await.unwrap().state,
+        ApprovalState::Stale
+    );
+    assert_eq!(
+        db.list_revisions(id).await.unwrap(),
+        vec![first, revision(2)]
+    );
+}
+#[tokio::test]
+async fn bundle_rolls_back_and_task_cas_is_audited() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let run = RunId::new();
+    let request = ReservationRequest {
+        run_id: run,
+        task_id: None,
+        route: None,
+        kind: ReservationKind::WorkerSlot,
+    };
+    let limits = BudgetLimits {
+        max_workers: 1,
+        max_spend_usd_micros: 0,
+        inference_pools: Default::default(),
+    };
+    assert!(matches!(
+        db.reserve_all(&[request.clone(), request.clone()], &limits, at(1))
+            .await,
+        Err(StoreError::CapacityExceeded(_))
+    ));
+    assert!(db.list_reservations(run, None).await.unwrap().is_empty());
+    db.reserve(&request, &limits, at(2)).await.unwrap();
+    let task = Task {
+        id: TaskId::new(),
+        run_id: run,
+        plan_task: None,
+        title: "test".into(),
+        description: String::new(),
+        acceptance: vec![],
+        complexity: ComplexityBand::Simple,
+        risk: RiskLevel::Low,
+        family: None,
+        required_capabilities: Default::default(),
+        depends_on: vec![],
+        state: TaskState::Queued,
+        assigned_worker: None,
+        route: None,
+        attempts: 0,
+        escalations: 0,
+        created_at: at(0),
+        updated_at: at(0),
+    };
+    assert!(db
+        .insert_tasks(&[task.clone(), task.clone()])
+        .await
+        .is_err());
+    assert!(db.list_tasks(run).await.unwrap().is_empty());
+    db.insert_tasks(std::slice::from_ref(&task)).await.unwrap();
+    db.transition_task(task.id, TaskState::Queued, TaskState::Assigned, at(1))
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.update_task(&task, TaskState::Queued).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(db.read_events(0, Some(run), 10).await.unwrap().len(), 1);
+}
+
+#[test]
+fn abrupt_exit_releases_lock_and_preserves_wal() {
+    const KEY: &str = "ROOKERY_TEST_CRASH_STATE";
+    if let Some(path) = std::env::var_os(KEY) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let db = SqliteStore::open(std::path::Path::new(&path))
+                    .await
+                    .unwrap();
+                db.enqueue_message(&request(), at(1)).await.unwrap();
+                std::process::exit(37);
+            });
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "abrupt_exit_releases_lock_and_preserves_wal"])
+        .env(KEY, dir.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(37));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = SqliteStore::open(dir.path()).await.unwrap();
+            let events = db.read_events(0, None, 1).await.unwrap();
+            let EventKind::MessageQueued { message_id, .. } = events[0].kind else {
+                panic!("missing enqueue")
+            };
+            assert_eq!(db.get_message(message_id).await.unwrap().body, "hello");
+        });
+}
+#[tokio::test]
+async fn rejects_unredacted_provider_text_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let mut req = request();
+    req.body = "Bearer synthetic-canary-for-unit-testing".into();
+    assert!(matches!(
+        db.enqueue_message(&req, at(1)).await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(db.read_events(0, None, 1).await.unwrap().is_empty());
+    assert!(db.list_messages(req.run_id, 1).await.unwrap().is_empty());
+}
+#[tokio::test]
+async fn route_and_holds_commit_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let d = RouteDecision {
+        run_id: RunId::new(),
+        task_id: TaskId::new(),
+        policy_version: ContentDigest::of_bytes(b"v1"),
+        selected: Some(RouteId::new("local").unwrap()),
+        reason: "eligible".into(),
+        candidates: vec![],
+        escalated_from: None,
+        pinned: false,
+        decided_at: at(1),
+    };
+    let r = ReservationRequest {
+        run_id: d.run_id,
+        task_id: Some(d.task_id),
+        route: d.selected.clone(),
+        kind: ReservationKind::WorkerSlot,
+    };
+    let limits = BudgetLimits {
+        max_workers: 1,
+        max_spend_usd_micros: 0,
+        inference_pools: Default::default(),
+    };
+    assert!(db
+        .reserve_route(&d, &[r.clone(), r.clone()], &limits, at(1))
+        .await
+        .is_err());
+    assert!(db
+        .list_route_decisions(d.run_id, d.task_id)
+        .await
+        .unwrap()
+        .is_empty());
+    db.reserve_route(&d, &[r], &limits, at(1)).await.unwrap();
+    assert_eq!(
+        db.list_route_decisions(d.run_id, d.task_id).await.unwrap(),
+        vec![d]
+    );
+}

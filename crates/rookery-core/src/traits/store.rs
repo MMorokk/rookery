@@ -76,6 +76,10 @@ pub enum StoreError {
     /// Database/backend failure (sanitized).
     #[error("storage backend error: {0}")]
     Backend(String),
+    /// The record violates a bound the store enforces (e.g. an oversized
+    /// message body or an empty idempotency key). Added by Task 2.
+    #[error("invalid record: {0}")]
+    Invalid(String),
 }
 
 impl StoreError {
@@ -88,6 +92,7 @@ impl StoreError {
             | Self::Locked(_)
             | Self::CapacityExceeded(_) => ErrorCode::Conflict,
             Self::Backend(_) => ErrorCode::Internal,
+            Self::Invalid(_) => ErrorCode::BadRequest,
         }
     }
 }
