@@ -14,4 +14,5 @@ rewriting history.
 | [0006](0006-errors-and-exit-codes.md) | Typed errors, API error codes and portable exit codes |
 | [0007](0007-redaction.md) | Pattern + registered-secret redaction, applied at the tracing writer |
 | [0008](0008-adapters-spawn-through-runtime.md) | Adapters spawn processes only through a runtime-bound launcher |
+| [0011](0011-runtime-boundaries.md) | Runtime ownership, isolated worker channels and restart reconciliation |
 | [0014](0014-sqlite-store.md) | SQLite locking, transactions, record encoding and backup |
