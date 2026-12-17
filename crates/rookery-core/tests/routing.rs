@@ -339,3 +339,19 @@ fn simulation_is_repeatable_and_bound_to_policy() {
     request.project = id("private-demo");
     assert!(simulate(&request).is_err());
 }
+
+#[test]
+fn unknown_context_and_unmeasured_demand_block_dispatch() {
+    let mut f = Fixture::new();
+    f.req = Requirements::default();
+    f.expect(None);
+    f.req.input = 1;
+    f.req.pin = Some(id(MID));
+    f.machine
+        .model_routes
+        .get_mut(&id(MID))
+        .unwrap()
+        .context_limit = None;
+    f.reprobe(MID);
+    f.expect(None);
+}

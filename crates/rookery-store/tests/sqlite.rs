@@ -354,7 +354,7 @@ async fn route_and_holds_commit_together() {
         inference_pools: Default::default(),
     };
     assert!(db
-        .reserve_route(&d, &[r.clone(), r.clone()], &limits, at(1))
+        .reserve_route(&d, &[r.clone(), r.clone()], &limits, None, at(1))
         .await
         .is_err());
     assert!(db
@@ -362,9 +362,102 @@ async fn route_and_holds_commit_together() {
         .await
         .unwrap()
         .is_empty());
-    db.reserve_route(&d, &[r], &limits, at(1)).await.unwrap();
+    db.reserve_route(&d, &[r], &limits, None, at(1))
+        .await
+        .unwrap();
     assert_eq!(
         db.list_route_decisions(d.run_id, d.task_id).await.unwrap(),
         vec![d]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_dispatch_cannot_reuse_quota_or_settled_spend() {
+    use rookery_core::routing::QuotaWindow;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(SqliteStore::open(dir.path()).await.unwrap());
+    let limits = BudgetLimits {
+        max_workers: 4,
+        max_spend_usd_micros: 10,
+        inference_pools: Default::default(),
+    };
+    let quota = QuotaWindow {
+        routes: ["first", "alias"].map(|s| RouteId::new(s).unwrap()).into(),
+        status: QuotaStatus {
+            remaining: Some(1),
+            unit: "calls".into(),
+            resets_at: None,
+            reported_at: at(0),
+        },
+    };
+    let proposal = |route: RouteId, run_id, kind| {
+        let d = RouteDecision {
+            run_id,
+            task_id: TaskId::new(),
+            policy_version: ContentDigest::of_bytes(b"v1"),
+            selected: Some(route),
+            reason: "eligible".into(),
+            candidates: vec![],
+            escalated_from: None,
+            pinned: false,
+            decided_at: at(1),
+        };
+        let r = ReservationRequest {
+            run_id,
+            task_id: Some(d.task_id),
+            route: d.selected.clone(),
+            kind,
+        };
+        (d, r)
+    };
+    let mut jobs = tokio::task::JoinSet::new();
+    for route in quota.routes.clone() {
+        let (d, r) = proposal(
+            route,
+            RunId::new(),
+            ReservationKind::Quota {
+                units: 1,
+                unit: "calls".into(),
+            },
+        );
+        let db = db.clone();
+        let limits = limits.clone();
+        let quota = quota.clone();
+        jobs.spawn(async move {
+            db.reserve_route(&d, &[r], &limits, Some(&quota), at(1))
+                .await
+        });
+    }
+    let mut successes = 0;
+    while let Some(job) = jobs.join_next().await {
+        match job.unwrap() {
+            Ok(_) => successes += 1,
+            Err(StoreError::CapacityExceeded(_)) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(successes, 1);
+    let run = RunId::new();
+    let spend = || {
+        proposal(
+            RouteId::new("api").unwrap(),
+            run,
+            ReservationKind::Spend {
+                amount: Money::usd_micros(6),
+            },
+        )
+    };
+    let (d, r) = spend();
+    let (stale, req) = spend();
+    let hold = db
+        .reserve_route(&d, &[r], &limits, None, at(1))
+        .await
+        .unwrap();
+    db.settle_reservation(hold[0].id, ReservationState::Consumed, at(2))
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.reserve_route(&stale, &[req], &limits, None, at(3)).await,
+        Err(StoreError::CapacityExceeded(_))
+    ));
 }

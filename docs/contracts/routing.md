@@ -37,3 +37,18 @@ Compare completed acceptance checks per task, successful tool calls per
 attempt, elapsed wall time and permitted reported costs by family and version.
 Keep unknown metrics absent. Store sample count, date and measured permille
 rates with the probe. Offline synthetic fixtures are not live calibration.
+
+## Dispatch accounting
+
+Pass the selected decision, its complete request batch, Router::ceiling(),
+Router::quota_window(selected) and dispatch time to SqliteStore::reserve_route.
+Use Router::limits() only for provisional calculations, as it already deducts
+snapshot spending. The transaction checks the greater of recorded spend and
+consumed estimates, plus current holds. Reconcile overages before dispatch.
+Record actual usage before releasing or consuming its estimate. An overestimate
+can conservatively reduce available capacity for the rest of the run.
+
+Quota observations count calls, requests or messages. Refresh the observation
+after a reset. All routes bound to the same provider account share the window,
+including across runs. Unknown remaining quota gives no numerical guarantee.
+Never retry a denied request under another account.

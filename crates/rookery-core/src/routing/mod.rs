@@ -128,6 +128,16 @@ pub struct Proposal {
     pub requests: Vec<ReservationRequest>,
 }
 
+/// A provider observation shared by every route bound to the same account.
+/// Construct from trusted machine configuration, never from a worker request.
+#[derive(Clone, Debug)]
+pub struct QuotaWindow {
+    /// Aliases bound to this provider account.
+    pub routes: BTreeSet<RouteId>,
+    /// Latest trusted observation for this account.
+    pub status: QuotaStatus,
+}
+
 /// Authorized catalog and scheduler snapshot. Rebuild whenever inputs change.
 pub struct Router<'a> {
     machine: &'a MachineConfig,
@@ -177,7 +187,15 @@ impl<'a> Router<'a> {
         &self.catalog
     }
 
-    /// Limits for the atomic store operation, accounting for settled spend.
+    /// Full ceiling for atomic route reservation. The store deducts current spend.
+    pub fn ceiling(&self) -> BudgetLimits {
+        BudgetLimits {
+            max_spend_usd_micros: self.policy.limits.max_estimated_api_usd_micros,
+            ..self.limits()
+        }
+    }
+
+    /// Remaining limits for provisional selection and individual holds.
     pub fn limits(&self) -> BudgetLimits {
         BudgetLimits {
             max_workers: self.policy.limits.max_agents,
@@ -215,6 +233,35 @@ impl<'a> Router<'a> {
         Ok(())
     }
 
+    /// Routes sharing a subscription count against the same provider observation.
+    pub fn quota_window(&self, selected: &RouteId) -> Option<QuotaWindow> {
+        let entry = self.catalog.get(selected)?;
+        let account = self
+            .machine
+            .bindings
+            .get(&entry.profile)?
+            .account_ref
+            .as_ref()?;
+        let routes = self
+            .catalog
+            .values()
+            .filter(|other| {
+                other.provider == entry.provider
+                    && self
+                        .machine
+                        .bindings
+                        .get(&other.profile)
+                        .and_then(|b| b.account_ref.as_ref())
+                        == Some(account)
+            })
+            .map(|r| r.id.clone())
+            .collect();
+        Some(QuotaWindow {
+            routes,
+            status: entry.cost.quota.clone()?,
+        })
+    }
+
     fn reservations(
         &self,
         task: &Task,
@@ -244,6 +291,15 @@ impl<'a> Router<'a> {
             }
             BillingMode::Subscription => {
                 if let Some(q) = &entry.cost.quota {
+                    let window = self
+                        .quota_window(&entry.id)
+                        .ok_or("missing subscription account")?;
+                    if !matches!(q.unit.as_str(), "requests" | "messages" | "calls")
+                        || q.reported_at > self.now
+                        || q.resets_at.is_some_and(|t| t <= self.now)
+                    {
+                        return Err("unusable quota observation".into());
+                    }
                     let held = self
                         .snapshot
                         .held
@@ -252,8 +308,7 @@ impl<'a> Router<'a> {
                             h.state == ReservationState::Held
                                 && h.route
                                     .as_ref()
-                                    .and_then(|id| self.catalog.get(id))
-                                    .is_some_and(|r| r.profile == entry.profile)
+                                    .is_some_and(|id| window.routes.contains(id))
                         })
                         .filter_map(|h| match &h.kind {
                             ReservationKind::Quota { unit, units } if *unit == q.unit => {
@@ -367,7 +422,7 @@ impl<'a> Router<'a> {
             .input
             .checked_add(req.output)
             .ok_or("context overflow")?;
-        if context > entry.context_limit.unwrap_or(0) {
+        if context == 0 || entry.context_limit.is_none_or(|limit| context > limit) {
             return Err("insufficient verified context".into());
         }
         if let Some(deadline) = req.deadline {

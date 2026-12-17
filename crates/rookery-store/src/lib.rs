@@ -27,6 +27,10 @@ use rookery_core::{
     domain::{approval::ApprovalSubject, event::EventKind, StateMachine},
     traits::store::*,
 };
+use rookery_core::{
+    domain::{Currency, ReservationKind},
+    routing::QuotaWindow,
+};
 use serde::{de::DeserializeOwned, Serialize};
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode},
@@ -121,13 +125,98 @@ async fn reserve_all(
     }
     Ok(held.split_off(start))
 }
+
+// Account for changes between route selection and dispatch. A consumed estimate
+// remains a conservative floor until the scheduler reconciles the run.
+async fn dispatch_limits(
+    db: &mut Db,
+    decision: &RouteDecision,
+    requests: &[ReservationRequest],
+    limits: &BudgetLimits,
+    quota: Option<&QuotaWindow>,
+    at: Timestamp,
+) -> StoreResult<BudgetLimits> {
+    let mut current = limits.clone();
+    let mut demand = 0u128;
+    let mut metered = false;
+    for request in requests {
+        match &request.kind {
+            ReservationKind::Quota { unit, units } => {
+                let window = quota.ok_or_else(conflict)?;
+                ensure(
+                    window
+                        .routes
+                        .contains(decision.selected.as_ref().ok_or_else(conflict)?)
+                        && window.status.unit == *unit
+                        && window.status.reported_at <= at
+                        && window.status.resets_at.is_none_or(|reset| reset > at)
+                        && *units > 0,
+                )?;
+                demand += u128::from(*units);
+            }
+            ReservationKind::Spend { .. } => metered = true,
+            _ => {}
+        }
+    }
+    if demand == 0 && !metered {
+        return Ok(current);
+    }
+    let mut consumed = 0u128;
+    for r in list::<Reservation>(db, "reservation", None).await? {
+        match r.kind {
+            ReservationKind::Spend { amount }
+                if r.run_id == decision.run_id && r.state == ReservationState::Consumed =>
+            {
+                consumed += u128::from(amount.micros)
+            }
+            ReservationKind::Quota { unit, units } if demand > 0 => {
+                let w = quota.ok_or_else(conflict)?;
+                if unit == w.status.unit
+                    && r.route.as_ref().is_some_and(|id| w.routes.contains(id))
+                    && (r.state == ReservationState::Held
+                        || r.state == ReservationState::Consumed
+                            && r.updated_at >= w.status.reported_at)
+                {
+                    demand += u128::from(units)
+                }
+            }
+            _ => {}
+        }
+    }
+    if quota
+        .and_then(|w| w.status.remaining)
+        .is_some_and(|n| demand > u128::from(n))
+    {
+        return Err(StoreError::CapacityExceeded(
+            "subscription quota exhausted".into(),
+        ));
+    }
+    if metered {
+        let mut recorded = 0u128;
+        for u in list::<UsageRecord>(db, "usage", Some(decision.run_id.to_string())).await? {
+            if let Some((money, _)) = u.spend {
+                ensure(money.currency == Currency::usd())?;
+                recorded += u128::from(money.micros)
+            }
+        }
+        let used = u64::try_from(recorded.max(consumed)).map_err(|_| conflict())?;
+        current.max_spend_usd_micros = current
+            .max_spend_usd_micros
+            .checked_sub(used)
+            .ok_or_else(|| StoreError::CapacityExceeded("run spend exceeds ceiling".into()))?;
+    }
+    Ok(current)
+}
 impl SqliteStore {
+    /// Reserve against the full run ceiling, before subtracting settled spend.
+    /// Subscription proposals with a quota hold must supply the router's window.
     /// Atomically record a selected route and reserve the dispatch resources.
     pub async fn reserve_route(
         &self,
         decision: &RouteDecision,
         requests: &[ReservationRequest],
         limits: &BudgetLimits,
+        quota: Option<&QuotaWindow>,
         at: Timestamp,
     ) -> StoreResult<Vec<Reservation>> {
         ensure(
@@ -140,7 +229,8 @@ impl SqliteStore {
                 }),
         )?;
         self.write(async |db| {
-            let holds = reserve_all(db, requests, limits, at).await?;
+            let current = dispatch_limits(db, decision, requests, limits, quota, at).await?;
+            let holds = reserve_all(db, requests, &current, at).await?;
             put(
                 db,
                 "route",
