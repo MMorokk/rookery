@@ -24,6 +24,7 @@ pub mod error;
 pub mod ids;
 pub mod policy;
 pub mod redact;
+pub mod routing;
 pub mod timestamp;
 pub mod traits;
 
