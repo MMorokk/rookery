@@ -1,0 +1,54 @@
+# Recommended workflow: adaptive cost-first routing (spec 6.10.4) with
+# automatic plan review for complex/ambiguous goals (spec 6.11.3).
+schema_version = 1
+
+[teams.adaptive]
+description = "Least-cost qualified routing per task with bounded escalation"
+
+[teams.adaptive.routing]
+strategy = "cost-first"
+allowed_routes = ["qwen-economy", "gemini-standard", "codex-premium", "claude-premium"]
+max_escalations_per_task = 1
+classifier = "rules"
+min_tier_simple = "economy"
+min_tier_moderate = "standard"
+min_tier_complex = "premium"
+min_tier_critical = "premium"
+
+[teams.adaptive.roles.lead]
+role = "coordinator"
+routing = "auto"
+candidate_routes = ["qwen-economy", "gemini-standard", "codex-premium", "claude-premium"]
+
+[teams.adaptive.roles.worker]
+role = "developer"
+routing = "auto"
+candidate_routes = ["qwen-economy", "gemini-standard", "codex-premium"]
+
+[teams.adaptive.roles.test_author]
+role = "test-author"
+routing = "auto"
+candidate_routes = ["qwen-economy", "gemini-standard", "codex-premium"]
+
+[teams.adaptive.roles.code_reviewer]
+role = "reviewer"
+routing = "auto"
+candidate_routes = ["codex-premium", "claude-premium", "gemini-standard"]
+
+[teams.adaptive.plan_review]
+mode = "auto"
+auto_min_complexity = "complex"
+auto_on_ambiguous_goal = true
+max_rounds = 2
+max_wall_seconds = 300
+candidate_routes = ["codex-premium", "claude-premium", "gemini-standard"]
+prefer_distinct_provider = true
+allow_same_model = false
+
+[teams.adaptive.security]
+enabled = false
+prefer_verified_specialists = true
+prefer_local_for_sensitive_data = true
+allow_qualified_local_fallback = true
+require_scope = true
+require_review_for_high_risk = true

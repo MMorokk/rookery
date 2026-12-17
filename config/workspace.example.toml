@@ -1,0 +1,34 @@
+# Portable workspace manifest — EXAMPLE (check into Git).
+#
+# Requests limits for each project; the daemon authorizes them against the
+# trusted machine config and rejects anything looser. Team presets live in
+# `swarms/*.toml` and are merged in by name. No accounts, endpoints, paths or
+# secrets belong here.
+schema_version = 1
+
+[projects.demo]
+allowed_profiles = ["claude-lab", "codex-lab", "google-lab", "qwen-lab"]
+allowed_routes = ["claude-premium", "codex-premium", "gemini-standard", "qwen-economy"]
+max_agents = 5
+max_minutes = 30
+max_code_review_rounds = 2
+max_plan_review_rounds = 2
+max_plan_review_seconds = 300
+plan_approval = "risk-based"
+max_restarts_per_worker = 1
+allowed_billing_modes = ["subscription", "local"]
+max_estimated_api_usd_micros = 0
+allow_auto_model_escalation = true
+data_policy = "hybrid"
+allow_push = false
+allow_deploy = false
+allow_cybersecurity = true
+
+[projects.private-demo]
+allowed_profiles = ["qwen-lab"]
+allowed_routes = ["qwen-economy"]
+max_agents = 2
+max_minutes = 60
+plan_approval = "manual"
+allowed_billing_modes = ["local"]
+data_policy = "local-only"

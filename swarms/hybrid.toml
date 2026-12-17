@@ -1,0 +1,22 @@
+# Four-provider hybrid team (spec 10.6/10.7): three cloud workers and a local
+# Qwen reviewer. Leaves one slot of max_agents = 5 for a dynamic spawn test.
+schema_version = 1
+
+[teams.hybrid]
+description = "Cloud Claude lead, Codex, Gemini and a local Qwen reviewer"
+
+[teams.hybrid.roles.lead]
+profile = "claude-lab"
+role = "coordinator"
+
+[teams.hybrid.roles.implementation]
+profile = "codex-lab"
+role = "developer"
+
+[teams.hybrid.roles.tests]
+profile = "google-lab"
+role = "test-author"
+
+[teams.hybrid.roles.local_review]
+profile = "qwen-lab"
+role = "reviewer"

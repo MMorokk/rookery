@@ -1,0 +1,72 @@
+# Pinned external tools for `swarmctl doctor` / `deps plan` / `deps install`.
+#
+# `version` values were observed on the reference development machine on
+# 2026-12-17; `version = ...` absent means not yet pinned (tool not installed
+# there). `verified = true` may only be set once the adapter conformance suite
+# (Task 6) has passed against that exact version.
+schema_version = 1
+
+[tools.claude-code]
+executable = "claude"
+version = "2.1.337"
+harness = "claude-code"
+required = true
+install = "npm install -g @anthropic-ai/claude-code@<pinned version>"
+verified = false
+
+[tools.codex]
+executable = "codex"
+harness = "codex"
+required = true
+install = "npm install -g @openai/codex@<pinned version>"
+verified = false
+
+[tools.antigravity]
+executable = "agy"
+harness = "antigravity"
+required = true
+install = "Install the Antigravity CLI (agy) from Google's official distribution"
+verified = false
+
+[tools.qwen-code]
+executable = "qwen"
+harness = "qwen-code"
+required = true
+install = "npm install -g @qwen-code/qwen-code@<pinned version>"
+verified = false
+
+[tools.opencode]
+executable = "opencode"
+version = "2.5.0"
+harness = "opencode"
+required = false
+install = "Install OpenCode from its official release for your platform"
+verified = false
+
+[tools.ollama]
+executable = "ollama"
+version = "0.40.21"
+required = false
+install = "Install Ollama from its official release for your platform"
+verified = false
+
+[tools.git]
+executable = "git"
+version = "2.56.1"
+required = true
+install = "Install Git from your OS package manager"
+verified = false
+
+[tools.podman]
+executable = "podman"
+version = "6.2.1"
+required = false
+install = "Install Podman from your OS package manager (OCI runtimes)"
+verified = false
+
+[tools.tmux]
+executable = "tmux"
+version_args = ["-V"]
+required = false
+install = "Install tmux from your OS package manager (optional monitoring)"
+verified = false

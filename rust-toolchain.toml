@@ -1,0 +1,6 @@
+# Reviewed toolchain pin. The nix dev shell (shell.nix) provides the same
+# rustc 1.99.x; this file is for contributors using rustup.
+[toolchain]
+channel = "1.99"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -1,0 +1,15 @@
+[package]
+name = "swarm-server"
+description = "swarmctl daemon: Axum operator/worker APIs, MCP server and scheduler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+swarm-core.workspace = true

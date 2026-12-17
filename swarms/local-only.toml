@@ -1,0 +1,14 @@
+# All-local team for local-only projects: no cloud profile or route may be
+# authorized, and local-only work never falls back to the cloud.
+schema_version = 1
+
+[teams.local-only]
+description = "Local Qwen lead and reviewer; inference never leaves the machine"
+
+[teams.local-only.roles.lead]
+profile = "qwen-lab"
+role = "coordinator"
+
+[teams.local-only.roles.reviewer]
+profile = "qwen-lab"
+role = "reviewer"

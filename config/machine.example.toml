@@ -1,0 +1,137 @@
+# Trusted machine configuration — EXAMPLE.
+#
+# Copy to your user config directory (outside any worker-writable repository)
+# and replace placeholders. This file never contains credentials: account_ref
+# values are opaque labels for provider-native logins performed inside each
+# runtime. Model IDs below are placeholders and the `verified` flags are
+# operator assertions only — real verification comes from
+# `swarmctl profiles verify` / `swarmctl catalog verify`.
+schema_version = 1
+
+[daemon]
+bind = "127.0.0.1:0"          # loopback only; 0 = ephemeral port
+
+# ---- runtimes (logical labels; the installer provisions them) -------------
+[runtimes.isolated-claude]
+kind = "oci"
+engine = "podman"
+image = "localhost/swarmctl-worker-claude:latest"
+
+[runtimes.isolated-codex]
+kind = "oci"
+engine = "podman"
+image = "localhost/swarmctl-worker-codex:latest"
+
+[runtimes.isolated-google]
+kind = "oci"
+engine = "podman"
+image = "localhost/swarmctl-worker-google:latest"
+
+[runtimes.isolated-local]
+kind = "oci"
+engine = "podman"
+image = "localhost/swarmctl-worker-local:latest"
+
+# ---- profile bindings ------------------------------------------------------
+[bindings.claude-lab]
+provider = "claude"
+harness = "claude-code"
+runtime = "isolated-claude"
+account_ref = "personal-claude"
+default_route = "claude-premium"
+
+[bindings.codex-lab]
+provider = "codex"
+harness = "codex"
+runtime = "isolated-codex"
+account_ref = "personal-codex"
+default_route = "codex-premium"
+
+[bindings.google-lab]
+provider = "google"
+harness = "antigravity"
+runtime = "isolated-google"
+account_ref = "personal-google"
+default_route = "gemini-standard"
+
+[bindings.qwen-lab]
+provider = "local"
+harness = "qwen-code"
+runtime = "isolated-local"
+model_ref = "qwen-small"
+default_route = "qwen-economy"
+
+# ---- local models (spec 10.6) ---------------------------------------------
+[local_models.qwen-small]
+backend = "ollama"
+model = "qwen3.5:9b"
+endpoint = "http://127.0.0.1:11434"
+local_inference_only = true
+max_concurrent = 1
+max_context_tokens = 8192     # smoke-test value; raise after measuring fit
+capabilities = ["read", "review", "message"]
+allowed_projects = ["demo", "private-demo"]
+fallback = "pause"
+
+# ---- model route catalog (spec 6.10.4) ------------------------------------
+[model_routes.qwen-economy]
+profile = "qwen-lab"
+model_ref = "qwen-small"
+tier = "economy"
+billing_mode = "local"
+relative_cost = 1
+verified = false
+
+[model_routes.gemini-standard]
+profile = "google-lab"
+model_id = "<verified Gemini model ID>"
+tier = "standard"
+billing_mode = "subscription"
+relative_cost = 2
+verified = false
+
+[model_routes.codex-premium]
+profile = "codex-lab"
+model_id = "<verified Codex model ID>"
+tier = "premium"
+billing_mode = "subscription"
+relative_cost = 3
+verified = false
+
+[model_routes.claude-premium]
+profile = "claude-lab"
+model_id = "<verified Claude model ID>"
+tier = "premium"
+billing_mode = "subscription"
+relative_cost = 3
+verified = false
+
+# ---- maximum project policy ------------------------------------------------
+[projects.demo]
+repository = "/home/USER/src/demo"   # verified local checkout
+allowed_profiles = ["claude-lab", "codex-lab", "google-lab", "qwen-lab"]
+allowed_routes = ["claude-premium", "codex-premium", "gemini-standard", "qwen-economy"]
+max_agents = 5
+max_minutes = 30
+max_code_review_rounds = 2
+max_plan_review_rounds = 2
+max_plan_review_seconds = 300
+plan_approval = "risk-based"
+max_restarts_per_worker = 1
+allowed_billing_modes = ["subscription", "local"]
+max_estimated_api_usd_micros = 0     # metered API spend disabled
+allow_auto_model_escalation = true
+data_policy = "hybrid"
+allow_push = false
+allow_deploy = false
+allow_cybersecurity = true           # still requires an approved scope per run
+
+[projects.private-demo]
+repository = "/home/USER/src/private-demo"
+allowed_profiles = ["qwen-lab"]
+allowed_routes = ["qwen-economy"]
+max_agents = 2
+max_minutes = 60
+plan_approval = "manual"
+allowed_billing_modes = ["local"]
+data_policy = "local-only"

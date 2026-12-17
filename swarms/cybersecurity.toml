@@ -1,0 +1,49 @@
+# Opt-in authorized defensive security team (spec 6.12). Using it still
+# requires `--mode cybersecurity --scope SCOPE_ID` with an approved,
+# unexpired scope revision; the preset grants no target access by itself.
+schema_version = 1
+
+[teams.cybersecurity]
+description = "Scoped security review/remediation with independent plan review"
+
+[teams.cybersecurity.routing]
+strategy = "cost-first"
+allowed_routes = ["qwen-economy", "gemini-standard", "codex-premium", "claude-premium"]
+max_escalations_per_task = 1
+min_tier_simple = "economy"
+min_tier_moderate = "standard"
+min_tier_complex = "premium"
+min_tier_critical = "premium"
+
+[teams.cybersecurity.roles.lead]
+role = "coordinator"
+routing = "auto"
+candidate_routes = ["codex-premium", "claude-premium"]
+
+[teams.cybersecurity.roles.analyst]
+role = "developer"
+routing = "auto"
+candidate_routes = ["qwen-economy", "gemini-standard", "codex-premium", "claude-premium"]
+
+[teams.cybersecurity.roles.reviewer]
+role = "reviewer"
+routing = "auto"
+candidate_routes = ["claude-premium", "codex-premium", "qwen-economy"]
+
+[teams.cybersecurity.plan_review]
+mode = "auto"
+auto_min_complexity = "moderate"
+auto_on_ambiguous_goal = true
+max_rounds = 2
+max_wall_seconds = 300
+candidate_routes = ["claude-premium", "codex-premium"]
+prefer_distinct_provider = true
+allow_same_model = false
+
+[teams.cybersecurity.security]
+enabled = true
+prefer_verified_specialists = true
+prefer_local_for_sensitive_data = true
+allow_qualified_local_fallback = true
+require_scope = true
+require_review_for_high_risk = true
