@@ -1,0 +1,8 @@
+target/
+.superpowers/
+.worktrees/
+node_modules/
+dashboard/dist/
+*.db
+*.db-wal
+*.db-shm
