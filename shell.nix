@@ -25,7 +25,6 @@ pkgs.mkShell {
     # Native agent CLIs driven by the provider adapters (antigravity-cli is unfree)
     codex
     antigravity-cli # provides `agy`
-    gemini-cli
     qwen-code
     opencode
     ollama
