@@ -36,13 +36,13 @@ impl MachineConfig {
         })
     }
 
-    /// True only if the route runs under a local profile *and* its own local
-    /// model keeps inference local (`local_inference_only = true`).
+    /// True only if the route's profile is local ([`Self::profile_is_local`])
+    /// *and* the route's own local model keeps inference local
+    /// (`local_inference_only = true`). Identical to what
+    /// `route_access_problems` requires for local-only projects.
     pub fn route_is_local(&self, route: &RouteId) -> bool {
         self.model_routes.get(route).is_some_and(|r| {
-            self.bindings
-                .get(&r.profile)
-                .is_some_and(|b| !b.provider.is_cloud())
+            self.profile_is_local(&r.profile)
                 && r.model_ref
                     .as_ref()
                     .and_then(|m| self.local_models.get(m))

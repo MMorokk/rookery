@@ -52,8 +52,9 @@ on redelivery, `failed` after bounded retries).
   `409 conflict`.
 - **Kinds:** `SendMessageRequest.kind` is a `PeerMessageKind`
   (`direct` | `question` | `answer`). `operator` and `system` are not
-  representable on this API and are rejected as `400 validation` by
-  deserialization; only the operator API and the daemon create them.
+  representable on this API and are rejected as `400 bad_request`
+  (the server maps JSON deserialization rejections to `ApiError`, never
+  Axum's default 422); only the operator API and the daemon create them.
 - **Cursor and redelivery:** `check_messages` returns unacked messages with
   `sequence > after_sequence`. A requeued message (`delivered → pending`) is
   given a fresh, higher per-recipient sequence, so it always reappears after

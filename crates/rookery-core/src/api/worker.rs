@@ -124,6 +124,7 @@ pub struct PeerList {
 /// [`MessageKind::Operator`] and [`MessageKind::System`], which only the
 /// operator API and the daemon can produce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum PeerMessageKind {
     /// Direct peer message.

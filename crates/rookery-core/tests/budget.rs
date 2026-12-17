@@ -71,3 +71,29 @@ fn worker_slots_and_spend_are_per_run() {
     assert!(limits.admits(&all, a, &spend(1)).is_err());
     assert!(limits.admits(&all, b, &spend(100)).is_ok());
 }
+
+/// Re-review N2: non-USD spend is refused and never summed as USD.
+#[test]
+fn spend_admission_is_usd_only() {
+    use rookery_core::domain::Currency;
+    let limits = BudgetLimits {
+        max_workers: 1,
+        max_spend_usd_micros: 100,
+        inference_pools: Default::default(),
+    };
+    let run = RunId::new();
+    let eur = |micros| ReservationKind::Spend {
+        amount: Money {
+            currency: Currency::new("EUR").unwrap(),
+            micros,
+        },
+    };
+    let usd = |micros| ReservationKind::Spend {
+        amount: Money::usd_micros(micros),
+    };
+    let err = limits.admits(&[], run, &eur(1)).unwrap_err();
+    assert!(err.contains("USD"), "{err}");
+    // A (legacy) EUR hold is not counted against the USD limit.
+    let all = vec![held(run, eur(100))];
+    assert!(limits.admits(&all, run, &usd(100)).is_ok());
+}

@@ -329,3 +329,35 @@ fn engine_enforces_route_and_local_model_project_allowlists() {
         DenyCode::RouteNotAllowed
     );
 }
+
+/// Re-review N1: a route whose own model is local but whose profile's default
+/// model is remote is not local — the router predicate and the engine agree.
+#[test]
+fn router_local_predicate_matches_engine_for_mixed_routes() {
+    let text = format!(
+        "{}\n{REMOTE_LOCAL}\n[model_routes.mixed]\nprofile = \"remote-lab\"\nmodel_ref = \"qwen-small\"\ntier = \"economy\"\nbilling_mode = \"local\"\n",
+        read("config/machine.example.toml")
+    );
+    let mut machine = MachineConfig::from_toml_str(&text, "machine").unwrap();
+    assert!(!machine.route_is_local(&id("mixed")));
+    let entry = machine
+        .route_entry(
+            &id("mixed"),
+            rookery_core::domain::VerificationStatus::Unverified,
+        )
+        .unwrap();
+    assert!(!entry.is_local());
+
+    // Force it into the local-only project's lists: the engine denies it too.
+    let ws = workspace_with_presets();
+    let mut eff = authorize(&ws, &machine, &id("private-demo"), &id("local-only")).unwrap();
+    eff.limits.allowed_profiles.push(id("remote-lab"));
+    eff.limits.allowed_routes.push(id("mixed"));
+    let p = machine.projects.get_mut(&id("private-demo")).unwrap();
+    p.allowed_profiles.push(id("remote-lab"));
+    let engine = PolicyEngine::new(&eff, &machine);
+    assert_eq!(
+        denied(engine.check_route(&id("mixed"))),
+        DenyCode::LocalOnlyViolation
+    );
+}

@@ -174,7 +174,9 @@ impl BudgetLimits {
     /// atomically. `held_all_runs` must contain the held reservations of
     /// **every** run (only `Held` ones are counted): worker slots and spend
     /// are counted for `request_run` only, inference slots for the pool across
-    /// all runs. Quota reservations are not limited here. Returns a message
+    /// all runs. Spend must be in USD (non-USD requests are refused, matching
+    /// `PolicyEngine::check_spend`; only USD holds are summed). Quota
+    /// reservations are not limited here. Returns a message
     /// for `CapacityExceeded` on refusal.
     pub fn admits(
         &self,
@@ -209,10 +211,18 @@ impl BudgetLimits {
                 }
             }
             ReservationKind::Spend { amount } => {
+                if amount.currency != Currency::usd() {
+                    return Err(format!(
+                        "spend reservations must be in USD (got {}); convert the estimate first",
+                        amount.currency.as_str()
+                    ));
+                }
                 let reserved: u64 = held
                     .filter(|r| r.run_id == request_run)
                     .filter_map(|r| match &r.kind {
-                        ReservationKind::Spend { amount } => Some(amount.micros),
+                        ReservationKind::Spend { amount } if amount.currency == Currency::usd() => {
+                            Some(amount.micros)
+                        }
                         _ => None,
                     })
                     .fold(0u64, u64::saturating_add);
