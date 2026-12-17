@@ -28,3 +28,10 @@ pub mod timestamp;
 pub mod traits;
 
 pub use error::{Error, ExitCode};
+
+/// Product / binary name. Also the directory name under platform config and
+/// state dirs (e.g. `~/.config/rookery`, `~/.local/state/rookery`).
+pub const APP_NAME: &str = "rookery";
+
+/// Prefix for every environment variable the product reads (e.g. `ROOKERY_STATE_DIR`).
+pub const ENV_PREFIX: &str = "ROOKERY_";

@@ -32,6 +32,9 @@ The binding specification is `docs/development-plan.md`; task breakdown is in
   features = [...] }`); versions live in the root `[workspace.dependencies]`.
 
 ## Rules that are never negotiable
+- Naming: product/binary `rookery`, crates `rookery-*`, config dir
+  `~/.config/rookery`, state dir `~/.local/state/rookery`, env prefix
+  `ROOKERY_` (spec text still says `swarmctl`/`swarm-*`: old names).
 - Never log, persist, commit, export or put in argv/URLs any credential or
   token. Use `rookery_core::redact::redact` on any text that may contain
   provider output, and `RedactingMakeWriter` for tracing output.

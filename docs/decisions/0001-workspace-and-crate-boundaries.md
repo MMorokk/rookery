@@ -4,6 +4,9 @@ Status: Accepted (Task 1)
 
 Naming: the product is **rookery** (binary `rookery`, crates `rookery-*`).
 The spec still says `swarmctl` / `swarm-*`; those are the old names.
+User config lives in `~/.config/rookery`, state in `~/.local/state/rookery`
+(platform equivalents elsewhere); environment variables use the `ROOKERY_`
+prefix (`rookery_core::{APP_NAME, ENV_PREFIX}`).
 
 ## Context
 Nine follow-up tasks are built in parallel worktrees. They need a stable
