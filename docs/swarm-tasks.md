@@ -1,4 +1,6 @@
-# swarmctl — swarm execution breakdown
+# rookery — swarm execution breakdown
+
+Naming: the product is **rookery** (binary `rookery`, crates `rookery-*`). The spec still says `swarmctl` / `swarm-*`; those are the old names.
 
 Spec: `docs/development-plan.md` (the binding authority). This file maps the
 plan's section 9 work packages onto dispatchable tasks. Line ranges below refer
@@ -18,15 +20,15 @@ sections 1–3 (lines 1–65) for context.
   `Cargo.lock`; Clap (derive), Tokio, Axum, SQLx + SQLite (WAL), Serde + TOML,
   `rmcp` for MCP, reqwest (rustls), tracing. Ratatui for the TUI. React +
   TypeScript + Vite for the dashboard, embedded into the binary.
-- **Crates (spec 6.3, lines 203–244):** `swarm-cli` (binary `swarmctl`),
-  `swarm-core`, `swarm-store`, `swarm-adapters`, `swarm-runtime`,
-  `swarm-server`, `swarm-tui`. Dependency direction: `swarm-core` depends on no
+- **Crates (spec 6.3, lines 203–244):** `rookery-cli` (binary `rookery`),
+  `rookery-core`, `rookery-store`, `rookery-adapters`, `rookery-runtime`,
+  `rookery-server`, `rookery-tui`. Dependency direction: `rookery-core` depends on no
   provider, UI, DB driver or container engine. Adapters, store and runtime
-  implement traits defined in `swarm-core`. UIs never launch providers or bypass
+  implement traits defined in `rookery-core`. UIs never launch providers or bypass
   policy.
 - **Ownership:** each task owns the crate/directories it names. Do not edit
   another task's crate except to fix a compile break you caused, and record
-  any such edit in your report. Changes to shared contracts in `swarm-core`
+  any such edit in your report. Changes to shared contracts in `rookery-core`
   (`api`, `traits`, domain types) after Task 1 must be additive (new types,
   new optional fields, new trait methods with default impls).
 - **Quality bar:** `cargo fmt --all --check`, `cargo clippy --workspace
@@ -65,7 +67,7 @@ Build:
    (`config/`, `swarms/`, `skills/`, `migrations/`, `scripts/`,
    `tests/{fake-drivers,integration,routing-and-plan,live}/`, `dashboard/`,
    `docs/{contracts,decisions}/`) with README stubs where empty.
-2. `swarm-core`:
+2. `rookery-core`:
    - Strongly typed IDs (run, task, agent/worker, plan, plan revision, message,
      profile, route, scope, reservation) and timestamps.
    - Domain types: Provider kind (claude, codex, google/antigravity, qwen,
@@ -111,12 +113,12 @@ Build:
 Deliverable is the contract every parallel task builds on; favor small,
 explicit, well-documented types over speculative breadth.
 
-### Task 2: swarm-store — SQLite persistence
+### Task 2: rookery-store — SQLite persistence
 
 Spec: 6.6 (401–454), 6.7 (455–462), 6.10.4 reservations (542–621), 6.11.1
 (635–654), 8 restart/recovery rows (830–861), 11.4 backup (1198–1212).
 
-Implement the `swarm-core` store traits on SQLx/SQLite: migrations in
+Implement the `rookery-core` store traits on SQLx/SQLite: migrations in
 `migrations/` (embedded with `sqlx::migrate!`), WAL, single-writer
 daemon lock (exclusive lock file in the state dir), runs/tasks/workers,
 durable messages with idempotent insert, delivery/ack state transitions and
@@ -128,25 +130,25 @@ test with concurrent tasks), usage records, consistent online backup
 Use runtime-checked queries (`sqlx::query`), not compile-time macros, so no
 DATABASE_URL is needed at build time.
 
-### Task 3: swarm-core routing — catalog, classifier, deterministic router
+### Task 3: rookery-core routing — catalog, classifier, deterministic router
 
 Spec: 6.10 entirely (lines 493–630), 5 (144–169) for billing modes.
 
-Implement in `swarm-core/src/routing/`: model catalog loading/verification
+Implement in `rookery-core/src/routing/`: model catalog loading/verification
 status, task complexity + risk classification, quality floors, the
 deterministic least-cost-qualified selection algorithm with tie-breaking and
 recorded explanation, user pins, local-only policy, unknown-cost behavior,
 budgets and reservation requests (pure logic; persistence is Task 2),
 bounded escalation (default one) with evidence retention, and a route
-simulator used by `swarmctl routing simulate`. Implement every acceptance
+simulator used by `rookery routing simulate`. Implement every acceptance
 test in 6.10.5 as a named test in `tests/routing-and-plan/` fixtures or
 crate tests.
 
-### Task 4: swarm-core planning, plan review and cybersecurity mode
+### Task 4: rookery-core planning, plan review and cybersecurity mode
 
 Spec: 6.11 entirely (631–730), 6.12 entirely (731–788).
 
-Implement in `swarm-core/src/planning/` and `swarm-core/src/security/`: goal
+Implement in `rookery-core/src/planning/` and `rookery-core/src/security/`: goal
 intake, versioned plan state machine, review modes off/on/auto, independent
 reviewer routing constraint (distinct model/profile), bounded
 challenge/response debate with cap, grouped clarification questions,
@@ -158,7 +160,7 @@ specialist eligibility evidence, capability-first routing hooks with
 failover to verified local, sensitive-data local-first policy, no routing on
 refusal behavior. Implement every acceptance test in 6.11.4 and 6.12.5.
 
-### Task 5: swarm-runtime — process supervision, Git workspaces, isolation
+### Task 5: rookery-runtime — process supervision, Git workspaces, isolation
 
 Spec: 6.7 (455–462), 6.8 (463–477), 4 phase B fixture (87–108), 7 integrate
 (789–829), 8 isolation/restart/cancellation rows (830–861).
@@ -174,7 +176,7 @@ native / OCI (podman or docker CLI, no socket passed to workers) / VM
 scrubbing so workers get only their assigned credentials dir. Tests use temp
 git repos and short-lived processes.
 
-### Task 6: swarm-adapters — native provider adapters and fake drivers
+### Task 6: rookery-adapters — native provider adapters and fake drivers
 
 Spec: 4 (66–143), 6.6 (401–454), 6.8 (463–477), 10.3–10.6 (951–1102).
 
@@ -189,7 +191,7 @@ the workspace) that speak each protocol, including malformed-output, crash,
 quota-exhausted and approval-request modes, and test every adapter against
 them. Provide opt-in live tests under `tests/live/` gated by env vars.
 
-### Task 7: swarm-server — daemon, operator/worker APIs, MCP, scheduler
+### Task 7: rookery-server — daemon, operator/worker APIs, MCP, scheduler
 
 Spec: 6.4 (246–313), 6.6 (401–454), 6.7 (455–462), 6.8, 7, 8, 10.6
 (1032–1102).
@@ -197,7 +199,7 @@ Spec: 6.4 (246–313), 6.6 (401–454), 6.7 (455–462), 6.8, 7, 8, 10.6
 Implement the daemon: state-dir lock, Axum operator API on loopback with
 random bearer token stored in a 0600 runtime file, origin/host checks, SSE
 event stream, separate narrowly scoped worker API, MCP server via `rmcp`
-(stdio entry `swarmctl mcp serve`) exposing peer tools (send/receive/ack
+(stdio entry `rookery mcp serve`) exposing peer tools (send/receive/ack
 message, list peers, request worker, submit result) routed through policy and
 the store, the scheduler (one authoritative per run; task graph, routing via
 Task 3, plan gates via Task 4, runtime via Task 5, adapters via Task 6),
@@ -207,7 +209,7 @@ restart reconciliation, local inference queue with no cloud fallback.
 Serve embedded dashboard assets (from Task 10's build dir; tolerate absence
 at dev time). Integration tests drive the full system with fake drivers.
 
-### Task 8: swarm-cli — complete command surface, doctor, export/import
+### Task 8: rookery-cli — complete command surface, doctor, export/import
 
 Spec: 6.4 (246–313), 6.5, 11 (1133–1224).
 
@@ -220,7 +222,7 @@ reauthenticate/rename/remove with active-run blocking; secret-free
 traversal, no credentials, rebind profiles on import). Tests: CLI parsing,
 JSON output snapshots, archive validation against malicious archives.
 
-### Task 9: swarm-tui — Ratatui terminal dashboard
+### Task 9: rookery-tui — Ratatui terminal dashboard
 
 Spec: 6.9 (478–492), 9.1 dashboard bullet (876–891).
 
@@ -235,7 +237,7 @@ Spec: 6.9 (478–492), 6.4 auth paragraph (lines ~300–313).
 
 React + TS + Vite in `dashboard/`, one-time auth bootstrap without secrets in
 URLs, SSE events, the same views/controls as the TUI, never renders agent
-output as HTML. Build output embedded into `swarm-server` (rust-embed or
+output as HTML. Build output embedded into `rookery-server` (rust-embed or
 include_dir) behind a cargo feature; `npm ci && npm run build` scripted.
 Component tests with Vitest.
 
