@@ -13,3 +13,6 @@ workspace = true
 
 [dependencies]
 rookery-core.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+async-trait.workspace = true
