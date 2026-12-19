@@ -1,4 +1,4 @@
-# Handover — rookery (2026-12-17)
+# Handover — rookery (2026-12-19)
 
 ## What this is
 
@@ -7,24 +7,35 @@ orchestration daemon. The binding spec is `docs/development-plan.md`. It is
 broken into 11 dispatchable tasks in `docs/swarm-tasks.md`, which also holds
 the **Global Constraints** that bind every task. Read that file first.
 
-## State in one line
+## Current state
 
-**Task 1 (foundation) is done and reviewed. Tasks 2–11 have not started**:
-the Wave 2 agents were stopped before committing anything.
+Tasks 1 through 6 and the two dashboard clients are integrated on the local `rookery` branch. Nothing has
+been pushed. Use this branch for the next wave. The task worktrees are
+historical snapshots and do not include all integration fixes.
 
-## Repository and branches
+| Work | Commit on task branch | Integration notes |
+| --- | --- | --- |
+| SQLite store | 43b1243 | Embedded migrations, WAL recovery, durable messages, reservations, approvals and online backup. See ADR 0014. |
+| Routing | bea6c2c | See docs/contracts/routing.md. Integration commit 4007149 adds dispatch-time accounting. |
+| Planning and authorization | 87b741a | Revalidate exact revision approvals and scope at dispatch and after restart. |
+| Runtime | 19f2894 | Linux procfs and process groups. See docs/contracts/runtime.md and ADR 0011. |
+| Adapters | e4ace51 | Five fake harnesses. See docs/contracts/adapters.md for protocol and verification limits. |
 
-- Repo: `/home/morok/Projects/rookery`, git, never pushed (no remote).
-- `main`: only the plan and `shell.nix` (commit `28bc244`).
-- **`rookery`**: the working branch. HEAD `7f431f3` before this handover
-  commit. All finished work is here.
-- Worktrees `.worktrees/task2` … `.worktrees/task6` on branches `task-2` …
-  `task-6`, all created at `7f431f3`:
-  - task-3 … task-6: clean, no commits. Safe to reuse or delete.
-  - **task-2: 3 uncommitted, partial edits** (rookery-store `Cargo.toml` deps,
-    `Cargo.lock`, a 5-line addition to `rookery-core/src/traits/store.rs`).
-    It's an unfinished start. Look at `git -C .worktrees/task2 diff` and either
-    continue from it or discard it.
+## Wave 3 integration requirements
+
+- Use Router::ceiling and Router::quota_window with SqliteStore::reserve_route.
+  Record observed usage before settling estimates. Stop on unreconciled overrun.
+- Read task and message events from the store. Avoid duplicating events that
+  the store already writes in the same transaction as the state change.
+- The daemon must enforce the project, profile, model, review, approval,
+  operator identity, network and local-only checks at dispatch. Never infer
+  permission from plan output. Load scopes from trusted local storage.
+- Provision the per-worker broker with Manager::bind_broker and serve the
+  authenticated protocol. Verify guest paths and network policy independently.
+- All five adapters currently report automatic=false for identity. Require
+  attended verification. Codex per-turn usage is unknown. Live provider,
+  multi-account, OCI, VM and cross-runtime networking gates are unverified.
+  Do not assume Linux process supervision works on other platforms.
 
 ## Environment
 
@@ -54,8 +65,7 @@ the Wave 2 agents were stopped before committing anything.
 Contents:
 - Cargo workspace with seven crates: `rookery-cli` (binary `rookery`),
   `rookery-core`, `rookery-store`, `rookery-adapters`, `rookery-runtime`,
-  `rookery-server`, `rookery-tui`. Everything except core and a CLI skeleton
-  is an empty stub.
+  `rookery-server`, `rookery-tui`. At this checkpoint the non-core crates were placeholders.
 - `rookery-core`:
   - Typed IDs and domain types.
   - State machines with typed transition errors.
@@ -119,18 +129,10 @@ Full text of the deferred findings is in `docs/handover/ledger.md` and
 
 ## What's next
 
-Run Tasks 2–11 from `docs/swarm-tasks.md` in this order:
-
-1. **Wave 2, in parallel:** Task 2 store, Task 3 routing, Task 4 planning and
-   security, Task 5 runtime, Task 6 adapters plus fake drivers. Each reads
-   only the spec line ranges its task names.
-2. Merge Wave 2 into `rookery`.
-3. **Wave 3, in parallel:** Task 7 server/daemon/MCP/scheduler, Task 8 CLI,
-   Task 9 TUI, Task 10 React dashboard.
-4. **Task 11:** acceptance suite, packaging, `docs/verification-report.md`.
-
-Per task: implement with tests, pass the fmt/clippy/test gate, commit on its
-branch, review, fix, then merge.
+Tasks 7 and 8 remain in separate worktrees. The terminal client is in a607ee2, the web dashboard in d903354, and the Linux packaging scripts in 242a8cb.
+and MCP. Tasks 8 through 10 own the CLI, TUI and dashboard. Then run Task 11
+for acceptance, packaging and the verification report. Keep Cargo commands
+serialized and run the complete repository checks before each commit.
 
 Live-test rules (spec section 8):
 - Real accounts only for tiny, authorized checks.
