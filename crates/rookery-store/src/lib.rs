@@ -1291,8 +1291,13 @@ impl ScopeStore for SqliteStore {
             .await?;
             invalidate(db, scope.created_at, |s| match s {
                 ApprovalSubject::ScopeRevision {
-                    scope_id, digest, ..
-                } => *scope_id == scope.id && digest != &scope.digest,
+                    scope_id,
+                    digest,
+                    revision,
+                } => {
+                    *scope_id == scope.id
+                        && (*revision != scope.revision || digest != &scope.digest)
+                }
                 _ => false,
             })
             .await?;
@@ -1341,6 +1346,15 @@ impl ScopeStore for SqliteStore {
                     to: format!("{to:?}"),
                 }
                 .into());
+            }
+            if to==ScopeState::Approved{
+                let latest=list::<SecurityScope>(db,"scope",Some(id.to_string())).await?.pop().ok_or_else(conflict)?;
+                ensure(latest.revision==revision && latest.verify_digest())?;
+                ensure(list::<Approval>(db,"approval",None).await?.iter().any(|a|{
+                 a.resolved_by==Some(Actor::Operator) && a.authorizes(&s.digest) &&
+                 a.resolved_at.is_some_and(|t|t>=s.created_at && t<s.document.expires_at) &&
+                 matches!(a.subject,ApprovalSubject::ScopeRevision{scope_id,revision:r,..} if scope_id==id && r==revision)
+                }))?;
             }
             s.state = to;
             put(db, "scope", key, id, &s, true).await?;

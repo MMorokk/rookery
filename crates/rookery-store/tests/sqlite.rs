@@ -461,3 +461,76 @@ async fn stale_dispatch_cannot_reuse_quota_or_settled_spend() {
         Err(StoreError::CapacityExceeded(_))
     ));
 }
+
+#[tokio::test]
+async fn scope_restore_requires_current_local_operator_approval() {
+    use rookery_core::security::Scope;
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let document = ScopeDocument {
+        project: ProjectId::new("demo").unwrap(),
+        repositories: vec!["demo".into()],
+        test_environments: vec![],
+        authorization: "operator owns repository".into(),
+        permitted_operations: vec!["read".into()],
+        prohibited_targets: vec![],
+        prohibited_operations: vec![],
+        data_classification: "private".into(),
+        data_policy: DataPolicy::LocalOnly,
+        network_allowlist: vec![],
+        max_minutes: None,
+        expires_at: at(100),
+    };
+    let mut scope = Scope::create(document.clone(), at(1)).unwrap();
+    let first = scope.show().clone();
+    let id = first.id;
+    db.insert_scope_revision(&first).await.unwrap();
+    let approval = Approval {
+        id: ApprovalId::new(),
+        run_id: None,
+        subject: ApprovalSubject::ScopeRevision {
+            scope_id: id,
+            revision: first.revision,
+            digest: first.digest.clone(),
+        },
+        state: ApprovalState::Pending,
+        requested_at: at(2),
+        resolved_by: None,
+        resolved_at: None,
+        reason: None,
+    };
+    db.insert_approval(&approval).await.unwrap();
+    assert!(db
+        .transition_scope(id, first.revision, ScopeState::Draft, ScopeState::Approved)
+        .await
+        .is_err());
+    db.resolve_approval(
+        approval.id,
+        ApprovalState::Granted,
+        &Actor::Operator,
+        None,
+        at(3),
+    )
+    .await
+    .unwrap();
+    db.transition_scope(id, first.revision, ScopeState::Draft, ScopeState::Approved)
+        .await
+        .unwrap();
+    drop(db);
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    assert!(Scope::restore(&db, id, at(100)).await.is_err());
+    assert_eq!(
+        Scope::restore(&db, id, at(4)).await.unwrap().show().state,
+        ScopeState::Approved
+    );
+    scope.revise(document, at(5)).unwrap();
+    db.insert_scope_revision(scope.show()).await.unwrap();
+    assert_eq!(
+        db.get_approval(approval.id).await.unwrap().state,
+        ApprovalState::Stale
+    );
+    assert_eq!(
+        Scope::restore(&db, id, at(6)).await.unwrap().show().state,
+        ScopeState::Draft
+    );
+}
