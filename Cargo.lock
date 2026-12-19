@@ -2309,7 +2309,9 @@ dependencies = [
  "async-trait",
  "crossterm",
  "ratatui",
+ "reqwest",
  "rookery-core",
+ "serde",
 ]
 
 [[package]]

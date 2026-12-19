@@ -2,7 +2,9 @@
 //!
 //! The TUI consumes snapshots from the daemon client. It never reads the store,
 //! launches workers, or makes policy decisions locally.
+mod operator;
 use async_trait::async_trait;
+pub use operator::run;
 use ratatui::{
     backend::Backend,
     layout::{Constraint, Direction, Layout},
@@ -31,6 +33,7 @@ pub struct DashboardSnapshot {
     pub approvals: Vec<ApprovalRow>,
     pub events: Vec<String>,
     pub paused: bool,
+    pub run_state: String,
 }
 #[derive(Clone, Debug)]
 pub struct WorkerRow {
@@ -130,14 +133,17 @@ impl<C: OperatorClient> Dashboard<C> {
 }
 
 pub fn render(frame: &mut Frame<'_>, data: &DashboardSnapshot) {
+    render_area(frame, data, frame.area())
+}
+fn render_area(frame: &mut Frame<'_>, data: &DashboardSnapshot, area: ratatui::layout::Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(5),
             Constraint::Min(8),
             Constraint::Length(7),
         ])
-        .split(frame.area());
+        .split(area);
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
@@ -149,7 +155,11 @@ pub fn render(frame: &mut Frame<'_>, data: &DashboardSnapshot) {
                 ),
                 Span::raw("  "),
                 Span::styled(
-                    if data.paused { "PAUSED" } else { "RUNNING" },
+                    if data.run_state.is_empty() {
+                        "UNKNOWN".into()
+                    } else {
+                        data.run_state.to_uppercase()
+                    },
                     Style::default().fg(if data.paused {
                         Color::Yellow
                     } else {
@@ -252,7 +262,9 @@ pub fn render(frame: &mut Frame<'_>, data: &DashboardSnapshot) {
 }
 fn safe(s: &str) -> String {
     rookery_core::redact::redact(s)
-        .into_owned()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
         .replace('<', "‹")
         .replace('>', "›")
 }
@@ -293,6 +305,7 @@ mod tests {
             approvals: vec![],
             events: vec!["connected".into()],
             paused: false,
+            run_state: "Running".into(),
         };
         t.draw(|f| render(f, &d)).unwrap();
         let b = t.backend();

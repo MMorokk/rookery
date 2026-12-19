@@ -155,12 +155,23 @@ fn assignment(root: &Path, h: H) -> WorkerAssignment {
         env: Default::default(),
     }
 }
+// A concurrently forked process can inherit a writable copy descriptor
+// until exec, making the new program temporarily unexecutable on Linux.
+// Use the already-built binary with a per-harness argv[0].
+fn link_fixture(path: &Path) {
+    let binary = env!("CARGO_BIN_EXE_rookery-fake-drivers");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(binary, path).unwrap();
+    #[cfg(not(unix))]
+    std::fs::copy(binary, path).unwrap();
+}
+
 async fn session(root: &Path, h: H, mode: &str) -> AgentSession {
     let mut a = assignment(root, h);
     if a.provider == ProviderKind::Local {
         a.local_endpoint = Some(ollama().await)
     }
-    std::fs::copy(env!("CARGO_BIN_EXE_rookery-fake-drivers"), &a.executable).unwrap();
+    link_fixture(&a.executable);
     a.env.insert("ROOKERY_FIXTURE".into(), mode.into());
     let adapter = NativeAdapter::new(h)
         .with_local_model(LocalModelRef::new("small").unwrap(), "qwen:4b".into());
@@ -304,7 +315,7 @@ async fn agy_only_accepts_edit_mode_for_a_writer() {
     for read_only in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let mut a = assignment(dir.path(), H::Antigravity);
-        std::fs::copy(env!("CARGO_BIN_EXE_rookery-fake-drivers"), &a.executable).unwrap();
+        link_fixture(&a.executable);
         a.env.insert("ROOKERY_FIXTURE".into(), "edits".into());
         if !read_only {
             a.workspace.read_only = false;
