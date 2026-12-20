@@ -96,6 +96,13 @@ deterministic (RF-14): it reads only sorted maps and order-free reductions.
 It does not go through `escalation_gate`; the recovery driver owns failover
 limits and never fails over a `ContentRefusal`.
 
+Caller obligations: call it only when `resilience.enabled` is true (with it
+off, existing pause-without-fallback behaviour applies); pass
+`machine.account_pools` as `pools`, never a manifest-derived map; and omit or
+set to `None` any `AccountUsage` that is stale (not from the current quota
+window), so it counts as unknown. A `used_fraction` outside `[0, 1]` or
+non-finite is treated as unknown.
+
 - `FailoverRequest { task, role, requirements, previous, previous_quality:
   Option<QualityEvidence>, tried, cooldowns, pools, policy: &ResiliencePolicy,
   usage: &BTreeMap<ProfileName, AccountUsage> }`. `AccountUsage {
@@ -117,6 +124,11 @@ limits and never fails over a `ContentRefusal`.
   existing verification, capability, context, floor and budget checks. A
   bucket matches a route on provider, and on account and model when set; a
   record whose `until` has passed no longer excludes.
+- The previous band is `previous_quality.band`, else the previous route's
+  configured tier; if the previous route is not in the catalog it is the top
+  band (fail closed). If the previous route or its binding cannot be
+  resolved, every cloud candidate is `NotAuthorized` (AP-01 cannot be
+  checked); local candidates still need `allow_local_fallback`.
 - Headroom = `switch_point − used_fraction`, where the switch point is
   `AccountPool::switch_point(binding)` for a pooled profile and the cap for
   an unpooled capped one. Headroom ≤ 0 is `OperatorCap`. A capped binding

@@ -187,7 +187,8 @@ impl Router<'_> {
             .usage
             .get(&entry.profile)
             .and_then(|u| u.used_fraction)
-            .filter(|f| f.is_finite());
+            // Out-of-range or non-finite reports are unknown, never headroom.
+            .filter(|f| (0.0..=1.0).contains(f));
         match used {
             Some(used) if point - used <= 0.0 => {
                 let what = if binding.usage_cap.is_some_and(|c| c.max_fraction <= point) {
@@ -276,7 +277,13 @@ impl Router<'_> {
                     .map(|m| QualityEvidence::measured(p.tier_for(family), m))
             })
         });
-        let prev_band = prev_quality.map_or(class.floor, |q| q.band);
+        // The band is configuration, not measurement. An unresolvable previous
+        // route fails closed: nothing below the top band without authorization.
+        let prev_band = req
+            .previous_quality
+            .map(|q| q.band)
+            .or_else(|| previous.map(|p| p.tier_for(family)))
+            .unwrap_or(QualityTier::Premium);
 
         let hook = |e: &RouteEntry| -> Result<(), Rejection> {
             if let Some(pin) = pin.filter(|p| **p != e.id) {
@@ -299,6 +306,10 @@ impl Router<'_> {
                 return Ok(());
             }
             let not = |reason: &str| Err((RejectCode::NotAuthorized, reason.to_owned()));
+            if prev_provider.is_none() && !e.is_local() {
+                // Without the previous binding AP-01 cannot be checked: fail closed.
+                return not("previous route unresolved, cloud failover blocked");
+            }
             if Some(e.provider) == prev_provider {
                 let pooled = pool.is_some_and(|(_, p)| p.members.contains(&e.profile));
                 if self.account(e) != prev_account && !pooled {

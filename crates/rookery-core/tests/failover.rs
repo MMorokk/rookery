@@ -637,10 +637,77 @@ fn candidate_code_is_optional_on_the_wire() {
         .is_none());
 }
 
+#[test]
+fn previous_band_comes_from_config_without_evidence() {
+    let mut f = fixture();
+    f.leave_unpooled_route();
+    // The failed premium route has no usable probe, so no measured evidence.
+    f.snapshot.status.remove(&id::<RouteId>(CLAUDE));
+    f.cooldowns.extend([
+        cool(
+            ProviderKind::Codex,
+            "personal-codex",
+            BucketState::Exhausted,
+        ),
+        cool_until(
+            ProviderKind::Google,
+            "personal-google",
+            Some("gemini-pro"),
+            BucketState::Exhausted,
+            None,
+        ),
+    ]);
+    let d = f.expect(None, SwitchTier::Provider);
+    assert_eq!(code(&d, GEMINI), Some(RejectCode::QualityBelowFloor));
+    assert_eq!(code(&d, QWEN), Some(RejectCode::QualityBelowFloor));
+    f.req.downgrade_authorized = true;
+    f.expect(Some(GEMINI), SwitchTier::Provider);
+}
+
+#[test]
+fn unresolved_previous_route_fails_closed() {
+    let mut f = fixture();
+    f.pools.clear();
+    f.machine.account_pools.clear();
+    f.previous = id("retired-route");
+    f.task.route = Some(id("retired-route"));
+    f.tried = BTreeSet::from([id("retired-route")]);
+    let d = f.expect(None, SwitchTier::Provider);
+    for r in [OPUS_B, OPUS_C, CLAUDE, CODEX, GEMINI_PRO, GEMINI] {
+        assert_eq!(code(&d, r), Some(RejectCode::NotAuthorized), "{r}");
+    }
+    // The band is unknown, so the local economy route needs authorization.
+    assert_eq!(code(&d, QWEN), Some(RejectCode::QualityBelowFloor));
+    f.req.downgrade_authorized = true;
+    f.expect(Some(QWEN), SwitchTier::Provider);
+    f.resilience.allow_local_fallback = false;
+    let d = f.expect(None, SwitchTier::Provider);
+    assert_eq!(code(&d, QWEN), Some(RejectCode::NotAuthorized));
+}
+
+#[test]
+fn out_of_range_usage_is_unknown() {
+    for bad in [-5.0, 1.5, f64::NAN, f64::INFINITY] {
+        let mut f = fixture();
+        f.used("claude-b", Some(bad));
+        f.used("claude-c", Some(0.9));
+        // Unknown ranks below known headroom, never as huge headroom or at cap.
+        f.expect(Some(OPUS_C), SwitchTier::PoolRoute);
+        f.cap("claude-b", 0.9, false);
+        let d = f.run();
+        assert_eq!(
+            code(&d, OPUS_B),
+            Some(RejectCode::CapUnenforceable),
+            "{bad}"
+        );
+    }
+}
+
 type Outcome = (
     Option<RouteId>,
     SwitchTier,
     BTreeSet<(RouteId, Option<RejectCode>)>,
+    String,
 );
 
 fn outcome(f: &F) -> Outcome {
@@ -651,34 +718,61 @@ fn outcome(f: &F) -> Outcome {
         .iter()
         .map(|c| (c.route.clone(), c.code))
         .collect();
-    (d.selected, d.tier, set)
+    (d.selected, d.tier, set, d.explanation.reason)
+}
+
+fn route_count() -> usize {
+    fixture().snapshot.status.len()
+}
+
+fn usage_value() -> impl Strategy<Value = Option<f64>> {
+    prop_oneof![Just(None), Just(Some(0.5)), Just(Some(0.7))]
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(ProptestConfig::with_cases(64))]
     #[test]
     fn failover_is_order_independent(
-        routes in Just((0..8usize).collect::<Vec<_>>()).prop_shuffle(),
-        cools in Just((0..4usize).collect::<Vec<_>>()).prop_shuffle(),
+        routes in Just((0..route_count()).collect::<Vec<_>>()).prop_shuffle(),
+        cools in Just((0..5usize).collect::<Vec<_>>()).prop_shuffle(),
+        usage_order in Just((0..3usize).collect::<Vec<_>>()).prop_shuffle(),
         exhaust_pool in any::<bool>(),
+        codex_cooled in any::<bool>(),
+        c_capped in any::<bool>(),
+        // Equal values tie pool headroom, exercising pool priority order.
+        b_used in usage_value(),
+        c_used in usage_value(),
+        // Cost 1 ties Codex with the premium Gemini route: RouteId decides.
+        codex_cost in prop_oneof![Just(1u32), Just(10u32)],
     ) {
         let records = [
             cool(ProviderKind::Claude, "acct-a", BucketState::Exhausted),
             cool(ProviderKind::Claude, "acct-b", if exhaust_pool { BucketState::Exhausted } else { BucketState::Healthy }),
-            cool(ProviderKind::Codex, "personal-codex", BucketState::CoolingDown),
+            cool(ProviderKind::Codex, "personal-codex", if codex_cooled { BucketState::CoolingDown } else { BucketState::Healthy }),
             // Overlapping records for one bucket must not depend on order.
             cool(ProviderKind::Claude, "acct-a", BucketState::CoolingDown),
+            cool(ProviderKind::Claude, "acct-c", if exhaust_pool { BucketState::CoolingDown } else { BucketState::Healthy }),
         ];
-        let build = |order: Option<&[usize]>, cools: &[usize]| {
+        let usage = [("claude-b", b_used), ("claude-c", c_used), ("codex-lab", Some(0.3))];
+        let build = |order: Option<&[usize]>, cools: &[usize], uses: &[usize]| {
             let mut f = fixture_ordered(order);
             f.cooldowns = cools.iter().map(|i| records[*i].clone()).collect();
-            f.cap("claude-c", 0.9, false);
-            f.used("claude-b", Some(0.5));
-            f.status(GEMINI_PRO).quality.success_permille = 880;
+            for i in uses {
+                let (p, u) = usage[*i];
+                f.used(p, u);
+            }
+            if c_capped {
+                f.cap("claude-c", 0.9, false);
+            }
+            f.machine
+                .model_routes
+                .get_mut(&id::<RouteId>(CODEX))
+                .unwrap()
+                .relative_cost = Some(codex_cost);
             f
         };
-        let base = build(None, &[0, 1, 2, 3]);
-        let shuffled = build(Some(&routes), &cools);
+        let base = build(None, &[0, 1, 2, 3, 4], &[0, 1, 2]);
+        let shuffled = build(Some(&routes), &cools, &usage_order);
         prop_assert_eq!(outcome(&base), outcome(&shuffled));
     }
 }
