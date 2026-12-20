@@ -146,3 +146,28 @@ Live-test rules (spec section 8):
 - `.superpowers/sdd/swarm-tasks/`: gitignored scratch. Per-task briefs
   (`task-N-brief.md`) with the Global Constraints prepended, plus review
   diffs.
+
+## Session handover (2026-12-20)
+
+### Integrated state
+
+The working tree was clean after commit `abe8359` (`Connect daemon scheduling, planning and worker APIs to the CLI and dashboards`). No changes were pushed. The commit integrates Tasks 1–11, including the daemon/worker/operator APIs, CLI, Ratatui terminal client, React dashboard, acceptance fixture, CI and Linux release packaging. Task 11 also adds two additive `rookery-core` changes: a durable task-result submission event carrying the submitted commit and a `Debate::questions()` accessor used to keep operator clarification IDs aligned with debate state.
+
+### Verification actually completed
+
+- `nix-shell --run 'cargo fmt --all --check'` passed.
+- `nix-shell --run 'cargo clippy --workspace --all-targets -- -D warnings'` passed.
+- `nix-shell --run 'cargo test --workspace --locked'` passed, 195 tests. Two opt-in live tests are ignored by default.
+- Dashboard build and Vitest passed, 19 tests. Embedded dashboard API tests passed, 7 tests.
+- Disposable CLI/daemon and browser smoke checks passed, including one-time browser bootstrap, authenticated status, and rejection of bootstrap-code replay.
+- The stdio MCP handshake test passed.
+- The opt-in installed-version probe passed for Claude Code, Codex, Antigravity, Qwen Code, and OpenCode.
+- The opt-in Qwen Code turn against local Ollama (`qwen3.5:4b`) passed with `LOCAL_OK`. It did not test tool use or block public egress.
+
+The full commands, evidence and caveats are in `docs/verification-report.md`.
+
+### Follow-up work
+
+Do not treat the repository as production-release verified. GitHub CI/release jobs and a production release build were not run. Live multi-provider collaboration, two accounts for one provider, OCI/VM isolation, cross-runtime networking, independent review of a deliberately defective commit, and guest cancellation remain unverified. Dependency installation reports reviewed commands for the operator and does not run them automatically.
+
+The old “Findings from the original Task 1 review” section below is historical. Check each item against current code before taking it on. In particular, single-profile run authorization has since been wired through a restricted synthesized team. Start any follow-up from the root `rookery` checkout and re-run the required checks before committing. Never push from the agent.
