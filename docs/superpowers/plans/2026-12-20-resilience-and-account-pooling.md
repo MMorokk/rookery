@@ -287,6 +287,12 @@
   - Counters: a failover counts when `commit_dispatch_intent` succeeds. At the cap, the task blocks with operator options in the event.
   - Operator caps (spec §7.8): before every dispatch and on every usage event, compare the account's reported used fraction with `binding.effective_cap()`. At or above the cap, record a `CooldownRecord { state: Exhausted, reset_source: <provider reset if known>, last_incident: <IncidentReport with evidence "operator cap"> }` for that bucket. Stop starting new turns on it, and route new work per policy. A turn already running is not killed. Its overshoot (used − cap) goes into the run event so the operator sees it.
   - Unrelated tasks keep dispatching throughout.
+  - Graceful handoff (spec §7.9):
+    - `ResiliencePolicy` gains `#[serde(default = "0.95")] handoff_threshold: f64`. It is additive, validated finite in (0,1], and a manifest may only lower it.
+    - Handoff point = `AccountPool::switch_point(binding)` when pooled, else `min(effective_cap, handoff_threshold)`.
+    - At a usage event at or above the handoff point: start no new turn on that account, and let the running turn finish. Use `AdapterSession` graceful stop if the trait has one, else drain at turn end. Then run the recovery transaction with the reason "approaching limit".
+    - Hard cut: build a handoff note from the attempt's recorded events since the last checkpoint. Redact it, cap it at 8 KiB, and wrap it as untrusted data. Store it with the recovery record (additive optional field) and pass it to the replacement with the plan and checkpoint.
+    - All routes exhausted: every affected task is checkpointed in `Waiting{Capacity}` with its note, holds no slots, and the run is never failed. The wake timer resumes it on any eligible route, including another provider.
 
 - [ ] **Step 1: Write failing e2e tests** (fake drivers):
   - `rf01_quota_mid_task_replaced_others_continue`
@@ -300,6 +306,9 @@
   - `recovery_resumes_after_restart_in_each_state` (Review Focus 1: kill the daemon at each state, restart, and assert exactly one active writer and one debit)
   - `ap01_no_pool_no_rotation`, `ap03_pool_route_switch_counts_failover`, `ap04_pool_exhausted_switches_provider`, `ap06_cap_reached_mid_run_stops_new_turns_and_fails_over`, `ap06_overshoot_reported_not_hidden`
   - `resume_run_does_not_clear_other_runs_pauses`
+  - `gh01_handoff_point_crossed_finishes_turn_then_fails_over` (fake mode `usage-threshold:<f>`, no 429 emitted)
+  - `gh02_hard_cut_passes_redacted_capped_note_to_replacement`
+  - `gh03_all_providers_exhausted_tasks_wait_checkpointed_then_resume_on_other_provider`
   - `rf15_crash_between_submission_and_receipt_needs_reconciliation`: an `Unknown` effect blocks handoff in `NeedsReview`. The replacement worker's identical intent returns the existing `op`, and no second dispatch happens. The driver also refuses handoff while `list_unresolved_effects` is non-empty (the GUI actions from the computer-use plan feed in through the same check).
   - existing `e2e_quota_exhaustion_pauses_without_fallback` stays unchanged and green
 - [ ] **Step 2:** `nix-shell --run 'cargo test -p rookery-server --test resilience_e2e'`. Expected: FAIL.
