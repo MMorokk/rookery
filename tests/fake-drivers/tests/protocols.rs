@@ -249,11 +249,16 @@ async fn errors_are_classified_and_unsupported_approvals_fail_closed() {
             ("approval", UnsupportedCapability),
         ] {
             let dir = tempfile::tempdir().unwrap();
+            let mut incident_class = None;
             let mut s = session(dir.path(), h, mode).await;
             submit(&s).await;
             loop {
                 match next(&mut s).await {
                     AdapterEvent::SessionStarted { .. } => {}
+                    // Deliberate minimal change: an incident precedes its Error.
+                    AdapterEvent::Incident(r) => {
+                        incident_class = Some(r.class);
+                    }
                     AdapterEvent::ApprovalRequested { request_id, .. }
                         if h == H::Codex && mode == "approval" =>
                     {
@@ -279,6 +284,9 @@ async fn errors_are_classified_and_unsupported_approvals_fail_closed() {
                     }
                     AdapterEvent::Error { class: actual, .. } => {
                         assert_eq!(actual, class, "{h} {mode}");
+                        if let Some(c) = incident_class {
+                            assert_eq!(c, actual, "{h} {mode} incident class");
+                        }
                         break;
                     }
                     other => panic!("{h} {mode} got {other:?}"),

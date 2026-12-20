@@ -287,11 +287,11 @@ impl Control {
         }
         events
     }
-    /// Attach the assigned quota bucket to a typed incident. Heuristic
-    /// matches keep their `FailureClass` on the error but are not streamed
-    /// as incidents, so message text can never drive cooldown state.
+    /// Attach the assigned quota bucket to an incident. Heuristic incidents
+    /// are streamed too; they carry no `retry_after`, so nothing is inferred
+    /// from message text.
     fn stamp(&self, report: Option<IncidentReport>) -> Option<IncidentReport> {
-        let mut r = report.filter(|r| r.confidence == Confidence::Typed)?;
+        let mut r = report?;
         r.bucket = Some(match r.class {
             F::ModelRetired => QuotaBucket {
                 scope: BucketScope::Model,

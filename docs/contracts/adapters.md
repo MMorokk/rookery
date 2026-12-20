@@ -80,10 +80,10 @@ fields (HTTP `status`, error `type`/`code`, `retry_after` or a `Retry-After`
 header, `resets_in_seconds`, `resets_at`) give `Confidence::Typed` and may set
 `retry_after` (validated by `parse_retry_after`). Message text gives
 `Confidence::Heuristic` and never sets `retry_after`. A bare 429 is
-`RateLimited`, never `QuotaExhausted`. Sessions stream only typed incidents,
+`RateLimited`, never `QuotaExhausted`. Sessions stream every incident (typed or heuristic),
 immediately before the matching `Error`, with the assignment's provider and
-account as the bucket (model scope for `ModelRetired`). Heuristic matches
-still set the `Error` class but produce no `Incident` event.
+account as the bucket (model scope for `ModelRetired`). Heuristic incidents
+carry no `retry_after`.
 
 Live gate unverified for every harness: the error field names above are
 implemented against the fake-driver fixture and the providers' documented
