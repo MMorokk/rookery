@@ -67,6 +67,13 @@ pub enum EventKind {
         /// Reason.
         reason: Option<String>,
     },
+    /// Assigned worker submitted an exact commit for task review.
+    TaskResultSubmitted {
+        /// Task.
+        task_id: TaskId,
+        /// Submitted commit.
+        commit: crate::ids::CommitSha,
+    },
     /// Worker spawned.
     WorkerSpawned {
         /// Worker.

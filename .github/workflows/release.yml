@@ -12,6 +12,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
+      CARGO_BUILD_JOBS: "3"
       ROOKERY_RELEASE_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v4
@@ -19,7 +20,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Validate release label
         shell: bash
-        run: [[ "$ROOKERY_RELEASE_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+        run: |
+          [[ "$ROOKERY_RELEASE_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
       - name: Verify
         run: |
           cargo fmt --all --check
@@ -27,8 +29,12 @@ jobs:
           cargo test --workspace --locked
       - name: Build dashboard assets
         run: ./dashboard/build.sh
+      - name: Verify dashboard and embedded routes
+        run: |
+          npm --prefix dashboard test
+          cargo test --locked -p rookery-server --features embed-dashboard --test api_and_broker
       - name: Build binary
-        run: cargo build --release --locked -p rookery-cli
+        run: cargo build --release --locked -p rookery-cli --features rookery-server/embed-dashboard
       - name: Package Linux binary and dashboard
         shell: bash
         run: |

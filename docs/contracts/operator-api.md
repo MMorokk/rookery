@@ -81,3 +81,14 @@ Status: accepted contract (Task 1). DTOs: `rookery_core::api::operator`
 ## Exit codes
 See ADR 0006 (`rookery_core::error::ExitCode`). A client maps `ApiError.code`
 with `ErrorCode::exit_code`; connection failure is exit 7.
+
+## Attended calibration
+
+The profile and catalog route verification POST endpoints accept the optional
+boolean query parameter `attest_calibration`. It defaults to false. Only use
+`true` after witnessing a successful task and tool call and checking identity,
+model and billing in the intended runtime. The CLI exposes this as
+`--attest-calibration`. The probe must still pass. Inspect the returned
+verification state even on HTTP 200. A failed route verification removes
+previous readiness. An attestation supplies one successful sample and no
+latency estimate. Route readiness must be re-established after daemon restart.

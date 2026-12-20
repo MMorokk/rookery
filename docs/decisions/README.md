@@ -16,3 +16,4 @@ rewriting history.
 | [0008](0008-adapters-spawn-through-runtime.md) | Adapters spawn processes only through a runtime-bound launcher |
 | [0011](0011-runtime-boundaries.md) | Runtime ownership, isolated worker channels and restart reconciliation |
 | [0014](0014-sqlite-store.md) | SQLite locking, transactions, record encoding and backup |
+| [0015](0015-daemon-dispatch-and-events.md) | Daemon startup, worker process identity, calibration and durable SSE ordering |

@@ -1,4 +1,4 @@
-# Handover — rookery (2026-12-19)
+# Handover — rookery (2026-12-20)
 
 ## What this is
 
@@ -9,7 +9,7 @@ the **Global Constraints** that bind every task. Read that file first.
 
 ## Current state
 
-Tasks 1 through 6 and the two dashboard clients are integrated on the local `rookery` branch. Nothing has
+The core, store, adapters, runtime, daemon, CLI and both dashboard clients are integrated on the local `rookery` branch. Nothing has
 been pushed. Use this branch for the next wave. The task worktrees are
 historical snapshots and do not include all integration fixes.
 
@@ -21,7 +21,7 @@ historical snapshots and do not include all integration fixes.
 | Runtime | 19f2894 | Linux procfs and process groups. See docs/contracts/runtime.md and ADR 0011. |
 | Adapters | e4ace51 | Five fake harnesses. See docs/contracts/adapters.md for protocol and verification limits. |
 
-## Wave 3 integration requirements
+## Integration invariants
 
 - Use Router::ceiling and Router::quota_window with SqliteStore::reserve_route.
   Record observed usage before settling estimates. Stop on unreconciled overrun.
@@ -111,14 +111,14 @@ signatures.
 - Tasks 2–6 and 7–10 may run in parallel worktrees. Each task owns its crate.
   Edits to `rookery-core` after Task 1 must be additive only.
 
-## Deferred findings (fix during later tasks or the final review)
+## Findings from the original Task 1 review
 
 - Binding's `allowed_projects` for a profile's default local model is never
   checked. Fix when wiring the policy in Task 7.
 - `PolicyEngine::check_provider` is still public; callers should use
   `check_route`.
 - Redaction over-masks and under-masks in places.
-- Single-profile runs (`CreateRunRequest.profile`) can't be authorized.
+- The integrated operator API now constructs a restricted team for single-profile requests.
 - Two possible sources of truth for profiles.
 - `Ack::default()` contradicts its doc comment.
 - Omitted manifest fields take defaults instead of the machine's values.
@@ -129,10 +129,7 @@ Full text of the deferred findings is in `docs/handover/ledger.md` and
 
 ## What's next
 
-Tasks 7 and 8 remain in separate worktrees. The terminal client is in a607ee2, the web dashboard in d903354, and the Linux packaging scripts in 242a8cb.
-and MCP. Tasks 8 through 10 own the CLI, TUI and dashboard. Then run Task 11
-for acceptance, packaging and the verification report. Keep Cargo commands
-serialized and run the complete repository checks before each commit.
+The daemon and CLI are integrated in the root checkout. Use the root branch for new work. See [getting started](../README.md) for the disposable fixture, and [verification results](verification-report.md) for coverage and remaining work. Keep Cargo commands serialized and run all three workspace checks before committing.
 
 Live-test rules (spec section 8):
 - Real accounts only for tiny, authorized checks.

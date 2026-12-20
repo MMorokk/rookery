@@ -1,45 +1,25 @@
-//! `rookery` — portable AI-agent orchestration CLI.
-//!
-//! This is the foundation entry point: it parses global flags and prints help
-//! or the version. The full command surface (spec 6.4) is implemented by
-//! Task 8 using the DTOs in `rookery_core::api`.
+//! `rookery` — portable Rust AI-agent orchestration CLI.
 
+use std::io;
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser};
+use clap::Parser;
+use rookery_cli::cli::Cli;
+use rookery_cli::commands::execute;
+use rookery_core::redact::RedactingMakeWriter;
 
-/// Portable Rust orchestration daemon and CLI for AI coding agents.
-#[derive(Debug, Parser)]
-#[command(name = "rookery", version, about, long_about = None)]
-struct Cli {
-    /// Emit machine-readable JSON instead of human output.
-    #[arg(long, global = true)]
-    json: bool,
-}
+#[tokio::main]
+async fn main() -> ExitCode {
+    // Initialize redacting tracing subscriber (ADR 0007).
+    let _ = tracing_subscriber::fmt()
+        .with_writer(RedactingMakeWriter::new(io::stderr))
+        .with_target(false)
+        .without_time()
+        .try_init();
 
-fn main() -> ExitCode {
     let cli = Cli::parse();
-    if cli.json {
-        println!(
-            "{{\"name\":\"rookery\",\"version\":\"{}\",\"api_version\":\"{}\"}}",
-            env!("CARGO_PKG_VERSION"),
-            rookery_core::api::API_VERSION
-        );
-        return ExitCode::from(rookery_core::error::ExitCode::Success.code());
-    }
-    // No subcommands exist yet: show help and exit successfully.
-    Cli::command().print_help().ok();
-    println!();
-    ExitCode::from(rookery_core::error::ExitCode::Success.code())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Cli;
-    use clap::CommandFactory;
-
-    #[test]
-    fn clap_definition_is_consistent() {
-        Cli::command().debug_assert();
-    }
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    let code = execute(cli, &mut stdout, &mut stderr).await;
+    ExitCode::from(code.code())
 }

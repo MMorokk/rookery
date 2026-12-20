@@ -8,6 +8,7 @@ permissions:
   contents: read
 
 env:
+  CARGO_BUILD_JOBS: "3"
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
 
@@ -39,3 +40,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+      - name: Verify embedded dashboard
+        run: |
+          ./dashboard/build.sh
+          npm --prefix dashboard test
+          cargo test --locked -p rookery-server --features embed-dashboard --test api_and_broker

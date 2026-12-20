@@ -11,13 +11,35 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[lib]
+name = "rookery_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "rookery"
 path = "src/main.rs"
 
 [dependencies]
 rookery-core.workspace = true
+rookery-server.workspace = true
+rookery-tui.workspace = true
 clap.workspace = true
+hex.workspace = true
+regex.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "time", "process", "signal", "fs", "sync"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "macros", "io-util", "time", "sync"] }

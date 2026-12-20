@@ -11,7 +11,9 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ./dashboard/build.sh
-cargo build --release --locked -p rookery-cli
+npm --prefix dashboard test
+cargo test --locked -p rookery-server --features embed-dashboard --test api_and_broker
+cargo build --release --locked -p rookery-cli --features rookery-server/embed-dashboard
 artifact="$out/rookery-${version}-$(rustc -vV | sed -n 's/^host: //p')"
 install -m 0755 target/release/rookery "$artifact"
 cp -a dashboard/dist "$out/dashboard"

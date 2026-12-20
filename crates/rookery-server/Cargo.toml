@@ -11,5 +11,33 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+embed-dashboard = ["dep:rust-embed"]
+
 [dependencies]
 rookery-core.workspace = true
+rookery-store.workspace = true
+rookery-runtime.workspace = true
+rookery-adapters.workspace = true
+
+async-trait.workspace = true
+axum.workspace = true
+futures.workspace = true
+hex.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls"] }
+rmcp = { workspace = true, features = ["server", "transport-io"] }
+rust-embed = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tower.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower = { workspace = true, features = ["util"] }

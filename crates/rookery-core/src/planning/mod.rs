@@ -170,6 +170,10 @@ impl Debate {
     pub fn decisions(&self) -> &[Decision] {
         &self.decisions
     }
+    /// Clarifications with the same stable IDs used by the durable operator API.
+    pub fn questions(&self) -> &[ClarificationQuestion] {
+        &self.questions
+    }
     /// Group only real blockers, without repeating answered questions after restart.
     pub fn blockers(&self) -> Vec<&ClarificationQuestion> {
         self.questions

@@ -2,7 +2,7 @@
 
 ## Build locally
 
-From the repository root, enter the checked-in Nix development environment and run `scripts/release.sh v0.1.0`. The script runs formatting, Clippy, workspace tests, builds the dashboard with its npm lockfile, and performs a locked release build. It writes the binary, standalone dashboard assets, version output, and SHA-256 manifest to `dist/`. It builds only the current host target and never publishes artifacts. The server currently does not embed or serve the generated dashboard assets, so they are shipped separately and require a future server integration before the browser UI is available from the release binary.
+From the repository root, enter the checked-in Nix development environment and run `scripts/release.sh v0.1.0`. The script runs formatting, Clippy, workspace tests, builds the dashboard with its npm lockfile, and performs a locked release build. It writes the binary, standalone dashboard assets, version output, and SHA-256 manifest to `dist/`. It builds only the current host target and never publishes artifacts. Release builds enable `rookery-server/embed-dashboard` and serve the bundled assets on the loopback operator listener. See [getting started](../README.md) for a disposable session.
 
 ## Install a reviewed binary
 
