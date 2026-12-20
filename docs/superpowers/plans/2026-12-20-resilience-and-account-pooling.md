@@ -134,7 +134,9 @@
   - `TeamPreset.efficiency: Option<EfficiencyPolicy>` (skip if none)
   - `pub struct AccountPool { provider: ProviderKind, members: Vec<ProfileName> /*priority order*/, switch_threshold: f64 /*0.98*/, in_session: bool /*true*/, terms_acknowledged: bool }`
   - `MachineConfig.account_pools: BTreeMap<PoolName, AccountPool>` (`#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]`). Add `PoolName` to `ids.rs` using the existing newtype macro.
+  - Spec §7.8: `ProfileBinding.usage_cap: Option<UsageCap>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`), where `pub struct UsageCap { pub max_fraction: f64, #[serde(default)] pub allow_unknown_usage: bool /*false*/ }`. There is also `fn ProfileBinding::effective_cap(&self) -> f64`, which returns `max_fraction`, or 1.0 when no cap is set. A pool member's effective switch point is `min(pool.switch_threshold, binding.effective_cap())`. Expose that as `fn AccountPool::switch_point(&self, binding: &ProfileBinding) -> f64`.
 - Validation (`ConfigError` with the existing style):
+  - `usage_cap.max_fraction` must be finite and in (0, 1]. It is rejected on local bindings, because they have no provider quota.
   - percents must be in 1..=100
   - `retry_initial_ms ≤ retry_max_ms`
   - `switch_threshold` must be finite and in (0, 1]
@@ -150,6 +152,12 @@
   - `invalid_percent_rejected` (0 and 101)
   - `pool_validation`: rejects one member, mixed providers, a local binding, a duplicate membership, and an unacknowledged pool. Each case asserts the error message names the field.
   - `manifest_cannot_loosen_resilience`: machine `max_failovers_per_task=1`, manifest 5, so the effective value is 1
+  - `usage_cap_validation_and_switch_point`:
+    - rejects 0, 1.5 and NaN, and rejects a cap on a local binding
+    - `effective_cap()` is 1.0 with no cap
+    - a pool with threshold 0.98 and a member capped at 0.9 gives a switch point of 0.9
+    - with a cap of 0.99, the switch point is 0.98
+  - `existing_binding_digest_unchanged_without_cap`: a binding with no cap serializes byte-identically to HEAD.
   - `existing_policy_digest_unchanged`: compute the `EffectivePolicy` digest for each `config/*.example.toml` with no new sections and assert it equals the digest computed at HEAD before this task. Record the literal values in the test.
   - `example_configs_still_parse` (the existing fixture test keeps passing, plus a new `config/machine.example.toml` pool example commented as opt-in)
 - [ ] **Step 2:** `nix-shell --run 'cargo test -p rookery-core --test config'`. Expected: FAIL.
@@ -203,13 +211,13 @@
 **Interfaces:**
 - Consumes: Task 1 `QuotaBucket`, Task 3 `AccountPool`/`ResiliencePolicy`, Task 4 `CooldownRecord`.
 - Produces:
-  - `pub enum RejectCode { CoolingDown, Exhausted, NotAuthorized, LocalOnly, StrictPin, QualityBelowFloor, Capability, Context, Budget, ReviewIndependence, Capacity }` (`#[non_exhaustive]`)
+  - `pub enum RejectCode { CoolingDown, Exhausted, NotAuthorized, LocalOnly, StrictPin, QualityBelowFloor, Capability, Context, Budget, ReviewIndependence, Capacity, OperatorCap, CapUnenforceable }` (`#[non_exhaustive]`)
   - `pub struct FailoverRequest<'a> { task: &'a Task, requirements: Requirements, previous: &'a RouteId, previous_quality: Option<QualityEvidence>, tried: &'a BTreeSet<RouteId>, cooldowns: &'a [CooldownRecord], pools: &'a BTreeMap<PoolName, AccountPool>, policy: &'a ResiliencePolicy }`
   - `pub struct FailoverDecision { pub selected: Option<RouteId>, pub tier: SwitchTier, pub explanation: RouteDecision /*existing, with codes*/ }`
   - `impl Router<'_> { pub fn select_failover(&self, req: &FailoverRequest) -> FailoverDecision }`
 - Algorithm (fixed by spec §7.2 and §7.7):
   1. Apply all existing hard filters plus: exclude any route whose bucket is `CoolingDown`/`Exhausted`/`CircuitOpen`. Exclude `tried`. A strict pin (with `respect_strict_pins`) gives `selected=None` and `StrictPin`.
-  2. **Tier PoolRoute:** if the previous route's profile is in a pool, the candidates are routes on the *same model* bound to other pool members. Order them by verified remaining quota fraction descending, then pool priority order, then `RouteId`. If any qualify, return the first.
+  2. **Tier PoolRoute:** if the previous route's profile is in a pool, the candidates are routes on the *same model* bound to other pool members. Order them by verified headroom descending, then pool priority order, then `RouteId`. If any qualify, return the first. Headroom is measured against the cap (spec §7.8): `switch_point − used_fraction`, where `switch_point = AccountPool::switch_point(binding)`. A member with headroom ≤ 0 gets `RejectCode::OperatorCap`. A capped member with unknown usage and `allow_unknown_usage = false` gets `RejectCode::CapUnenforceable`. Both codes also apply to any capped route at every tier, pooled or not.
   3. **Tier Provider:** only if `allow_cross_provider` (or the candidate is local and `allow_local_fallback`) holds. Group by quality band ≥ the previous band. Inside the group: smallest shortfall versus the previous measured success rate (only if every member has evidence on the same benchmark version; otherwise skip this key and mark `limited_confidence`), then optional-tool coverage, then the configured cost/latency strategy, then `RouteId`. A lower band requires `requirements.downgrade_authorized`.
   4. The decision records every rejection with its `RejectCode`.
 
@@ -217,6 +225,9 @@
   - `failover_prefers_higher_success_over_cheaper`: previous success 92%, candidates 93% (cost 10) and 88% (cost 1), so 93% wins (the spec §7.2 example)
   - `failover_excludes_cooling_buckets`
   - `pool_member_with_more_headroom_wins` (remaining 0.4 beats 0.1, regardless of priority)
+  - `headroom_measured_against_cap`: member A has used 0.5 with cap 0.6 (headroom 0.1), member B has used 0.7 with no cap (headroom 0.28 against the 0.98 threshold). B wins.
+  - `capped_account_at_cap_rejected_operator_cap` (pooled and unpooled routes)
+  - `capped_unknown_usage_rejected_unless_allowed` (AP-06)
   - `pool_exhausted_falls_to_provider_tier`
   - `no_pool_never_selects_same_provider_other_account` (AP-01)
   - `pool_switch_respects_local_only_and_strict_pin` (Review Focus 5)
@@ -274,6 +285,7 @@
   - `resume_run` no longer clears global pause state. It re-evaluates only that run's tasks.
   - Restart: in-flight `Held` reservations for attempts still marked `launched` without a settlement are kept, not released. Recovery records in non-terminal states resume from their recorded state.
   - Counters: a failover counts when `commit_dispatch_intent` succeeds. At the cap, the task blocks with operator options in the event.
+  - Operator caps (spec §7.8): before every dispatch and on every usage event, compare the account's reported used fraction with `binding.effective_cap()`. At or above the cap, record a `CooldownRecord { state: Exhausted, reset_source: <provider reset if known>, last_incident: <IncidentReport with evidence "operator cap"> }` for that bucket. Stop starting new turns on it, and route new work per policy. A turn already running is not killed. Its overshoot (used − cap) goes into the run event so the operator sees it.
   - Unrelated tasks keep dispatching throughout.
 
 - [ ] **Step 1: Write failing e2e tests** (fake drivers):
@@ -286,7 +298,7 @@
   - `rf11_racing_handlers_one_attempt`
   - `rf13_deadline_before_reset_expires` and `rf13_cancel_during_wake_not_resurrected`
   - `recovery_resumes_after_restart_in_each_state` (Review Focus 1: kill the daemon at each state, restart, and assert exactly one active writer and one debit)
-  - `ap01_no_pool_no_rotation`, `ap03_pool_route_switch_counts_failover`, `ap04_pool_exhausted_switches_provider`
+  - `ap01_no_pool_no_rotation`, `ap03_pool_route_switch_counts_failover`, `ap04_pool_exhausted_switches_provider`, `ap06_cap_reached_mid_run_stops_new_turns_and_fails_over`, `ap06_overshoot_reported_not_hidden`
   - `resume_run_does_not_clear_other_runs_pauses`
   - `rf15_crash_between_submission_and_receipt_needs_reconciliation`: an `Unknown` effect blocks handoff in `NeedsReview`. The replacement worker's identical intent returns the existing `op`, and no second dispatch happens. The driver also refuses handoff while `list_unresolved_effects` is non-empty (the GUI actions from the computer-use plan feed in through the same check).
   - existing `e2e_quota_exhaustion_pauses_without_fallback` stays unchanged and green
@@ -330,7 +342,7 @@
   - `pub struct ProxyHandle { pub endpoint: SocketAddr /*127.0.0.1:0*/, pub worker_token: SecretString }`, from `AccountProxy::bind_worker(&self, worker: WorkerId, pool: PoolName, upstream: Url) -> Result<ProxyHandle, ProxyError>`
   - `pub enum ProxyCompat { Verified, Unverified, Incompatible }` per `HarnessKind`, held in a const table in `account_proxy/mod.rs`. Only `Verified` harnesses use tier 1. Initially every harness is `Unverified` except where Step 0 proves otherwise, so tier 1 stays inactive until it is verified live.
 - Switch rule (`switch.rs`, a pure function so it can be unit-tested): `fn choose_member(pool, current, usage: &BTreeMap<ProfileName, UsageFraction>, cooldowns, creds_valid: &BTreeSet<ProfileName>) -> MemberChoice`, with `MemberChoice::{Stay, SwitchTo(ProfileName), FallBackToRoute(Reason)}`.
-  - Switch when the current member's reported fraction is ≥ `switch_threshold` or the response was a typed quota exhaustion.
+  - Switch when the current member's reported fraction is ≥ `pool.switch_point(binding)` (the lower of `switch_threshold` and the member's operator cap, spec §7.8) or the response was a typed quota exhaustion.
   - The target is the eligible member with the most headroom. A member is eligible only if it is not cooling down and its credential has not expired (`expires_at > now + 60s`).
   - If no member is eligible, return `FallBackToRoute`. The scheduler then applies Task 7 tier 2/3 at the next checkpoint.
 - Request handling:
@@ -348,6 +360,7 @@
   - Anything not confirmed stays `Unverified` and is marked "live gate unverified".
 - [ ] **Step 1: Write failing tests** (a fake upstream axum server and `FakeCredentialSource`):
   - `ap02_threshold_switches_member_same_session`: the upstream reports usage 0.985 for member A, so the next request carries member B's credential and the per-account usage is attributed correctly
+  - `ap06_proxy_enforces_cap_per_request`: member A is capped at 0.9 and the upstream reports 0.9. The next request goes to member B, even though 0.9 is below the 0.98 threshold.
   - `typed_429_before_bytes_retries_once_on_next_member`
   - `no_retry_after_stream_started`
   - `expired_member_falls_back_to_route_switch` (Review Focus 3)
@@ -430,6 +443,7 @@
   - `cli_usage_by_account_attributes_pool_members`
   - `routes_health_shows_unknown_reset_as_unknown`
   - `pools_endpoint_never_returns_secrets` (canary)
+  - `routes_health_shows_cap_and_unenforced_flag`: shows each binding's cap, its used fraction, and "unenforced" when `allow_unknown_usage` is on and usage is unknown
   - `resume_endpoint_requires_operator_token`
   - A Vitest test: `RecoveryView renders blocked reason and wake time`
 - [ ] **Step 2:** Expected: FAIL.
@@ -458,7 +472,7 @@
   - §7.4 → Task 3
   - §7.5 → Tasks 4, 6, 7
   - §7.6 → Task 7
-  - §7.7 → Tasks 3, 5, 7, 9
+  - §7.7 → Tasks 3, 5, 7, 9; §7.8 (usage caps) → Tasks 3, 5, 7, 9, 12
   - §8 persistence/CLI → Tasks 4, 12
   - §8.1 → Tasks 10–11
   - §8.2 → Task 11

@@ -2,7 +2,7 @@
 
 **Implementation addendum · 20 December 2026 · Revision 5**
 
-Revision 5 (repository copy) adds §7.7, operator-authorized account pooling within one provider, and amends the §7.1 quota rules to match. Everything else is unchanged from Revision 4 (18 December 2026).
+Revision 5 (repository copy) adds §7.7, operator-authorized account pooling within one provider, and §7.8, operator usage caps per account. It also amends the §7.1 quota rules to match. Everything else is unchanged from Revision 4 (18 December 2026).
 
 Audience: the agents developing Rookery, a Rust-first, multi-provider AI development workspace. This is a new, additive implementation plan, not a replacement for the existing Rookery architecture or an instruction to recreate the application. The earlier portable workspace plan (Revision 6, 17 December 2026) is the baseline. Its proposed identifiers (`swarmctl`, `swarm-core`, etc.) may already have changed in the implementation. Use the existing repository's actual names and commands. Examples in this addendum use `rookery` as a proposed CLI name; they are interface targets, not claims about existing commands.
 
@@ -290,6 +290,16 @@ When a pooled account runs low, Rookery applies three tiers in order:
 
 Each pooled account keeps its own quota bucket, cooldown and usage ledger. Observed usage is attributed to the account that served each request. Pool switches respect every route rule in §7.2: billing class, data destination, quality floor and strict pins. Only tier 2 and tier 3 switches count as failovers under §7.6. Every switch is recorded with the old and new account labels, never credentials. Accounts outside the pool are never used automatically.
 
+### 7.8 Operator usage caps per account
+
+The operator may cap how much of an account's provider limit Rookery may use. The cap lets the operator keep part of the subscription for their own use. For example, a cap of 0.9 leaves 10% of each quota window untouched by Rookery. The cap is set per profile binding in trusted machine configuration and applies to every project and run. It may be set whether or not the account is pooled. An imported manifest can never raise or remove it.
+
+- Rookery treats an account whose reported usage has reached its cap as exhausted for the rest of that quota window, exactly as if the provider had reported exhaustion. The §7.1, §7.2 and §7.7 behaviour follows: pause, pool switch or provider failover, according to policy. The cooldown records the cap as its reason and the provider's reset time, if known, as its end.
+- Headroom used for ranking pooled accounts and for preflight is measured against the cap, not against the provider limit.
+- A pooled account switches at whichever comes first: its cap or the pool's switch threshold.
+- Rookery enforces the cap only from usage the provider or harness reports. With the account proxy (§7.7 tier 1), it checks before every request. Otherwise it checks before every turn and at every reported usage event. A turn already in flight when the cap is reached may overshoot it slightly. Rookery stops starting new work on that account at once, and shows the overshoot.
+- When an account has a cap but its usage is unknown, it is not used automatically, because Rookery cannot enforce the cap. The operator can opt that one binding into best-effort use. In that case Rookery shows the cap as unenforced.
+
 ## 8. Persistence, API, interface and diagnostics
 
 Extend existing migrations and domain types with computer scopes/revisions, sessions, observations/evidence metadata, input/capture leases, approval revisions, action records; provider availability incidents/cooldowns, replacement attempts, routing/recovery decisions and checkpoint artifacts. Do not duplicate existing plan/task/worker/approval tables. Unique idempotency constraints, foreign keys and transaction guards; redact payloads and store sensitive blobs in scoped encrypted/restricted artifact store as suitable. On restart expire volatile OS sessions and revalidate grants; recover task state and never replay unknown external effects. Native session restoration uses matching identity only. A transaction cannot prove a GUI side effect occurred; track explicit reconciliation states.
@@ -481,6 +491,7 @@ Implement lease/policy boundaries before exposing host input. With existing appl
 | AP-03 | Pooled harness that is not proxy-compatible, or a switch that would need a token refresh | Task moves at its checkpoint to another pooled account's route with a new session. One failover is counted. |
 | AP-04 | Every pooled account is exhausted | Closest-qualified replacement on another provider or local route; if none is eligible, the task blocks visibly. |
 | AP-05 | Imported manifest declares a pool; a local-only project; a worker without a proxy token | Pool ignored and reported; the proxy refuses local-only traffic and unauthenticated callers. |
+| AP-06 | Account capped at 0.9: usage reaches 0.9 mid-run; a capped account with unknown usage; a manifest that tries to raise the cap | No new request or turn on that account after 0.9. Pool switch or failover per policy, with the reason "operator cap". Any in-flight overshoot is shown. The unknown-usage account is not used unless it opts into best-effort. The manifest cannot change the cap. |
 | EC-01 | Idle run with heartbeats, polling, duplicate notifications and cooldown timers | Zero model calls during idle interval. One decision event wakes the appropriate role once. |
 | EC-02 | Small fix and high-risk task in each profile | No redundant workers on the small fix. Required independent reviews always run within effective concurrency limits. |
 | EC-03 | Edit, rename and delete indexed files across two worktrees, then revoke access | Only current permitted excerpts returned. No stale evidence or cross-project leakage. |
