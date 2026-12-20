@@ -43,8 +43,13 @@ use crate::domain::task::{Task, TaskState};
 use crate::domain::worker::{Worker, WorkerState};
 use crate::error::{ErrorCode, InvalidTransition};
 use crate::ids::{
-    ApprovalId, FindingId, MessageId, PlanId, ProcessId, ProfileName, ProjectId, QuestionId,
-    ReservationId, RevisionNumber, RouteId, RunId, ScopeId, TaskId, WorkerId, WorkspaceId,
+    ApprovalId, FindingId, MessageId, OperationId, PlanId, ProcessId, ProfileName, ProjectId,
+    QuestionId, ReservationId, RevisionNumber, RouteId, RunId, ScopeId, TaskId, WorkerId,
+    WorkspaceId,
+};
+use crate::resilience::{
+    AttemptRecord, CooldownRecord, EffectIntent, EffectState, FailoverCounters, FailoverDelta,
+    RecoveryRecord, RecoveryState, UsageKey,
 };
 use crate::timestamp::Timestamp;
 use crate::traits::runtime::{ProcessIdentity, Workspace};
@@ -482,6 +487,89 @@ pub trait StoreMaintenance: Send + Sync {
     async fn backup_to(&self, dest: &Path) -> StoreResult<()>;
 }
 
+fn unsupported<T>() -> StoreResult<T> {
+    Err(StoreError::Backend("unsupported by this store".into()))
+}
+
+/// Resilience state: health registry, recovery fence, dispatch intents,
+/// usage idempotency and effect intents. Every method has a default that
+/// reports the store as unsupported.
+#[async_trait]
+pub trait ResilienceStore: Send + Sync {
+    /// Insert or replace the health of a bucket.
+    async fn upsert_cooldown(&self, _rec: &CooldownRecord) -> StoreResult<()> {
+        unsupported()
+    }
+    /// All bucket health records.
+    async fn list_cooldowns(&self) -> StoreResult<Vec<CooldownRecord>> {
+        unsupported()
+    }
+    /// CAS on the task generation: `Conflict` unless it equals
+    /// `expected_generation`. Bumps the generation by one and writes the
+    /// record (stamped with the new generation) in one transaction.
+    async fn begin_recovery(
+        &self,
+        _rec: &RecoveryRecord,
+        _expected_generation: u64,
+    ) -> StoreResult<()> {
+        unsupported()
+    }
+    /// The task's recovery record, if one exists.
+    async fn get_recovery(&self, _task: TaskId) -> StoreResult<Option<RecoveryRecord>> {
+        unsupported()
+    }
+    /// CAS the recovery state: `Conflict` unless the record's generation is
+    /// `generation` and its state is `from`.
+    async fn advance_recovery(
+        &self,
+        _task: TaskId,
+        _generation: u64,
+        _from: &RecoveryState,
+        _to: &RecoveryState,
+    ) -> StoreResult<()> {
+        unsupported()
+    }
+    /// Reservation holds, the attempt row and counter increments in one
+    /// transaction. A second commit for the same `(task, generation)` changes
+    /// nothing and returns the stored attempt.
+    async fn commit_dispatch_intent(
+        &self,
+        _attempt: &AttemptRecord,
+        _holds: &[ReservationRequest],
+        _limits: &BudgetLimits,
+        _counters_delta: FailoverDelta,
+    ) -> StoreResult<AttemptRecord> {
+        unsupported()
+    }
+    /// Failover and retry counters of a run.
+    async fn failover_counters(&self, _run: RunId) -> StoreResult<FailoverCounters> {
+        unsupported()
+    }
+    /// Record usage once per `(attempt, provider_event)`; `false` for a
+    /// duplicate.
+    async fn record_usage_once(&self, _usage: &UsageRecord, _key: &UsageKey) -> StoreResult<bool> {
+        unsupported()
+    }
+    /// Record an intended effect. The same `op` with the same digest returns
+    /// the stored record; a different digest is `Conflict`.
+    async fn record_effect_intent(&self, _intent: &EffectIntent) -> StoreResult<EffectIntent> {
+        unsupported()
+    }
+    /// CAS an effect's state.
+    async fn set_effect_state(
+        &self,
+        _op: OperationId,
+        _from: EffectState,
+        _to: EffectState,
+    ) -> StoreResult<()> {
+        unsupported()
+    }
+    /// `Dispatched` and `Unknown` effects of a task.
+    async fn list_unresolved_effects(&self, _task: TaskId) -> StoreResult<Vec<EffectIntent>> {
+        unsupported()
+    }
+}
+
 /// The complete store.
 pub trait Store:
     RunStore
@@ -497,6 +585,7 @@ pub trait Store:
     + KnowledgeStore
     + RuntimeRecordStore
     + StoreMaintenance
+    + ResilienceStore
 {
 }
 
@@ -514,5 +603,6 @@ impl<T> Store for T where
         + KnowledgeStore
         + RuntimeRecordStore
         + StoreMaintenance
+        + ResilienceStore
 {
 }

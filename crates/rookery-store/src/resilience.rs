@@ -1,0 +1,229 @@
+//! Resilience state on the generic `records` table (migration 0002): the
+//! health registry, the recovery fence, dispatch intents with their counters,
+//! usage idempotency and effect intents. Every write goes through `put`, so
+//! the `encode()` redaction guard covers every persisted string.
+use super::*;
+use rookery_core::ids::{AttemptId, OperationId};
+use rookery_core::resilience::{
+    AttemptRecord, CooldownRecord, EffectIntent, EffectState, FailoverCounters, FailoverDelta,
+    QuotaBucket, RecoveryRecord, RecoveryState, UsageKey,
+};
+use serde::Deserialize;
+
+/// Per-task counters; the run total is the sum over its tasks.
+#[derive(Serialize, Deserialize)]
+struct FailoverRow {
+    task: TaskId,
+    failovers: u32,
+    retries: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct UsageKeyRow {
+    attempt: AttemptId,
+    provider_event: String,
+}
+
+async fn find<T: DeserializeOwned>(
+    db: &mut Db,
+    kind: &'static str,
+    key: impl ToString,
+) -> StoreResult<Option<T>> {
+    match get(db, kind, key).await {
+        Ok(v) => Ok(Some(v)),
+        Err(StoreError::NotFound { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn bucket_key(bucket: &QuotaBucket) -> StoreResult<String> {
+    serde_json::to_string(bucket).map_err(backend)
+}
+
+#[async_trait]
+impl ResilienceStore for SqliteStore {
+    async fn upsert_cooldown(&self, rec: &CooldownRecord) -> StoreResult<()> {
+        let key = bucket_key(&rec.bucket)?;
+        self.write(async |db| put(db, "cooldown", &key, "", rec, true).await)
+            .await
+    }
+
+    async fn list_cooldowns(&self) -> StoreResult<Vec<CooldownRecord>> {
+        let mut guard = self.db.lock().await;
+        let db: &mut Db = &mut guard;
+        list(db, "cooldown", None).await
+    }
+
+    async fn begin_recovery(
+        &self,
+        rec: &RecoveryRecord,
+        expected_generation: u64,
+    ) -> StoreResult<()> {
+        self.write(async |db| {
+            let mut task: Task = get(db, "task", rec.task).await?;
+            ensure(task.generation == expected_generation && task.run_id == rec.run)?;
+            task.generation = expected_generation.checked_add(1).ok_or_else(conflict)?;
+            let mut stored = rec.clone();
+            stored.generation = task.generation;
+            put(db, "task", task.id, task.run_id, &task, true).await?;
+            put(db, "recovery", task.id, task.run_id, &stored, true).await
+        })
+        .await
+    }
+
+    async fn get_recovery(&self, task: TaskId) -> StoreResult<Option<RecoveryRecord>> {
+        let mut guard = self.db.lock().await;
+        let db: &mut Db = &mut guard;
+        find(db, "recovery", task).await
+    }
+
+    async fn advance_recovery(
+        &self,
+        task: TaskId,
+        generation: u64,
+        from: &RecoveryState,
+        to: &RecoveryState,
+    ) -> StoreResult<()> {
+        self.write(async |db| {
+            let mut rec: RecoveryRecord = get(db, "recovery", task).await?;
+            ensure(rec.generation == generation && &rec.state == from)?;
+            rec.state = to.clone();
+            put(db, "recovery", task, rec.run, &rec, true).await
+        })
+        .await
+    }
+
+    async fn commit_dispatch_intent(
+        &self,
+        attempt: &AttemptRecord,
+        holds: &[ReservationRequest],
+        limits: &BudgetLimits,
+        counters_delta: FailoverDelta,
+    ) -> StoreResult<AttemptRecord> {
+        self.write(async |db| {
+            let existing: Option<String> = sqlx::query_scalar(
+                "
+                SELECT data
+                FROM records
+                WHERE kind='attempt'
+                AND json_extract(data,'$.task')=?
+                AND json_extract(data,'$.generation')=?
+                ",
+            )
+            .bind(attempt.task.to_string())
+            .bind(i64::try_from(attempt.generation).map_err(|_| conflict())?)
+            .fetch_optional(&mut *db)
+            .await
+            .map_err(backend)?;
+            if let Some(existing) = existing {
+                return decode(existing);
+            }
+            let task: Task = get(db, "task", attempt.task).await?;
+            ensure(
+                counters_delta.task == attempt.task
+                    && holds
+                        .iter()
+                        .all(|h| h.run_id == task.run_id && h.task_id.is_none_or(|t| t == task.id)),
+            )?;
+            reserve_all(db, holds, limits, attempt.intent_committed_at).await?;
+            put(db, "attempt", attempt.attempt, task.id, attempt, false).await?;
+            if counters_delta.failover || counters_delta.retry {
+                let mut row = find::<FailoverRow>(db, "failover", task.id)
+                    .await?
+                    .unwrap_or(FailoverRow {
+                        task: task.id,
+                        failovers: 0,
+                        retries: 0,
+                    });
+                row.failovers += u32::from(counters_delta.failover);
+                row.retries += u32::from(counters_delta.retry);
+                put(db, "failover", task.id, task.run_id, &row, true).await?;
+            }
+            Ok(attempt.clone())
+        })
+        .await
+    }
+
+    async fn failover_counters(&self, run: RunId) -> StoreResult<FailoverCounters> {
+        let mut guard = self.db.lock().await;
+        let db: &mut Db = &mut guard;
+        let mut out = FailoverCounters::default();
+        for row in list::<FailoverRow>(db, "failover", Some(run.to_string())).await? {
+            if row.failovers > 0 {
+                out.per_task.insert(row.task, row.failovers);
+                out.per_run += row.failovers;
+            }
+            if row.retries > 0 {
+                out.retries.insert(row.task, row.retries);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn record_usage_once(&self, usage: &UsageRecord, key: &UsageKey) -> StoreResult<bool> {
+        self.write(async |db| {
+            let row_key = format!("{}|{}", key.attempt, key.provider_event);
+            if find::<UsageKeyRow>(db, "usage_key", &row_key)
+                .await?
+                .is_some()
+            {
+                return Ok(false);
+            }
+            let row = UsageKeyRow {
+                attempt: key.attempt,
+                provider_event: key.provider_event.clone(),
+            };
+            put(db, "usage_key", &row_key, usage.run_id, &row, false).await?;
+            put(
+                db,
+                "usage",
+                ReservationId::new(),
+                usage.run_id,
+                usage,
+                false,
+            )
+            .await?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn record_effect_intent(&self, intent: &EffectIntent) -> StoreResult<EffectIntent> {
+        self.write(async |db| {
+            if let Some(stored) = find::<EffectIntent>(db, "effect", intent.op).await? {
+                ensure(
+                    stored.payload_digest == intent.payload_digest && stored.task == intent.task,
+                )?;
+                return Ok(stored);
+            }
+            put(db, "effect", intent.op, intent.task, intent, false).await?;
+            Ok(intent.clone())
+        })
+        .await
+    }
+
+    async fn set_effect_state(
+        &self,
+        op: OperationId,
+        from: EffectState,
+        to: EffectState,
+    ) -> StoreResult<()> {
+        self.write(async |db| {
+            let mut effect: EffectIntent = get(db, "effect", op).await?;
+            ensure(effect.state == from)?;
+            effect.state = to;
+            put(db, "effect", op, effect.task, &effect, true).await
+        })
+        .await
+    }
+
+    async fn list_unresolved_effects(&self, task: TaskId) -> StoreResult<Vec<EffectIntent>> {
+        let mut guard = self.db.lock().await;
+        let db: &mut Db = &mut guard;
+        Ok(list::<EffectIntent>(db, "effect", Some(task.to_string()))
+            .await?
+            .into_iter()
+            .filter(|e| matches!(e.state, EffectState::Dispatched | EffectState::Unknown))
+            .collect())
+    }
+}

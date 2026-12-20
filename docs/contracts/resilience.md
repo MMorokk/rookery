@@ -54,3 +54,26 @@ reset time is unknown.
   adapter-produced reports. Deserialization does not redact or truncate, so
   persistence and SSE sinks must not rely on a deserialized report being
   redacted; they must redact again before emitting untrusted input.
+
+## Store (migration 0002)
+
+`ResilienceStore` (supertrait of `Store`; every method defaults to
+`StoreError::Backend("unsupported by this store")`).
+
+- `upsert_cooldown` / `list_cooldowns`: one `CooldownRecord` per `QuotaBucket`.
+- `begin_recovery(rec, expected_generation)`: CAS on `Task.generation`
+  (`Conflict` on mismatch); bumps it by one and stores `rec` stamped with the
+  new generation. `advance_recovery(task, generation, from, to)` is a CAS on
+  that generation and the current state. `get_recovery(task)` reads it.
+  `update_task` does not copy `generation`, so a writer holding a pre-fence
+  `Task` gets `Conflict`.
+- `commit_dispatch_intent(attempt, holds, limits, delta) -> AttemptRecord`:
+  holds, attempt and counters commit atomically; a second commit for the same
+  `(task, generation)` changes nothing and returns the stored attempt.
+  `limits` is needed to admit the holds.
+- `record_usage_once(usage, key)`: `false` for a duplicate
+  `(attempt, provider_event)`.
+- `record_effect_intent`: same `op` and digest returns the stored record,
+  another digest is `Conflict`; `EffectIntent::derive_op` derives `op` from
+  task, kind and digest. `set_effect_state` is a CAS;
+  `list_unresolved_effects` returns `Dispatched` and `Unknown`.

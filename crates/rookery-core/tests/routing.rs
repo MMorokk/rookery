@@ -86,6 +86,7 @@ impl Fixture {
             escalations: 0,
             created_at: now(),
             updated_at: now(),
+            generation: 0,
         };
         Self {
             machine,

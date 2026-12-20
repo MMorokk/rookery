@@ -38,6 +38,7 @@ use sqlx::{
 };
 use std::{fs::File, path::Path};
 use tokio::sync::Mutex;
+mod resilience;
 pub struct SqliteStore {
     db: Mutex<SqliteConnection>,
     _lock: File,

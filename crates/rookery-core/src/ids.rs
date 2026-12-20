@@ -123,6 +123,12 @@ generated_id!(
     /// A budget or capacity reservation.
     ReservationId, "rsv", "reservation ID");
 generated_id!(
+    /// One dispatch attempt of a task at a given generation.
+    AttemptId, "attempt", "attempt ID");
+generated_id!(
+    /// An externally visible operation, stable across attempts and providers.
+    OperationId, "op", "operation ID");
+generated_id!(
     /// A plan-review finding.
     FindingId, "finding", "finding ID");
 generated_id!(

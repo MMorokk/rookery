@@ -64,6 +64,7 @@ fn records_round_trip() {
         escalations: 0,
         created_at: t(),
         updated_at: t(),
+        generation: 0,
     };
     round_trip(&task);
 

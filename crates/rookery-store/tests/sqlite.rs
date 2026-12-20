@@ -261,6 +261,7 @@ async fn bundle_rolls_back_and_task_cas_is_audited() {
         escalations: 0,
         created_at: at(0),
         updated_at: at(0),
+        generation: 0,
     };
     assert!(db
         .insert_tasks(&[task.clone(), task.clone()])

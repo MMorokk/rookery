@@ -616,6 +616,7 @@ impl<'a> Router<'a> {
                 escalations: 0,
                 created_at: self.now,
                 updated_at: self.now,
+                generation: 0,
             };
             let Proposal {
                 classification,

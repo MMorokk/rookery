@@ -296,6 +296,7 @@ impl Scheduler {
                             escalations: 0,
                             created_at: now,
                             updated_at: now,
+                            generation: 0,
                         });
                     }
                 }
@@ -319,6 +320,7 @@ impl Scheduler {
                     escalations: 0,
                     created_at: now,
                     updated_at: now,
+                    generation: 0,
                 });
             }
 
@@ -1276,6 +1278,7 @@ impl Scheduler {
             escalations: 0,
             created_at: now,
             updated_at: now,
+            generation: 0,
         };
 
         let snapshot = self.build_routing_snapshot(run.id).await?;
@@ -3252,6 +3255,7 @@ fn planner_task(run: &Run, now: Timestamp, title: &str, description: String) -> 
         escalations: 0,
         created_at: now,
         updated_at: now,
+        generation: 0,
     }
 }
 

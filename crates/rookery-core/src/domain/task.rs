@@ -120,6 +120,10 @@ pub struct Task {
     pub created_at: Timestamp,
     /// Last update.
     pub updated_at: Timestamp,
+    /// Recovery fence. Bumped by `begin_recovery`; rows written before it
+    /// existed load as 0.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 #[cfg(test)]

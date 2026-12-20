@@ -1,0 +1,463 @@
+use rookery_core::domain::budget::{BudgetLimits, UsageRecord};
+use rookery_core::{
+    domain::{
+        provider::{BillingMode, ComplexityBand, ProviderKind, RiskLevel},
+        task::{Task, TaskState},
+        ReservationKind,
+    },
+    ids::*,
+    resilience::*,
+    timestamp::Timestamp,
+    traits::adapter::FailureClass,
+    traits::store::*,
+};
+use rookery_store::SqliteStore;
+use std::sync::Arc;
+
+fn at(n: i64) -> Timestamp {
+    Timestamp::from_unix_millis(n).unwrap()
+}
+
+fn task(run: RunId) -> Task {
+    Task {
+        id: TaskId::new(),
+        run_id: run,
+        plan_task: None,
+        title: "t".into(),
+        description: String::new(),
+        acceptance: vec![],
+        complexity: ComplexityBand::Simple,
+        risk: RiskLevel::Low,
+        family: None,
+        required_capabilities: Default::default(),
+        depends_on: vec![],
+        state: TaskState::Queued,
+        assigned_worker: None,
+        route: None,
+        attempts: 0,
+        escalations: 0,
+        created_at: at(0),
+        updated_at: at(0),
+        generation: 0,
+    }
+}
+
+fn bucket(account: &str) -> QuotaBucket {
+    QuotaBucket {
+        provider: ProviderKind::Claude,
+        account: Some(account.parse().unwrap()),
+        model: None,
+        scope: BucketScope::Account,
+    }
+}
+
+fn incident(account: &str) -> IncidentReport {
+    IncidentReport::new(
+        FailureClass::QuotaExhausted,
+        Some(bucket(account)),
+        at(10),
+        Some(at(5_000)),
+        ResetSource::ProviderHeader,
+        Confidence::Typed,
+        "usage limit reached",
+    )
+}
+
+fn cooldown(account: &str) -> CooldownRecord {
+    CooldownRecord {
+        bucket: bucket(account),
+        state: BucketState::Exhausted,
+        until: Some(at(5_000)),
+        reset_source: ResetSource::ProviderHeader,
+        last_incident: incident(account),
+        consecutive_failures: 2,
+    }
+}
+
+fn recovery(t: &Task) -> RecoveryRecord {
+    RecoveryRecord {
+        task: t.id,
+        run: t.run_id,
+        generation: 0,
+        state: RecoveryState::Draining,
+        incident: incident("a"),
+        from_route: "claude-a".parse().unwrap(),
+        to_route: None,
+        tier: SwitchTier::PoolRoute,
+        checkpoint: None,
+        updated_at: at(20),
+    }
+}
+
+fn attempt(t: &Task, generation: u64) -> AttemptRecord {
+    AttemptRecord {
+        attempt: AttemptId::new(),
+        task: t.id,
+        generation,
+        route: "claude-a".parse().unwrap(),
+        intent_committed_at: at(30),
+        launched: false,
+    }
+}
+
+fn limits() -> BudgetLimits {
+    BudgetLimits {
+        max_workers: 4,
+        max_spend_usd_micros: 0,
+        inference_pools: Default::default(),
+    }
+}
+
+fn usage(run: RunId) -> UsageRecord {
+    UsageRecord {
+        run_id: run,
+        task_id: None,
+        worker_id: None,
+        route: None,
+        billing_mode: BillingMode::Subscription,
+        input_tokens: Some(10),
+        output_tokens: Some(5),
+        spend: None,
+        wall_ms: None,
+        local_compute_ms: None,
+        plan_review: false,
+        recorded_at: at(40),
+    }
+}
+
+#[tokio::test]
+async fn cooldown_round_trips_and_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    db.upsert_cooldown(&cooldown("a")).await.unwrap();
+    db.upsert_cooldown(&cooldown("b")).await.unwrap();
+    let mut again = cooldown("a");
+    again.consecutive_failures = 3;
+    again.state = BucketState::CircuitOpen;
+    db.upsert_cooldown(&again).await.unwrap();
+    drop(db);
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let rows = db.list_cooldowns().await.unwrap();
+    assert_eq!(rows.len(), 2, "upsert replaces the same bucket");
+    assert!(rows.contains(&again));
+    assert!(rows.contains(&cooldown("b")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn begin_recovery_cas_only_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(SqliteStore::open(dir.path()).await.unwrap());
+    let t = task(RunId::new());
+    db.insert_tasks(std::slice::from_ref(&t)).await.unwrap();
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let spawn = |route: &'static str| {
+        let (db, gate, mut rec) = (db.clone(), gate.clone(), recovery(&t));
+        rec.from_route = route.parse().unwrap();
+        tokio::spawn(async move {
+            gate.wait().await;
+            db.begin_recovery(&rec, 0).await
+        })
+    };
+    let (a, b) = (spawn("route-a"), spawn("route-b"));
+    let results = [a.await.unwrap(), b.await.unwrap()];
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(StoreError::Conflict(_))))
+            .count(),
+        1
+    );
+    assert_eq!(db.get_task(t.id).await.unwrap().generation, 1);
+    let stored = db.get_recovery(t.id).await.unwrap().unwrap();
+    assert_eq!(stored.generation, 1);
+    // Stale expected generation is refused; the fence advances only once.
+    assert!(matches!(
+        db.begin_recovery(&recovery(&t), 0).await,
+        Err(StoreError::Conflict(_))
+    ));
+    db.begin_recovery(&recovery(&t), 1).await.unwrap();
+    assert_eq!(db.get_task(t.id).await.unwrap().generation, 2);
+}
+
+#[tokio::test]
+async fn advance_recovery_is_a_cas_on_generation_and_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let t = task(RunId::new());
+    db.insert_tasks(std::slice::from_ref(&t)).await.unwrap();
+    db.begin_recovery(&recovery(&t), 0).await.unwrap();
+    let (draining, cp) = (RecoveryState::Draining, RecoveryState::Checkpointed);
+    assert!(matches!(
+        db.advance_recovery(t.id, 0, &draining, &cp).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        db.advance_recovery(t.id, 1, &cp, &RecoveryState::Reserved)
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+    db.advance_recovery(t.id, 1, &draining, &cp).await.unwrap();
+    let wait = RecoveryState::Waiting {
+        wake_at: Some(at(99)),
+        reason: RecoveryWait::Capacity,
+    };
+    db.advance_recovery(t.id, 1, &cp, &wait).await.unwrap();
+    assert_eq!(db.get_recovery(t.id).await.unwrap().unwrap().state, wait);
+}
+
+#[tokio::test]
+async fn dispatch_intent_replay_counts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let run = RunId::new();
+    let t = task(run);
+    db.insert_tasks(std::slice::from_ref(&t)).await.unwrap();
+    let hold = ReservationRequest {
+        run_id: run,
+        task_id: Some(t.id),
+        route: Some("claude-a".parse().unwrap()),
+        kind: ReservationKind::WorkerSlot,
+    };
+    let delta = FailoverDelta {
+        task: t.id,
+        failover: true,
+        retry: false,
+    };
+    let first = attempt(&t, 1);
+    let stored = db
+        .commit_dispatch_intent(&first, std::slice::from_ref(&hold), &limits(), delta)
+        .await
+        .unwrap();
+    assert_eq!(stored, first);
+    // A crash-replay builds a fresh attempt id for the same (task, generation).
+    let replay = attempt(&t, 1);
+    let again = db
+        .commit_dispatch_intent(&replay, std::slice::from_ref(&hold), &limits(), delta)
+        .await
+        .unwrap();
+    assert_eq!(again, first, "replay returns the existing attempt");
+    let counters = db.failover_counters(run).await.unwrap();
+    assert_eq!(counters.per_run, 1);
+    assert_eq!(counters.per_task.get(&t.id), Some(&1));
+    assert!(counters.retries.is_empty());
+    assert_eq!(db.list_reservations(run, None).await.unwrap().len(), 1);
+    // A new generation is a new dispatch and counts again, as a retry too.
+    let next = attempt(&t, 2);
+    let both = FailoverDelta {
+        retry: true,
+        ..delta
+    };
+    db.commit_dispatch_intent(&next, &[], &limits(), both)
+        .await
+        .unwrap();
+    let counters = db.failover_counters(run).await.unwrap();
+    assert_eq!(counters.per_run, 2);
+    assert_eq!(counters.retries.get(&t.id), Some(&1));
+}
+
+#[tokio::test]
+async fn dispatch_intent_that_overbooks_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let run = RunId::new();
+    let t = task(run);
+    db.insert_tasks(std::slice::from_ref(&t)).await.unwrap();
+    let hold = ReservationRequest {
+        run_id: run,
+        task_id: Some(t.id),
+        route: None,
+        kind: ReservationKind::WorkerSlot,
+    };
+    let none = BudgetLimits {
+        max_workers: 0,
+        ..limits()
+    };
+    let delta = FailoverDelta {
+        task: t.id,
+        failover: true,
+        retry: true,
+    };
+    assert!(matches!(
+        db.commit_dispatch_intent(&attempt(&t, 1), std::slice::from_ref(&hold), &none, delta)
+            .await,
+        Err(StoreError::CapacityExceeded(_))
+    ));
+    assert_eq!(db.failover_counters(run).await.unwrap(), Default::default());
+    // The generation slot is still free for a dispatch that fits.
+    db.commit_dispatch_intent(&attempt(&t, 1), &[hold], &limits(), delta)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn usage_idempotent_per_attempt_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let run = RunId::new();
+    let key = UsageKey {
+        attempt: AttemptId::new(),
+        provider_event: "evt-1".into(),
+    };
+    assert!(db.record_usage_once(&usage(run), &key).await.unwrap());
+    assert!(!db.record_usage_once(&usage(run), &key).await.unwrap());
+    let other_event = UsageKey {
+        provider_event: "evt-2".into(),
+        ..key.clone()
+    };
+    assert!(db
+        .record_usage_once(&usage(run), &other_event)
+        .await
+        .unwrap());
+    let other_attempt = UsageKey {
+        attempt: AttemptId::new(),
+        ..key
+    };
+    assert!(db
+        .record_usage_once(&usage(run), &other_attempt)
+        .await
+        .unwrap());
+    assert_eq!(db.list_usage(run).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn persisted_strings_pass_the_redaction_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let run = RunId::new();
+    let key = UsageKey {
+        attempt: AttemptId::new(),
+        provider_event: "sk-abcdefghijklmnopqrstuvwxyz".into(),
+    };
+    assert!(matches!(
+        db.record_usage_once(&usage(run), &key).await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(db.list_usage(run).await.unwrap().is_empty());
+    let mut rec = cooldown("a");
+    rec.last_incident.evidence = "token sk-abcdefghijklmnopqrstuvwxyz".into();
+    assert!(matches!(
+        db.upsert_cooldown(&rec).await,
+        Err(StoreError::Invalid(_))
+    ));
+}
+
+#[tokio::test]
+async fn effect_intent_same_digest_returns_existing_other_digest_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let t = task(RunId::new());
+    let op = EffectIntent::derive_op(t.id, EffectKind::Publish, "digest-1");
+    let intent = EffectIntent {
+        op,
+        task: t.id,
+        kind: EffectKind::Publish,
+        payload_digest: "digest-1".into(),
+        state: EffectState::Intended,
+        attempt: AttemptId::new(),
+    };
+    assert_eq!(db.record_effect_intent(&intent).await.unwrap(), intent);
+    db.set_effect_state(op, EffectState::Intended, EffectState::Dispatched)
+        .await
+        .unwrap();
+    // A retry on another provider/attempt finds the stored record, not a new one.
+    let retry = EffectIntent {
+        attempt: AttemptId::new(),
+        state: EffectState::Intended,
+        ..intent.clone()
+    };
+    let stored = db.record_effect_intent(&retry).await.unwrap();
+    assert_eq!(stored.state, EffectState::Dispatched);
+    assert_eq!(stored.attempt, intent.attempt);
+    let other = EffectIntent {
+        payload_digest: "digest-2".into(),
+        ..intent.clone()
+    };
+    assert!(matches!(
+        db.record_effect_intent(&other).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(db.list_unresolved_effects(t.id).await.unwrap().len(), 1);
+    assert!(matches!(
+        db.set_effect_state(op, EffectState::Intended, EffectState::Confirmed)
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+    db.set_effect_state(op, EffectState::Dispatched, EffectState::Unknown)
+        .await
+        .unwrap();
+    assert_eq!(db.list_unresolved_effects(t.id).await.unwrap().len(), 1);
+    db.set_effect_state(op, EffectState::Unknown, EffectState::Confirmed)
+        .await
+        .unwrap();
+    assert!(db.list_unresolved_effects(t.id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn old_rows_load_with_generation_zero() {
+    let t = task(RunId::new());
+    let mut json = serde_json::to_value(&t).unwrap();
+    json.as_object_mut().unwrap().remove("generation");
+    let loaded: Task = serde_json::from_value(json).unwrap();
+    assert_eq!(loaded.generation, 0);
+}
+
+#[tokio::test]
+async fn database_created_with_only_0001_upgrades_and_loads_old_rows() {
+    use sqlx::migrate::Migrator;
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::{Connection, SqliteConnection};
+    let dir = tempfile::tempdir().unwrap();
+    let t = task(RunId::new());
+    let mut old = serde_json::to_value(&t).unwrap();
+    old.as_object_mut().unwrap().remove("generation");
+    {
+        let all = Migrator::new(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../migrations"
+        )))
+        .await
+        .unwrap();
+        let first: Vec<_> = all
+            .migrations
+            .iter()
+            .filter(|m| m.version == 1)
+            .cloned()
+            .collect();
+        assert_eq!(first.len(), 1);
+        assert!(all.migrations.iter().any(|m| m.version == 2));
+        let only_0001 = Migrator {
+            migrations: first.into(),
+            ..Migrator::DEFAULT
+        };
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(dir.path().join("rookery.sqlite3"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        only_0001.run(&mut db).await.unwrap();
+        sqlx::query("INSERT INTO records(kind,key,owner,data) VALUES('task',?,?,?)")
+            .bind(t.id.to_string())
+            .bind(t.run_id.to_string())
+            .bind(old.to_string())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let version: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(version, 1);
+        db.close().await.unwrap();
+    }
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    assert!(dir.path().join("before-migration-1.sqlite3").exists());
+    let loaded = db.get_task(t.id).await.unwrap();
+    assert_eq!(loaded.generation, 0);
+    assert_eq!(loaded.title, t.title);
+    // The new schema works against the migrated file.
+    db.begin_recovery(&recovery(&loaded), 0).await.unwrap();
+    assert_eq!(db.get_task(t.id).await.unwrap().generation, 1);
+}
