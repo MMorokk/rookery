@@ -425,3 +425,72 @@ async fn unmerged_index_fails_closed() {
         .unwrap_err();
     assert_eq!(err.kind, RuntimeErrorKind::Dirty);
 }
+
+#[tokio::test]
+async fn secret_in_committed_content_fails_closed() {
+    let fx = fixture().await;
+    let src = fx.manager.provision(fx.req.clone()).await.unwrap();
+    fs::write(
+        src.root.join("cfg.txt"),
+        "key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV\n",
+    )
+    .unwrap();
+    git(&src.root, &["add", "cfg.txt"]);
+    git(&src.root, &["commit", "-m", "add config"]);
+    let err = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 1)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::Dirty);
+    let run_dir = fx
+        ._temp
+        .path()
+        .join("slots/checkpoints")
+        .join(src.run_id.to_string());
+    assert_eq!(fs::read_dir(&run_dir).map(|d| d.count()).unwrap_or(0), 0);
+}
+
+#[tokio::test]
+async fn artifact_outside_run_dir_and_tampered_bundle_rejected() {
+    let fx = fixture().await;
+    let src = fx.manager.provision(fx.req.clone()).await.unwrap();
+    fs::write(src.root.join("c.txt"), "c\n").unwrap();
+    git(&src.root, &["add", "c.txt"]);
+    git(&src.root, &["commit", "-m", "c"]);
+    let m = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 1)
+        .await
+        .unwrap();
+    let dst = second_slot(&fx).await;
+    let clean = status(&dst.root);
+
+    // Hash-correct copy of the patch, but outside the run's directory.
+    let outside = fx._temp.path().join("elsewhere.patch");
+    fs::copy(&m.staged_patch.path, &outside).unwrap();
+    let mut moved = m.clone();
+    moved.staged_patch.path = outside;
+    let err = fx
+        .manager
+        .restore_checkpoint(&dst, &moved)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::CorruptCheckpoint, "{err}");
+
+    // Tampered bundle.
+    let bundle = m.commits.as_ref().unwrap().path.clone();
+    let good = fs::read(&bundle).unwrap();
+    let mut bad = good.clone();
+    bad.push(0);
+    fs::write(&bundle, &bad).unwrap();
+    let err = fx.manager.restore_checkpoint(&dst, &m).await.unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::CorruptCheckpoint, "{err}");
+    assert_eq!(status(&dst.root), clean);
+    assert_eq!(
+        git(&dst.root, &["rev-parse", "HEAD"]).trim(),
+        src.base_commit.as_str()
+    );
+    fs::write(&bundle, &good).unwrap();
+    fx.manager.restore_checkpoint(&dst, &m).await.unwrap();
+}

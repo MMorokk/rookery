@@ -265,6 +265,26 @@ async fn write_capture(
     // Commits made after base travel in a bundle so restore needs no access
     // to the source object store (clone isolation, deleted branches, gc).
     let commits = if snap.head != w.base_commit.as_str() {
+        // Committed content is persisted by the bundle, so it gets the same
+        // credential gate as patches and blobs.
+        let range = format!("{}..{}", w.base_commit.as_str(), snap.head);
+        clean_text(
+            &git(
+                &w.root,
+                &[
+                    "diff",
+                    "--binary",
+                    "--full-index",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--no-renames",
+                    &range,
+                ],
+            )
+            .await?,
+        )?;
+        clean_text(&git(&w.root, &["log", "--format=%B%n%an%n%ae", &range]).await?)?;
         let tmp = dir.join(".commits.bundle.tmp");
         git(
             &w.root,
@@ -414,6 +434,12 @@ pub(super) async fn restore(slot: &Slot, state_root: &Path, m: &CheckpointManife
             .await;
             let _ = fs::remove_file(&file).await;
             fetched.map_err(|_| corrupt("checkpoint commit bundle rejected"))?;
+            let fetch_head = git(root, &["rev-parse", "--verify", "FETCH_HEAD^{commit}"])
+                .await
+                .map_err(|_| corrupt("checkpoint commit bundle rejected"))?;
+            if String::from_utf8_lossy(&fetch_head).trim() != m.head {
+                return Err(corrupt("checkpoint bundle head does not match manifest"));
+            }
         }
         let commit = format!("{}^{{commit}}", new_head.as_str());
         git(root, &["cat-file", "-e", &commit])
