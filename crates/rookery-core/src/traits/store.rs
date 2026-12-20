@@ -478,24 +478,9 @@ pub trait RuntimeRecordStore: Send + Sync {
     async fn mark_process_exited(&self, id: ProcessId) -> StoreResult<()>;
     /// All records still `Running` (to reconcile at startup).
     async fn list_running_processes(&self) -> StoreResult<Vec<ProcessRecord>>;
-}
-
-/// Maintenance.
-#[async_trait]
-pub trait StoreMaintenance: Send + Sync {
-    /// Write a consistent online backup to `dest` (e.g. `VACUUM INTO`).
-    async fn backup_to(&self, dest: &Path) -> StoreResult<()>;
-}
-
-fn unsupported<T>() -> StoreResult<T> {
-    Err(StoreError::Backend("unsupported by this store".into()))
-}
-
-/// Resilience state: health registry, recovery fence, dispatch intents,
-/// usage idempotency and effect intents. Every method has a default that
-/// reports the store as unsupported.
-#[async_trait]
-pub trait ResilienceStore: Send + Sync {
+    // Resilience state (migration 0002): health registry, recovery fence,
+    // dispatch intents, usage idempotency, effect intents. Defaults report the
+    // store as unsupported so existing implementors stay source compatible.
     /// Insert or replace the health of a bucket.
     async fn upsert_cooldown(&self, _rec: &CooldownRecord) -> StoreResult<()> {
         unsupported()
@@ -570,6 +555,16 @@ pub trait ResilienceStore: Send + Sync {
     }
 }
 
+/// Maintenance.
+#[async_trait]
+pub trait StoreMaintenance: Send + Sync {
+    /// Write a consistent online backup to `dest` (e.g. `VACUUM INTO`).
+    async fn backup_to(&self, dest: &Path) -> StoreResult<()>;
+}
+
+fn unsupported<T>() -> StoreResult<T> {
+    Err(StoreError::Backend("unsupported by this store".into()))
+}
 /// The complete store.
 pub trait Store:
     RunStore
@@ -585,7 +580,6 @@ pub trait Store:
     + KnowledgeStore
     + RuntimeRecordStore
     + StoreMaintenance
-    + ResilienceStore
 {
 }
 
@@ -603,6 +597,5 @@ impl<T> Store for T where
         + KnowledgeStore
         + RuntimeRecordStore
         + StoreMaintenance
-        + ResilienceStore
 {
 }

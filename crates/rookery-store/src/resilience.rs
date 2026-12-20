@@ -3,7 +3,7 @@
 //! usage idempotency and effect intents. Every write goes through `put`, so
 //! the `encode()` redaction guard covers every persisted string.
 use super::*;
-use rookery_core::ids::{AttemptId, OperationId};
+use rookery_core::ids::AttemptId;
 use rookery_core::resilience::{
     AttemptRecord, CooldownRecord, EffectIntent, EffectState, FailoverCounters, FailoverDelta,
     QuotaBucket, RecoveryRecord, RecoveryState, UsageKey,
@@ -40,21 +40,20 @@ fn bucket_key(bucket: &QuotaBucket) -> StoreResult<String> {
     serde_json::to_string(bucket).map_err(backend)
 }
 
-#[async_trait]
-impl ResilienceStore for SqliteStore {
-    async fn upsert_cooldown(&self, rec: &CooldownRecord) -> StoreResult<()> {
+impl SqliteStore {
+    pub(crate) async fn upsert_cooldown_impl(&self, rec: &CooldownRecord) -> StoreResult<()> {
         let key = bucket_key(&rec.bucket)?;
         self.write(async |db| put(db, "cooldown", &key, "", rec, true).await)
             .await
     }
 
-    async fn list_cooldowns(&self) -> StoreResult<Vec<CooldownRecord>> {
+    pub(crate) async fn list_cooldowns_impl(&self) -> StoreResult<Vec<CooldownRecord>> {
         let mut guard = self.db.lock().await;
         let db: &mut Db = &mut guard;
         list(db, "cooldown", None).await
     }
 
-    async fn begin_recovery(
+    pub(crate) async fn begin_recovery_impl(
         &self,
         rec: &RecoveryRecord,
         expected_generation: u64,
@@ -71,13 +70,16 @@ impl ResilienceStore for SqliteStore {
         .await
     }
 
-    async fn get_recovery(&self, task: TaskId) -> StoreResult<Option<RecoveryRecord>> {
+    pub(crate) async fn get_recovery_impl(
+        &self,
+        task: TaskId,
+    ) -> StoreResult<Option<RecoveryRecord>> {
         let mut guard = self.db.lock().await;
         let db: &mut Db = &mut guard;
         find(db, "recovery", task).await
     }
 
-    async fn advance_recovery(
+    pub(crate) async fn advance_recovery_impl(
         &self,
         task: TaskId,
         generation: u64,
@@ -93,7 +95,7 @@ impl ResilienceStore for SqliteStore {
         .await
     }
 
-    async fn commit_dispatch_intent(
+    pub(crate) async fn commit_dispatch_intent_impl(
         &self,
         attempt: &AttemptRecord,
         holds: &[ReservationRequest],
@@ -144,7 +146,7 @@ impl ResilienceStore for SqliteStore {
         .await
     }
 
-    async fn failover_counters(&self, run: RunId) -> StoreResult<FailoverCounters> {
+    pub(crate) async fn failover_counters_impl(&self, run: RunId) -> StoreResult<FailoverCounters> {
         let mut guard = self.db.lock().await;
         let db: &mut Db = &mut guard;
         let mut out = FailoverCounters::default();
@@ -160,7 +162,11 @@ impl ResilienceStore for SqliteStore {
         Ok(out)
     }
 
-    async fn record_usage_once(&self, usage: &UsageRecord, key: &UsageKey) -> StoreResult<bool> {
+    pub(crate) async fn record_usage_once_impl(
+        &self,
+        usage: &UsageRecord,
+        key: &UsageKey,
+    ) -> StoreResult<bool> {
         self.write(async |db| {
             let row_key = format!("{}|{}", key.attempt, key.provider_event);
             if find::<UsageKeyRow>(db, "usage_key", &row_key)
@@ -188,7 +194,10 @@ impl ResilienceStore for SqliteStore {
         .await
     }
 
-    async fn record_effect_intent(&self, intent: &EffectIntent) -> StoreResult<EffectIntent> {
+    pub(crate) async fn record_effect_intent_impl(
+        &self,
+        intent: &EffectIntent,
+    ) -> StoreResult<EffectIntent> {
         self.write(async |db| {
             if let Some(stored) = find::<EffectIntent>(db, "effect", intent.op).await? {
                 ensure(
@@ -202,7 +211,7 @@ impl ResilienceStore for SqliteStore {
         .await
     }
 
-    async fn set_effect_state(
+    pub(crate) async fn set_effect_state_impl(
         &self,
         op: OperationId,
         from: EffectState,
@@ -217,7 +226,10 @@ impl ResilienceStore for SqliteStore {
         .await
     }
 
-    async fn list_unresolved_effects(&self, task: TaskId) -> StoreResult<Vec<EffectIntent>> {
+    pub(crate) async fn list_unresolved_effects_impl(
+        &self,
+        task: TaskId,
+    ) -> StoreResult<Vec<EffectIntent>> {
         let mut guard = self.db.lock().await;
         let db: &mut Db = &mut guard;
         Ok(list::<EffectIntent>(db, "effect", Some(task.to_string()))

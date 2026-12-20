@@ -57,8 +57,8 @@ reset time is unknown.
 
 ## Store (migration 0002)
 
-`ResilienceStore` (supertrait of `Store`; every method defaults to
-`StoreError::Backend("unsupported by this store")`).
+Methods on `RuntimeRecordStore` (so on `Store`); each defaults to
+`StoreError::Backend("unsupported by this store")`, keeping existing implementors source compatible. (`Store` is a blanket-implemented marker, so the methods live on one of its supertraits.)
 
 - `upsert_cooldown` / `list_cooldowns`: one `CooldownRecord` per `QuotaBucket`.
 - `begin_recovery(rec, expected_generation)`: CAS on `Task.generation`

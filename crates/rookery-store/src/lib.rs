@@ -17,9 +17,14 @@ use rookery_core::domain::run::{Run, RunState};
 use rookery_core::domain::security::{ScopeState, SecurityScope};
 use rookery_core::domain::task::{Task, TaskState};
 use rookery_core::domain::worker::{Worker, WorkerState};
+use rookery_core::ids::OperationId;
 use rookery_core::ids::{
     ApprovalId, FindingId, MessageId, PlanId, ProcessId, ProfileName, ProjectId, QuestionId,
     ReservationId, RevisionNumber, RunId, ScopeId, TaskId, WorkerId, WorkspaceId,
+};
+use rookery_core::resilience::{
+    AttemptRecord, CooldownRecord, EffectIntent, EffectState, FailoverCounters, FailoverDelta,
+    RecoveryRecord, RecoveryState, UsageKey,
 };
 use rookery_core::timestamp::Timestamp;
 use rookery_core::traits::runtime::Workspace;
@@ -1405,6 +1410,61 @@ impl KnowledgeStore for SqliteStore {
 }
 #[async_trait]
 impl RuntimeRecordStore for SqliteStore {
+    async fn upsert_cooldown(&self, rec: &CooldownRecord) -> StoreResult<()> {
+        self.upsert_cooldown_impl(rec).await
+    }
+    async fn list_cooldowns(&self) -> StoreResult<Vec<CooldownRecord>> {
+        self.list_cooldowns_impl().await
+    }
+    async fn begin_recovery(
+        &self,
+        rec: &RecoveryRecord,
+        expected_generation: u64,
+    ) -> StoreResult<()> {
+        self.begin_recovery_impl(rec, expected_generation).await
+    }
+    async fn get_recovery(&self, task: TaskId) -> StoreResult<Option<RecoveryRecord>> {
+        self.get_recovery_impl(task).await
+    }
+    async fn advance_recovery(
+        &self,
+        task: TaskId,
+        generation: u64,
+        from: &RecoveryState,
+        to: &RecoveryState,
+    ) -> StoreResult<()> {
+        self.advance_recovery_impl(task, generation, from, to).await
+    }
+    async fn commit_dispatch_intent(
+        &self,
+        attempt: &AttemptRecord,
+        holds: &[ReservationRequest],
+        limits: &BudgetLimits,
+        counters_delta: FailoverDelta,
+    ) -> StoreResult<AttemptRecord> {
+        self.commit_dispatch_intent_impl(attempt, holds, limits, counters_delta)
+            .await
+    }
+    async fn failover_counters(&self, run: RunId) -> StoreResult<FailoverCounters> {
+        self.failover_counters_impl(run).await
+    }
+    async fn record_usage_once(&self, usage: &UsageRecord, key: &UsageKey) -> StoreResult<bool> {
+        self.record_usage_once_impl(usage, key).await
+    }
+    async fn record_effect_intent(&self, intent: &EffectIntent) -> StoreResult<EffectIntent> {
+        self.record_effect_intent_impl(intent).await
+    }
+    async fn set_effect_state(
+        &self,
+        op: OperationId,
+        from: EffectState,
+        to: EffectState,
+    ) -> StoreResult<()> {
+        self.set_effect_state_impl(op, from, to).await
+    }
+    async fn list_unresolved_effects(&self, task: TaskId) -> StoreResult<Vec<EffectIntent>> {
+        self.list_unresolved_effects_impl(task).await
+    }
     async fn upsert_workspace(&self, workspace: &Workspace) -> StoreResult<()> {
         self.write(async |db| {
             put(
