@@ -9,13 +9,14 @@ use std::time::Duration;
 
 use rookery_core::config::ResiliencePolicy;
 use rookery_core::domain::provider::ProviderKind;
+use rookery_core::domain::StateMachine;
 use rookery_core::ids::{AccountRef, ProfileName, RunId};
 use rookery_core::resilience::{
     AccountUsage, BucketState, Confidence, CooldownRecord, IncidentReport, QuotaBucket, ResetSource,
 };
 use rookery_core::timestamp::Timestamp;
 use rookery_core::traits::adapter::FailureClass;
-use rookery_core::traits::store::RuntimeRecordStore;
+use rookery_core::traits::store::{RunStore, RuntimeRecordStore};
 use rookery_core::traits::Clock;
 use rookery_store::SqliteStore;
 use sha2::{Digest, Sha256};
@@ -110,8 +111,9 @@ fn blocks(
     model: Option<&str>,
     now: Timestamp,
 ) -> bool {
-    record.state != BucketState::Healthy
-        && record.until.is_none_or(|t| t > now)
+    // An owned pause blocks whatever `until` says (ruling R22).
+    (!record.pause_owners.is_empty()
+        || (record.state != BucketState::Healthy && record.until.is_none_or(|t| t > now)))
         && record.bucket.provider == provider
         && record
             .bucket
@@ -137,7 +139,25 @@ impl Registry {
     /// Load the persisted bucket health.
     pub async fn load(store: Arc<SqliteStore>, clock: Arc<dyn Clock>) -> Result<Self, ServerError> {
         // Fail closed: unreadable health must not read as "everything is fine".
-        let rows = store.list_cooldowns().await?;
+        let mut rows = store.list_cooldowns().await?;
+        // Owners whose run ended while the daemon was down never release: prune.
+        for r in rows.iter_mut().filter(|r| !r.pause_owners.is_empty()) {
+            let mut live = Vec::new();
+            for o in &r.pause_owners {
+                match store.get_run(*o).await {
+                    Ok(run) if run.state.is_terminal() => {}
+                    _ => live.push(*o),
+                }
+            }
+            if live.len() != r.pause_owners.len() {
+                r.pause_owners = live;
+                if r.pause_owners.is_empty() {
+                    r.state = BucketState::Healthy;
+                    r.consecutive_failures = 0;
+                }
+                store.upsert_cooldown(r).await?;
+            }
+        }
         Ok(Self {
             store,
             clock,
@@ -150,7 +170,26 @@ impl Registry {
         self.records.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    async fn persist(&self, rec: CooldownRecord) -> Result<CooldownRecord, ServerError> {
+    /// Persist a writer's record. Pause owners are never erased by another
+    /// writer: they are carried forward and keep the pause open-ended.
+    async fn persist(&self, mut rec: CooldownRecord) -> Result<CooldownRecord, ServerError> {
+        let carried = self
+            .records()
+            .get(&rec.bucket)
+            .map(|p| p.pause_owners.clone())
+            .unwrap_or_default();
+        for o in carried {
+            if !rec.pause_owners.contains(&o) {
+                rec.pause_owners.push(o);
+            }
+        }
+        if !rec.pause_owners.is_empty() {
+            rec.until = None;
+        }
+        self.persist_raw(rec).await
+    }
+
+    async fn persist_raw(&self, rec: CooldownRecord) -> Result<CooldownRecord, ServerError> {
         self.store.upsert_cooldown(&rec).await?;
         self.records().insert(rec.bucket.clone(), rec.clone());
         Ok(rec)
@@ -226,7 +265,7 @@ impl Registry {
                 r.state = BucketState::Healthy;
                 r.consecutive_failures = 0;
             }
-            self.persist(r).await?;
+            self.persist_raw(r).await?;
         }
         Ok(())
     }

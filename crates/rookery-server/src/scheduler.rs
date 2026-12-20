@@ -804,8 +804,12 @@ impl Scheduler {
         // 1. Check cybersecurity scope validity before dispatching any work.
         if run.mode == RunMode::Cybersecurity {
             let Some(scope_ref) = &run.scope else {
-                self.pause_run_internal(run_id, "missing approved cybersecurity scope")
-                    .await?;
+                self.pause_run_internal(
+                    run_id,
+                    Actor::Daemon,
+                    "missing approved cybersecurity scope",
+                )
+                .await?;
                 return Ok(());
             };
             let store_dyn: Arc<dyn Store> = self.store.clone();
@@ -816,8 +820,12 @@ impl Scheduler {
                         && s.show().is_active_at(self.clock.now())
                 });
             if !scope_ok {
-                self.pause_run_internal(run_id, "cybersecurity scope revoked, changed, or expired")
-                    .await?;
+                self.pause_run_internal(
+                    run_id,
+                    Actor::Daemon,
+                    "cybersecurity scope revoked, changed, or expired",
+                )
+                .await?;
                 return Ok(());
             }
         }
@@ -868,6 +876,8 @@ impl Scheduler {
                 .await
                 .is_ok()
             {
+                // A finished run owns no pause (ruling R22).
+                let _ = self.health.release_run(run_id).await;
                 let _ = self
                     .events
                     .emit(
@@ -2496,11 +2506,18 @@ impl Scheduler {
                             .await;
                     }
                 }
-                // The run pauses with its account so `resume_run` applies
-                // and releases this run's pause entry (ruling R22).
-                let _ = self
-                    .pause_run_internal(run_id, "account paused due to quota/auth limit")
-                    .await;
+                // Resilience off: the run pauses with its account so
+                // `resume_run` applies and releases this run's pause entry
+                // (ruling R22).
+                if !resilience.enabled {
+                    let _ = self
+                        .pause_run_internal(
+                            run_id,
+                            Actor::Daemon,
+                            "account paused due to quota/auth limit",
+                        )
+                        .await;
+                }
             }
             FailureAction::StopTask => {
                 // Content refusal: stop task immediately; never retry or replay.
@@ -2777,10 +2794,16 @@ impl Scheduler {
     // ---- Run & daemon lifecycle controls -----------------------------------
 
     pub async fn pause_run(&self, run_id: RunId) -> Result<Run, ServerError> {
-        self.pause_run_internal(run_id, "paused by operator").await
+        self.pause_run_internal(run_id, Actor::Operator, "paused by operator")
+            .await
     }
 
-    async fn pause_run_internal(&self, run_id: RunId, reason: &str) -> Result<Run, ServerError> {
+    async fn pause_run_internal(
+        &self,
+        run_id: RunId,
+        actor: Actor,
+        reason: &str,
+    ) -> Result<Run, ServerError> {
         let now = self.clock.now();
         let run = self.store.get_run(run_id).await?;
         if run.state == RunState::Paused {
@@ -2816,7 +2839,7 @@ impl Scheduler {
         self.events
             .emit(
                 Some(run_id),
-                Actor::Operator,
+                actor,
                 EventKind::RunStateChanged {
                     from: prev,
                     to: RunState::Paused,
@@ -2842,6 +2865,11 @@ impl Scheduler {
         // bucket health is not cleared, and a task owned by a recovery stays
         // with its driver: a deadline or review wait needs `recovery resume`.
         let tasks = self.store.list_tasks(run_id).await?;
+        // Transition first: a lost CAS must not release the pause.
+        let updated = self
+            .store
+            .transition_run(run_id, prev, RunState::Running, now)
+            .await?;
         let _ = self.health.release_run(run_id).await;
         for t in tasks {
             let owned = matches!(
@@ -2861,10 +2889,6 @@ impl Scheduler {
             }
         }
 
-        let updated = self
-            .store
-            .transition_run(run_id, prev, RunState::Running, now)
-            .await?;
         self.requeue_unblocked_quota_waits().await;
         self.events
             .emit(
@@ -3018,6 +3042,10 @@ impl Scheduler {
         } else {
             self.store.get_run(run_id).await?
         };
+
+        if final_run.state.is_terminal() {
+            let _ = self.health.release_run(run_id).await;
+        }
 
         let msg = match mode {
             StopMode::Checkpoint => format!(

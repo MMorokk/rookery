@@ -1042,6 +1042,12 @@ impl Driver {
             .default_role(&policy)
             .ok_or_else(|| ServerError::invalid_config("no authorized role"))?;
         let entry = s.route_entry(&policy, rec.run, &to_route).await?;
+        // Test seam: a cancellation arriving in the window before the recheck.
+        if s.recovery_halt.lock().await.as_deref() == Some("cancel-before-launch") {
+            let _ = s
+                .stop_run(rec.run, rookery_core::api::operator::StopMode::StopWorkers)
+                .await;
+        }
         // Re-check what may have changed since the route was chosen: the
         // deadline, cancellation and the current data policy (spec 7.6, 7.7).
         let now = s.clock.now();
@@ -1154,10 +1160,22 @@ impl Driver {
                         }
                         Err(e) => {
                             s.drop_ack(attempt.attempt).await;
+                            // Fail closed: the replacement must not keep running
+                            // while its recovery waits for review. Stop and
+                            // verify it like the old writer.
+                            let stopped = match s.store.get_task(rec.task).await {
+                                Ok(t) => self.drain(&t).await.err(),
+                                Err(e) => Some(e.to_string()),
+                            };
+                            let extra = stopped
+                                .map(|r| format!("; replacement could not be stopped: {r}"))
+                                .unwrap_or_default();
                             return self
                                 .quarantine(
                                     rec,
-                                    format!("pending messages could not be re-addressed: {e}"),
+                                    format!(
+                                        "pending messages could not be re-addressed: {e}{extra}"
+                                    ),
                                 )
                                 .await;
                         }

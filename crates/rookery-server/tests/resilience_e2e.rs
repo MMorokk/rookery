@@ -97,6 +97,7 @@ fn init_repo(dir: &Path) -> (PathBuf, CommitSha) {
 /// its own directory on every process start:
 /// `ok`, `hold`, `quota`, `quota-typed:<secs>`, `ratelimit:<secs>`,
 /// `refusal`, `ambiguous`, `usage:<fraction>`, `quota-if:<marker>`,
+/// `delay-quota` (1.5 s, then a quota error),
 /// `usage-threshold:<fraction>` (slow turn, reports the fraction, no error),
 /// `progress-quota` (output, a secret-shaped canary, then a quota error) and
 /// `fail-once:<mode>` (the first process start only). Every received line is
@@ -177,6 +178,9 @@ for raw in sys.stdin:
             out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": chunk}}]}}}})
         out({{"type": "error", "error": {{"message": "quota exhausted"}}}})
         sys.exit(0)
+    if m == "delay-quota":
+        time.sleep(1.5)
+        m = "quota"
     if m.startswith("usage-threshold:"):
         time.sleep(1.5)
         m = "usage:" + m.split(":")[1]
@@ -1422,48 +1426,116 @@ async fn ap06_overshoot_reported_not_hidden() {
 
 #[tokio::test]
 async fn resume_run_does_not_clear_other_runs_pauses() {
-    // Resilience off: quota pauses without fallback, now persisted.
+    // Resilience off: two runs both hit quota on one account and both own the
+    // pause (ruling R22).
+    let h = Harness::start(Setup::new(
+        vec![claude("a", "acct-a", 1, "delay-quota")],
+        None,
+    ))
+    .await;
+    let (run1, ids1) = h.run_tasks(&["first run"], false).await;
+    let (run2, ids2) = h.run_tasks(&["second run"], false).await;
+    for (run, id) in [(run1, ids1[0]), (run2, ids2[0])] {
+        h.wait_task(id, |t| t.state == TaskState::Waiting(WaitReason::Quota))
+            .await;
+        wait_for(Duration::from_secs(5), || async {
+            h.state.store.get_run(run).await.unwrap().state == RunState::Paused
+        })
+        .await;
+    }
+    let owners = h.state.store.list_cooldowns().await.unwrap()[0]
+        .pause_owners
+        .clone();
+    assert!(
+        owners.contains(&run1) && owners.contains(&run2),
+        "{owners:?}"
+    );
+
+    // Resuming run 1 releases only run 1's entry: no turn starts on the
+    // account while run 2 still owns the pause.
+    h.set_mode("a", "ok");
+    h.state.scheduler.resume_run(run1).await.unwrap();
+    settle().await;
+    assert_eq!(h.state.store.list_workers(run1).await.unwrap().len(), 1);
+    assert_eq!(h.state.store.list_workers(run2).await.unwrap().len(), 1);
+    assert_eq!(
+        h.task(ids1[0]).await.state,
+        TaskState::Waiting(WaitReason::Quota)
+    );
+    assert_eq!(
+        h.task(ids2[0]).await.state,
+        TaskState::Waiting(WaitReason::Quota)
+    );
+
+    // Resuming run 2 releases the last entry: the account is used again.
+    h.state.scheduler.resume_run(run2).await.unwrap();
+    h.wait_run(run2, RunState::Completed).await;
+    h.wait_run(run1, RunState::Completed).await;
+}
+
+#[tokio::test]
+async fn pause_owner_survives_other_writers_on_the_bucket() {
+    let mut setup = Setup::new(vec![claude("a", "acct-a", 1, "ok")], None);
+    setup.manual_clock = true;
+    let h = Harness::start(setup).await;
+    let health = h.state.scheduler.health();
+    let bucket = QuotaBucket {
+        provider: ProviderKind::Claude,
+        account: Some(AccountRef::new("acct-a").unwrap()),
+        model: None,
+        scope: BucketScope::Account,
+    };
+    let incident = IncidentReport::new(
+        FailureClass::QuotaExhausted,
+        Some(bucket.clone()),
+        h.state.clock.now(),
+        None,
+        ResetSource::Unknown,
+        Confidence::Typed,
+        "quota",
+    );
+    let policy = ResiliencePolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    let run1 = RunId::new();
+    health.record_pause(&incident, &policy, run1).await.unwrap();
+    // Another project's resilience-on run, and a usage report over the cap,
+    // write the same bucket.
+    health.record(&incident, &policy).await.unwrap();
+    health
+        .record_threshold(bucket.clone(), 0.97, 0.95, None, &policy, false)
+        .await
+        .unwrap();
+    h.advance(Duration::from_secs(3600));
+    assert!(
+        !health.is_available(&bucket),
+        "run1's pause must outlive them"
+    );
+    health.release_run(run1).await.unwrap();
+    assert!(health.is_available(&bucket));
+}
+
+#[tokio::test]
+async fn stopping_the_owner_run_releases_its_pause() {
     let h = Harness::start(Setup::new(vec![claude("a", "acct-a", 1, "quota")], None)).await;
     let (run1, ids1) = h.run_tasks(&["first run"], false).await;
     h.wait_task(ids1[0], |t| {
         t.state == TaskState::Waiting(WaitReason::Quota)
     })
     .await;
-    let (_run2, ids2) = h.run_tasks(&["second run"], false).await;
-    h.wait_task(ids2[0], |t| {
-        t.state == TaskState::Waiting(WaitReason::Quota)
+    wait_for(Duration::from_secs(5), || async {
+        h.state.store.get_run(run1).await.unwrap().state == RunState::Paused
     })
     .await;
-    assert!(h.state.store.list_cooldowns().await.unwrap().len() == 1);
-
-    h.state.scheduler.pause_run(run1).await.unwrap();
-    h.state.scheduler.resume_run(run1).await.unwrap();
-    // Resuming run 1 released only run 1's entry. The account is tried again
-    // and the quota failure pauses it afresh; each run settles back into its
-    // quota wait.
-    wait_for(Duration::from_secs(10), || async {
-        h.state
-            .scheduler
-            .health()
-            .blocking(
-                ProviderKind::Claude,
-                Some(&AccountRef::new("acct-a").unwrap()),
-                Some("model-1"),
-            )
-            .is_some()
-    })
-    .await;
-    settle().await;
-    assert_eq!(
-        h.task(ids2[0]).await.state,
-        TaskState::Waiting(WaitReason::Quota)
-    );
-    assert_eq!(
-        h.task(ids1[0]).await.state,
-        TaskState::Waiting(WaitReason::Quota)
-    );
-    // Resuming run 1 was the operator releasing run 1's own pause entry: the
-    // account was tried again and the quota failure paused it afresh.
+    h.state
+        .scheduler
+        .stop_run(run1, StopMode::StopWorkers)
+        .await
+        .unwrap();
+    h.set_mode("a", "ok");
+    let (run2, _ids2) = h.run_tasks(&["second run"], false).await;
+    h.wait_run(run2, RunState::Completed).await;
 }
 
 // ---- GH: graceful handoff (spec 7.9) ----------------------------------------
@@ -1785,6 +1857,14 @@ async fn s2_pool_without_resilience_switches_within_the_pool_only() {
 
 /// "Kill" the daemon after its processes end and reopen the same state.
 async fn kill_and_reopen(h: Harness, clock: Option<Arc<ManualClock>>) -> (TempDir, DaemonState) {
+    kill_and_reopen_with(h, clock, |_| {}).await
+}
+
+async fn kill_and_reopen_with(
+    h: Harness,
+    clock: Option<Arc<ManualClock>>,
+    edit: impl FnOnce(&mut WorkspaceManifest),
+) -> (TempDir, DaemonState) {
     wait_for(Duration::from_secs(10), || async {
         h.state
             .store
@@ -1798,9 +1878,10 @@ async fn kill_and_reopen(h: Harness, clock: Option<Arc<ManualClock>>) -> (TempDi
         dir,
         state,
         machine,
-        manifest,
+        mut manifest,
         ..
     } = h;
+    edit(&mut manifest);
     drop(state);
     let state = open_state(&dir.path().join("state"), &machine, &manifest, clock).await;
     state.reconcile_on_startup().await.unwrap();
@@ -2017,26 +2098,32 @@ async fn restart_with_a_launched_attempt_quarantines_without_a_second_launch() {
 }
 
 #[tokio::test]
-async fn restore_of_a_canceled_run_abandons_and_releases() {
+async fn restore_recheck_catches_a_cancel_before_launch() {
     let h = Harness::start(claude_codex_setup("quota", "ok")).await;
     h.state.scheduler.set_recovery_halt(Some("restoring")).await;
     let (run, ids) = h.run_tasks(&["implement the change"], false).await;
     h.wait_recovery(ids[0], |s| *s == RecoveryState::Restoring)
         .await;
-    let (_dir, state) = kill_and_reopen(h, None).await;
+    let (dir, state) = kill_and_reopen(h, None).await;
+    // Running again, without dispatching (the driver is driven by hand).
     state
-        .scheduler
-        .stop_run(run, StopMode::StopWorkers)
+        .store
+        .transition_run(
+            run,
+            RunState::Interrupted,
+            RunState::Running,
+            state.clock.now(),
+        )
         .await
         .unwrap();
+    // The run is canceled in the window after restore's early checks and
+    // before the launch: only the recheck can see it.
+    state
+        .scheduler
+        .set_recovery_halt(Some("cancel-before-launch"))
+        .await;
     let outcome = state.scheduler.recovery_driver().resume(ids[0]).await;
-    assert!(
-        matches!(
-            outcome,
-            Ok(RecoveryOutcome::Abandoned | RecoveryOutcome::Superseded)
-        ),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome.unwrap(), RecoveryOutcome::Abandoned);
     let rec = state.store.get_recovery(ids[0]).await.unwrap().unwrap();
     assert_eq!(rec.state, RecoveryState::Done);
     assert!(state
@@ -2045,6 +2132,34 @@ async fn restore_of_a_canceled_run_abandons_and_releases() {
         .await
         .unwrap()
         .is_empty());
+    assert!(!dir.path().join("bin/b/count").exists(), "b never started");
+}
+
+#[tokio::test]
+async fn restore_never_launches_on_cloud_under_a_local_only_policy() {
+    let h = Harness::start(claude_codex_setup("quota", "ok")).await;
+    h.state.scheduler.set_recovery_halt(Some("reserved")).await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_recovery(ids[0], |s| *s == RecoveryState::Reserved)
+        .await;
+    // The project turns local-only while the daemon is down.
+    let (dir, state) = kill_and_reopen_with(h, None, |m| {
+        for p in m.projects.values_mut() {
+            p.data_policy = DataPolicy::LocalOnly;
+            p.allowed_billing_modes = vec![BillingMode::Local];
+        }
+    })
+    .await;
+    let _ = state.scheduler.resume_run(run).await;
+    let outcome = state.scheduler.recovery_driver().resume(ids[0]).await;
+    // Either the recheck quarantines or the policy no longer authorizes the
+    // routes at all and the driver fails closed with an error. Never a launch.
+    assert!(
+        matches!(&outcome, Err(_) | Ok(RecoveryOutcome::NeedsReview { .. })),
+        "{outcome:?}"
+    );
+    settle().await;
+    assert!(!dir.path().join("bin/b/count").exists(), "b never started");
     assert!(state
         .store
         .list_workers(run)
