@@ -66,7 +66,7 @@ pub struct ResiliencePolicy {
     /// over before the provider rejects it (spec 7.9), used when neither a
     /// pool switch point nor an operator cap is lower. In (0, 1]; a manifest
     /// may only lower it.
-    #[serde(default = "d095")]
+    #[serde(default = "d095", skip_serializing_if = "is_d095")]
     pub handoff_threshold: f64,
 }
 
@@ -90,6 +90,9 @@ fn d60() -> u64 {
 }
 fn d095() -> f64 {
     0.95
+}
+fn is_d095(v: &f64) -> bool {
+    (*v - 0.95).abs() < f64::EPSILON
 }
 
 // Validation rejects NaN, so equality is reflexive for any accepted config.

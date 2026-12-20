@@ -816,6 +816,41 @@ impl MessageStore for SqliteStore {
         })
         .await
     }
+    async fn readdress_pending(
+        &self,
+        from: WorkerId,
+        to: WorkerId,
+    ) -> StoreResult<Vec<rookery_core::ids::MessageId>> {
+        self.write(async |db| {
+            let rows: Vec<String> = sqlx::query_scalar(
+                "
+                SELECT data
+                FROM records
+                WHERE kind='message'
+                AND json_extract(data,'$.recipient')=?
+                ",
+            )
+            .bind(from.to_string())
+            .fetch_all(&mut *db)
+            .await
+            .map_err(backend)?;
+            let mut moved: Vec<Message> = rows
+                .into_iter()
+                .map(decode::<Message>)
+                .collect::<StoreResult<Vec<_>>>()?;
+            moved.retain(|m| m.state == MessageState::Pending);
+            moved.sort_by_key(|m| m.sequence);
+            let mut ids = Vec::new();
+            for mut m in moved {
+                m.recipient = to;
+                m.sequence = next(db, to).await?;
+                put(db, "message", m.id, m.run_id, &m, true).await?;
+                ids.push(m.id);
+            }
+            Ok(ids)
+        })
+        .await
+    }
     async fn list_messages(&self, run: RunId, limit: u32) -> StoreResult<Vec<Message>> {
         let mut guard = self.db.lock().await;
         let db: &mut Db = &mut guard;

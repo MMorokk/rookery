@@ -182,7 +182,10 @@ pub struct Scheduler {
     /// Persisted quota-bucket health (replaces the in-memory paused set).
     pub(crate) health: Arc<Registry>,
     /// Tasks whose recovery is being driven in this process.
-    pub(crate) recovering: Mutex<HashSet<TaskId>>,
+    pub(crate) recovering: Mutex<HashSet<(TaskId, u64)>>,
+    /// Launch acknowledgements awaited by recovery drivers (ruling R20).
+    acks: Mutex<HashMap<AttemptId, Arc<tokio::sync::Notify>>>,
+    ack_timeout: Mutex<Duration>,
     /// Recent output of each live worker, the source of a handoff note.
     journals: Mutex<HashMap<WorkerId, String>>,
     /// Test seam: stop the driver after persisting this state (simulates a
@@ -235,6 +238,8 @@ impl Scheduler {
             run_policies: Mutex::new(HashMap::new()),
             health,
             recovering: Mutex::new(HashSet::new()),
+            acks: Mutex::new(HashMap::new()),
+            ack_timeout: Mutex::new(Duration::from_secs(30)),
             journals: Mutex::new(HashMap::new()),
             recovery_halt: Mutex::new(None),
             halted: Mutex::new(HashSet::new()),
@@ -828,7 +833,7 @@ impl Scheduler {
         // A recovery persisted in a transient state with no driver in this
         // process (daemon restart) resumes from its recorded state.
         for t in tasks.iter().filter(|t| !t.state.is_terminal()) {
-            if self.recovering.lock().await.contains(&t.id)
+            if self.recovering.lock().await.contains(&(t.id, t.generation))
                 || self.halted.lock().await.contains(&t.id)
             {
                 continue;
@@ -1101,7 +1106,7 @@ impl Scheduler {
             // starts a turn. With resilience off the task pauses and nothing
             // rotates; with it on, new work is routed per failover policy.
             if let Some(blocked) = self.route_block(&entry, &resilience).await {
-                if resilience.enabled {
+                if resilience.enabled || self.is_pooled(&entry.profile).await {
                     let _ = Driver::new(Arc::clone(self))
                         .reroute_unstarted(&task, selected_route.clone(), blocked)
                         .await;
@@ -1735,7 +1740,7 @@ impl Scheduler {
         self.store.insert_worker(&worker).await?;
         // A replacement that is itself cut off passes the inherited note on.
         if let Some(note) = recovery.as_ref().and_then(|r| r.note.as_deref()) {
-            self.journal(worker_id, crate::recovery::note_body(note))
+            self.journal(worker_id, crate::recovery::note_body(note), false)
                 .await;
         }
 
@@ -2023,7 +2028,17 @@ impl Scheduler {
         let mut last_incident: Option<IncidentReport> = None;
         let mut turns: u64 = 0;
 
+        let mut acked = ctx.attempt.is_none();
         while let Some(ev) = events.next().await {
+            if !acked {
+                acked = true;
+                if let Some(a) = ctx.attempt {
+                    let n = self.acks.lock().await.get(&a).cloned();
+                    if let Some(n) = n {
+                        n.notify_one();
+                    }
+                }
+            }
             match ev {
                 AdapterEvent::SessionStarted {
                     session_id,
@@ -2047,7 +2062,7 @@ impl Scheduler {
                     }
                 }
                 AdapterEvent::OutputDelta { text } => {
-                    self.journal(worker_id, &text).await;
+                    self.journal(worker_id, &text, true).await;
                     let _ = self
                         .events
                         .emit(
@@ -2062,7 +2077,7 @@ impl Scheduler {
                         .await;
                 }
                 AdapterEvent::ToolCall { name, summary, .. } => {
-                    self.journal(worker_id, &format!("tool call {name}: {summary}"))
+                    self.journal(worker_id, &format!("tool call {name}: {summary}"), false)
                         .await;
                     let _ = self
                         .events
@@ -2389,7 +2404,7 @@ impl Scheduler {
             },
         };
 
-        if resilience.enabled && is_recovery_class(class) {
+        if (resilience.enabled || self.is_pooled(&ctx.profile).await) && is_recovery_class(class) {
             if let Some(incident) = incident {
                 let mut snapshot = task_now;
                 snapshot.generation = ctx.generation;
@@ -2433,7 +2448,12 @@ impl Scheduler {
                 if let Some(incident) = &incident {
                     let mut incident = incident.clone();
                     incident.class = class;
-                    let _ = self.health.record(&incident, &resilience).await;
+                    if resilience.enabled {
+                        let _ = self.health.record(&incident, &resilience).await;
+                    } else {
+                        // Resilience off: pause with no end, as before.
+                        let _ = self.health.record_pause(&incident, &resilience).await;
+                    }
                 }
 
                 if let Ok(mut w) = self.store.get_worker(worker_id).await {
@@ -2814,6 +2834,7 @@ impl Scheduler {
         // bucket health is not cleared, and a task owned by a recovery stays
         // with its driver: a deadline or review wait needs `recovery resume`.
         let tasks = self.store.list_tasks(run_id).await?;
+        self.clear_own_pauses(run_id, &tasks).await;
         for t in tasks {
             let owned = matches!(
                 self.store.get_recovery(t.id).await,
@@ -2851,6 +2872,65 @@ impl Scheduler {
         self.notify_run(run_id);
         self.wake_notify.notify_one();
         Ok(updated)
+    }
+
+    /// Operator resume (resilience off): end the indefinite pause of a bucket
+    /// only when no other run's task is waiting on it, so one run's resume
+    /// never frees another run's paused account.
+    async fn clear_own_pauses(&self, run_id: RunId, tasks: &[Task]) {
+        let mut mine = Vec::new();
+        for t in tasks {
+            if t.state == TaskState::Waiting(WaitReason::Quota) {
+                if let Some(b) = match &t.route {
+                    Some(r) => self.route_bucket(r).await,
+                    None => None,
+                } {
+                    if !mine.contains(&b) {
+                        mine.push(b);
+                    }
+                }
+            }
+        }
+        if mine.is_empty() {
+            return;
+        }
+        let Ok(runs) = self
+            .store
+            .list_runs(&RunFilter {
+                project: None,
+                states: Vec::new(),
+                limit: None,
+            })
+            .await
+        else {
+            return;
+        };
+        for run in runs
+            .into_iter()
+            .filter(|r| r.id != run_id && !r.state.is_terminal())
+        {
+            let Ok(others) = self.store.list_tasks(run.id).await else {
+                continue;
+            };
+            for t in others
+                .iter()
+                .filter(|t| t.state == TaskState::Waiting(WaitReason::Quota))
+            {
+                // A waiting task with no route yet may sit on any bucket: keep them.
+                if t.route.is_none() {
+                    mine.clear();
+                }
+                if let Some(b) = match &t.route {
+                    Some(r) => self.route_bucket(r).await,
+                    None => None,
+                } {
+                    mine.retain(|m| *m != b);
+                }
+            }
+        }
+        for b in mine {
+            let _ = self.health.clear_pause(&b).await;
+        }
     }
 
     pub async fn stop_run(
@@ -3460,14 +3540,14 @@ impl Scheduler {
     ) -> Option<f64> {
         let cfg = self.config.read().await;
         let binding = cfg.machine.bindings.get(profile)?;
-        if !resilience.enabled {
-            return binding.usage_cap.map(|c| c.max_fraction);
-        }
         let pooled = cfg
             .machine
             .account_pools
             .values()
             .find(|p| p.members.contains(profile));
+        if !resilience.enabled && pooled.is_none() {
+            return binding.usage_cap.map(|c| c.max_fraction);
+        }
         Some(match pooled {
             Some(pool) => pool.switch_point(binding),
             None => binding.effective_cap().min(resilience.handoff_threshold),
@@ -3599,16 +3679,50 @@ impl Scheduler {
             )
             .await;
         self.wake_notify.notify_one();
-        resilience.enabled
+        resilience.enabled || self.is_pooled(&ctx.profile).await
+    }
+
+    /// Whether the profile is a member of a configured account pool. Pooling
+    /// is the operator opting into rotation within the pool (ruling R21).
+    pub(crate) async fn is_pooled(&self, profile: &rookery_core::ids::ProfileName) -> bool {
+        self.config
+            .read()
+            .await
+            .machine
+            .account_pools
+            .values()
+            .any(|p| p.members.contains(profile))
+    }
+
+    /// Register interest in the first event of a recovery launch.
+    pub(crate) async fn expect_ack(&self, attempt: AttemptId) -> Arc<tokio::sync::Notify> {
+        let n = Arc::new(tokio::sync::Notify::new());
+        self.acks.lock().await.insert(attempt, Arc::clone(&n));
+        n
+    }
+
+    /// Wait for the first event of a launch; false when none arrives within
+    /// the launch timeout.
+    pub(crate) async fn await_ack(&self, attempt: AttemptId, n: Arc<tokio::sync::Notify>) -> bool {
+        let limit = *self.ack_timeout.lock().await;
+        let ok = tokio::time::timeout(limit, n.notified()).await.is_ok();
+        self.acks.lock().await.remove(&attempt);
+        ok
+    }
+
+    /// Test seam: shorten the launch acknowledgement timeout.
+    #[doc(hidden)]
+    pub async fn set_ack_timeout(&self, d: Duration) {
+        *self.ack_timeout.lock().await = d;
     }
 
     /// Record a worker's output for its handoff note (memory only).
-    async fn journal(&self, worker: WorkerId, text: &str) {
+    async fn journal(&self, worker: WorkerId, text: &str, delta: bool) {
         let mut journals = self.journals.lock().await;
-        crate::recovery::journal_push(journals.entry(worker).or_default(), text);
+        crate::recovery::journal_push(journals.entry(worker).or_default(), text, delta);
     }
 
-    /// Bodies of messages still undelivered to `worker`.
+    /// Ids of messages still undelivered to `worker`.
     async fn undelivered_messages(&self, worker: WorkerId) -> Vec<String> {
         self.store
             .inbox(worker, 0, 20)
@@ -3616,7 +3730,7 @@ impl Scheduler {
             .map(|m| {
                 m.into_iter()
                     .filter(|m| m.state == MessageState::Pending)
-                    .map(|m| m.body)
+                    .map(|m| m.id.to_string())
                     .collect()
             })
             .unwrap_or_default()
@@ -3683,11 +3797,11 @@ impl Scheduler {
         let Ok(Some(attempt)) = self.store.attempt_for(task, t.generation).await else {
             return false;
         };
+        // A committed attempt keeps its holds in every non-terminal state: a
+        // crash between the commit and the Reserved write must not strand it.
         let state = self.store.get_recovery(task).await.ok().flatten();
         attempt.launched
-            || state.is_some_and(|r| {
-                matches!(r.state, RecoveryState::Reserved | RecoveryState::Restoring)
-            })
+            || state.is_some_and(|r| r.generation == t.generation && !r.state.is_terminal())
     }
 
     /// Persist a checkpoint manifest (0600, temp file + rename).
@@ -3739,10 +3853,22 @@ impl Scheduler {
         let Some(digest) = &rec.checkpoint else {
             return;
         };
+        let confine = self.checkpoint_dir(rec.run);
+        // Only a manifest that still matches the persisted digest may aim a
+        // delete, and only inside this run's checkpoint directory.
         if let Ok(m) = self.load_manifest(rec.run, digest).await {
-            remove_capture(&m).await;
+            if m.digest() == *digest && m.task == rec.task {
+                remove_capture(&confine, &m).await;
+            }
         }
         let _ = tokio::fs::remove_file(manifest_path(&self.checkpoint_root, rec.run, digest)).await;
+        // Drop the directories left empty (remove_dir fails when not empty).
+        let _ = tokio::fs::remove_dir(confine.join("manifests")).await;
+        let _ = tokio::fs::remove_dir(&confine).await;
+    }
+
+    pub(crate) fn checkpoint_dir(&self, run: RunId) -> PathBuf {
+        self.checkpoint_root.join(run.to_string())
     }
 
     /// Start the capacity wake timer once. It holds only a weak reference,
@@ -3792,41 +3918,75 @@ impl Scheduler {
                 limit: None,
             })
             .await?;
-        let mut checked: BTreeSet<RouteId> = BTreeSet::new();
+        let mut checked: BTreeSet<QuotaBucket> = BTreeSet::new();
         let mut resumed = 0;
         for run in runs {
-            let tasks = self.store.list_tasks(run.id).await?;
-            for t in tasks {
-                let Ok(Some(rec)) = self.store.get_recovery(t.id).await else {
-                    continue;
-                };
-                let RecoveryState::Waiting { wake_at, reason } = rec.state.clone() else {
-                    continue;
-                };
-                if rec.generation != t.generation {
-                    continue;
+            // One run's failure never aborts the pass for the others.
+            match self.evaluate_run_waits(&run, now, &mut checked).await {
+                Ok(n) => resumed += n,
+                Err(e) => {
+                    let _ = self
+                        .events
+                        .emit(
+                            Some(run.id),
+                            Actor::Daemon,
+                            EventKind::Diagnostic {
+                                level: "error".into(),
+                                message: redact(&format!("capacity wake of run {}: {e}", run.id))
+                                    .into_owned(),
+                            },
+                        )
+                        .await;
                 }
-                let driver = Driver::new(Arc::clone(self));
-                if t.state.is_terminal() || run.state.is_terminal() {
-                    // Canceled while waiting: finish, never resurrect.
-                    let _ = driver.resume(t.id).await;
-                    continue;
+            }
+        }
+        Ok(resumed)
+    }
+
+    async fn evaluate_run_waits(
+        self: &Arc<Self>,
+        run: &Run,
+        now: Timestamp,
+        checked: &mut BTreeSet<QuotaBucket>,
+    ) -> Result<u32, ServerError> {
+        let mut resumed = 0;
+        let tasks = self.store.list_tasks(run.id).await?;
+        for t in tasks {
+            let Ok(Some(rec)) = self.store.get_recovery(t.id).await else {
+                continue;
+            };
+            let RecoveryState::Waiting { wake_at, reason } = rec.state.clone() else {
+                continue;
+            };
+            if rec.generation != t.generation {
+                continue;
+            }
+            let driver = Driver::new(Arc::clone(self));
+            if t.state.is_terminal() || run.state.is_terminal() {
+                // Canceled while waiting: finish, never resurrect.
+                let _ = driver.resume(t.id).await;
+                continue;
+            }
+            if run.state != RunState::Running || reason != RecoveryWait::Capacity {
+                continue;
+            }
+            let policy = self.effective_policy_for_run(run).await?;
+            let past_deadline = now >= crate::recovery::run_deadline(run, &policy);
+            let due = wake_at.is_some_and(|w| w <= now);
+            if !(due || past_deadline) {
+                continue;
+            }
+            if !past_deadline {
+                // One health check per bucket per pass; the rest stagger.
+                let bucket = self.route_bucket(&rec.from_route).await;
+                if let Some(b) = bucket {
+                    if !checked.insert(b) {
+                        continue;
+                    }
                 }
-                if run.state != RunState::Running || reason != RecoveryWait::Capacity {
-                    continue;
-                }
-                let policy = self.effective_policy_for_run(&run).await?;
-                let past_deadline = now >= crate::recovery::run_deadline(&run, &policy);
-                let due = wake_at.is_some_and(|w| w <= now);
-                if !(due || past_deadline) {
-                    continue;
-                }
-                if !past_deadline && !checked.insert(rec.from_route.clone()) {
-                    continue;
-                }
-                if let Ok(RecoveryOutcome::Resumed { .. }) = driver.resume(t.id).await {
-                    resumed += 1;
-                }
+            }
+            if let Ok(RecoveryOutcome::Resumed { .. }) = driver.resume(t.id).await {
+                resumed += 1;
             }
         }
         Ok(resumed)

@@ -15,7 +15,7 @@ use rookery_core::resilience::{
 };
 use rookery_core::timestamp::Timestamp;
 use rookery_core::traits::adapter::FailureClass;
-use rookery_core::traits::store::{RuntimeRecordStore, StoreError};
+use rookery_core::traits::store::RuntimeRecordStore;
 use rookery_core::traits::Clock;
 use rookery_store::SqliteStore;
 use sha2::{Digest, Sha256};
@@ -135,11 +135,8 @@ pub struct Registry {
 impl Registry {
     /// Load the persisted bucket health.
     pub async fn load(store: Arc<SqliteStore>, clock: Arc<dyn Clock>) -> Result<Self, ServerError> {
-        let rows = match store.list_cooldowns().await {
-            Ok(rows) => rows,
-            Err(StoreError::Backend(_)) => Vec::new(),
-            Err(e) => return Err(e.into()),
-        };
+        // Fail closed: unreadable health must not read as "everything is fine".
+        let rows = store.list_cooldowns().await?;
         Ok(Self {
             store,
             clock,
@@ -178,6 +175,47 @@ impl Registry {
             self.clock.now(),
         );
         self.persist(rec).await
+    }
+
+    /// Pause a bucket with no end (resilience off, no pool): the pre-resilience
+    /// behaviour, persisted. It never expires on its own; only
+    /// [`Registry::clear_pause`] ends it.
+    pub async fn record_pause(
+        &self,
+        incident: &IncidentReport,
+        policy: &ResiliencePolicy,
+    ) -> Result<CooldownRecord, ServerError> {
+        let bucket = incident
+            .bucket
+            .clone()
+            .ok_or_else(|| ServerError::internal("incident without a quota bucket"))?;
+        let previous = self.records().get(&bucket).cloned();
+        let mut rec = cooldown_for(
+            previous.as_ref(),
+            incident,
+            bucket,
+            policy,
+            self.clock.now(),
+        );
+        rec.until = None;
+        if rec.state == BucketState::CoolingDown {
+            rec.state = BucketState::CircuitOpen;
+        }
+        self.persist(rec).await
+    }
+
+    /// Operator action: end an indefinite pause on `bucket`.
+    pub async fn clear_pause(&self, bucket: &QuotaBucket) -> Result<(), ServerError> {
+        let rec = match self.records().get(bucket) {
+            Some(r) if r.until.is_none() && r.state != BucketState::Healthy => {
+                let mut r = r.clone();
+                r.state = BucketState::Healthy;
+                r.consecutive_failures = 0;
+                r
+            }
+            _ => return Ok(()),
+        };
+        self.persist(rec).await.map(|_| ())
     }
 
     /// Mark a bucket exhausted because reported usage reached its limit: the

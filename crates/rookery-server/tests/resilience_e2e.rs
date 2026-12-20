@@ -1613,3 +1613,30 @@ async fn wait_for_worker(h: &Harness, run: RunId, route: &str) -> Worker {
     .await;
     h.workers_on(run, route).await.remove(0)
 }
+
+// ---- review fix round 1 -------------------------------------------------------
+
+#[tokio::test]
+async fn i1_replacement_failure_recovers_again_on_the_new_generation() {
+    // a fails, b (the replacement) fails at once, c finishes. The replacement's
+    // failure must not be swallowed by the first recovery's in-process guard.
+    let mut setup = Setup::new(
+        vec![
+            claude("a", "acct-a", 1, "quota"),
+            claude("b", "acct-b", 2, "quota"),
+            codex("c", 5, "ok"),
+        ],
+        enabled(),
+    );
+    setup.pools = pool(&["a", "b"]);
+    let h = Harness::start(setup).await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_run(run, RunState::Completed).await;
+    assert_eq!(h.task(ids[0]).await.route, Some(route_id("c")));
+    assert_eq!(h.workers_on(run, "b").await.len(), 1);
+    let rec = h.recovery(ids[0]).await.unwrap();
+    assert_eq!(rec.state, RecoveryState::Done);
+    assert_eq!(rec.generation, 2, "two recoveries, two generations");
+    let counters = h.state.store.failover_counters(run).await.unwrap();
+    assert_eq!(counters.per_task.get(&ids[0]), Some(&2));
+}

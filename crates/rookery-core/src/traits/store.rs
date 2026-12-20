@@ -217,6 +217,16 @@ pub trait MessageStore: Send + Sync {
     /// per-recipient sequence exactly as [`Message::requeued`] does, so it
     /// reappears after any `after_sequence` cursor. Returns how many.
     async fn requeue_unacked(&self, run: RunId, before: Timestamp) -> StoreResult<u64>;
+    /// Re-address every `Pending` message of `from` to `to`, keeping each
+    /// message id and giving it the next per-recipient sequence of `to`
+    /// (recovery handoff, spec 7.9). Returns the ids moved, oldest first.
+    async fn readdress_pending(
+        &self,
+        _from: WorkerId,
+        _to: WorkerId,
+    ) -> StoreResult<Vec<MessageId>> {
+        unsupported()
+    }
     /// Messages of a run (dashboard), ascending by creation.
     async fn list_messages(&self, run: RunId, limit: u32) -> StoreResult<Vec<Message>>;
 }
