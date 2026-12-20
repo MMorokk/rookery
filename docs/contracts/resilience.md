@@ -88,3 +88,53 @@ caller whose id came back owns the launch.
 
 The migration adds no index for `list_unresolved_effects`; it reads the
 task's `effect` rows through the owner index.
+
+## Failover selection (`rookery_core::routing`)
+
+`Router::select_failover(&FailoverRequest) -> FailoverDecision` is pure and
+deterministic (RF-14): it reads only sorted maps and order-free reductions.
+It does not go through `escalation_gate`; the recovery driver owns failover
+limits and never fails over a `ContentRefusal`.
+
+- `FailoverRequest { task, role, requirements, previous, previous_quality:
+  Option<QualityEvidence>, tried, cooldowns, pools, policy: &ResiliencePolicy,
+  usage: &BTreeMap<ProfileName, AccountUsage> }`. `AccountUsage {
+  used_fraction: Option<f64>, observed_at }` lives in `rookery_core::resilience`;
+  a missing entry or `None` means unknown usage.
+- `FailoverDecision { selected, tier: SwitchTier, explanation: RouteDecision,
+  requests }`. Without a selection `tier` is `SameRoute` under a strict pin,
+  otherwise `Provider`.
+- Every `CandidateEvaluation` carries `code: Option<RejectCode>` (omitted
+  from JSON when `None`; older decisions parse). `RejectCode`
+  (`#[non_exhaustive]`, snake_case): `cooling_down`, `exhausted`,
+  `not_authorized`, `local_only`, `strict_pin`, `quality_below_floor`,
+  `capability`, `context`, `budget`, `review_independence`, `capacity`,
+  `operator_cap`, `cap_unenforceable`. `Router::select` fills it too.
+- Filters, in order: role/team/candidates, review independence, local-only
+  data, project route policy, then the failover filters (strict pin with
+  `respect_strict_pins`; an active cooldown on a matching bucket, exhaustion
+  winning; `previous`/`tried`; cap/switch point; provider rules), then the
+  existing verification, capability, context, floor and budget checks. A
+  bucket matches a route on provider, and on account and model when set; a
+  record whose `until` has passed no longer excludes.
+- Headroom = `switch_point − used_fraction`, where the switch point is
+  `AccountPool::switch_point(binding)` for a pooled profile and the cap for
+  an unpooled capped one. Headroom ≤ 0 is `OperatorCap`. A capped binding
+  with unknown usage is `CapUnenforceable` unless `allow_unknown_usage`; then,
+  like an uncapped pooled member with unknown usage, it ranks after every
+  member with known headroom.
+- Tier `PoolRoute`: routes on the previous route's model bound to other
+  members of the previous profile's pool, by headroom descending, pool
+  priority, `RouteId`.
+- Tier `Provider`: a route of the same provider needs the same account or a
+  pool-mate account (AP-01); a local route needs `allow_local_fallback`;
+  another cloud provider needs `allow_cross_provider`. A band below the
+  previous one is `QualityBelowFloor` unless
+  `Requirements::downgrade_authorized`. Order: band (all bands at or above
+  the previous are equal), shortfall against the previous success rate (only
+  when every candidate's evidence is on the previous benchmark version;
+  otherwise skipped and the reason says "limited confidence"), shared
+  capabilities with the previous route, the team cost/latency strategy,
+  `RouteId`.
+- `routing::binding_digest` excludes `usage_cap`: changing a cap does not
+  invalidate probes.

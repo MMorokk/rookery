@@ -163,6 +163,10 @@ pub struct CandidateEvaluation {
     pub estimated_cost: Option<crate::domain::budget::Money>,
     /// Relative cost weight, if configured.
     pub relative_cost: Option<u32>,
+    /// Typed rejection code; absent for eligible candidates and in decisions
+    /// recorded before codes existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<crate::routing::RejectCode>,
 }
 
 /// A persisted routing decision (`rookery routing explain`).

@@ -291,6 +291,17 @@ pub struct AttemptRecord {
     pub launched: bool,
 }
 
+/// Latest reported usage of one account's quota window (spec 7.8). Usage is
+/// known only from provider or harness reports; `None` means unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AccountUsage {
+    /// Fraction of the provider limit used, in `[0, 1]`, when reported.
+    #[serde(default)]
+    pub used_fraction: Option<f64>,
+    /// When the usage was observed.
+    pub observed_at: Timestamp,
+}
+
 /// Failover and retry counters of a run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailoverCounters {
