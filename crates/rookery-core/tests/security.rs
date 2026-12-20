@@ -245,6 +245,9 @@ fn refusal_stops_relay_and_ambiguous_denial_pauses_even_with_eligible_local() {
         FailureClass::Transport,
         FailureClass::UnsupportedCapability,
         FailureClass::QuotaExhausted,
+        FailureClass::ModelRetired,
+        FailureClass::ApiBudgetExhausted,
+        FailureClass::RateLimited,
     ] {
         assert_eq!(recovery(failure, true, true, true), Recovery::LocalOnly);
         assert_eq!(recovery(failure, true, true, false), Recovery::Pause);
@@ -252,6 +255,10 @@ fn refusal_stops_relay_and_ambiguous_denial_pauses_even_with_eligible_local() {
     }
     assert_eq!(
         recovery(FailureClass::Transport, true, false, true),
+        Recovery::Pause
+    );
+    assert_eq!(
+        recovery(FailureClass::RateLimited, true, false, true),
         Recovery::Pause
     );
 }

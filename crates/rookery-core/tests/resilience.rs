@@ -92,6 +92,38 @@ fn incident_report_redacts_evidence() {
         Confidence::Heuristic,
         "é".repeat(600),
     );
-    assert!(long.evidence.len() <= 512);
-    assert!(!long.evidence.is_empty());
+    assert_eq!(long.evidence.len(), 512);
+
+    // 3-byte chars: 512 is not a boundary, so truncation backs off to 510.
+    let euro = IncidentReport::new(
+        FailureClass::RateLimited,
+        None,
+        now,
+        None,
+        ResetSource::Unknown,
+        Confidence::Heuristic,
+        "€".repeat(200),
+    );
+    assert_eq!(euro.evidence.len(), 510);
+}
+
+#[test]
+fn retry_after_zero_and_limits() {
+    let now = ts("2026-12-20T10:00:00Z");
+    assert_eq!(parse_retry_after("0", now), Some(now));
+    assert_eq!(
+        parse_retry_after("Sun, 20 Dec 2026 10:00:00 GMT", now),
+        Some(now)
+    );
+    assert_eq!(
+        parse_retry_after("604800", now),
+        Some(now.add(Duration::from_secs(604_800)))
+    );
+    assert_eq!(parse_retry_after("604801", now), None);
+    // Obsolete RFC 850 / asctime forms are unknown.
+    assert_eq!(
+        parse_retry_after("Sunday, 20-Dec-26 11:00:00 GMT", now),
+        None
+    );
+    assert_eq!(parse_retry_after("Sun Dec 20 11:00:00 2026", now), None);
 }

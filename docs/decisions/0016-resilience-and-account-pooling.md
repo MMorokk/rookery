@@ -15,7 +15,7 @@ route or identity. That rule stops runs that could safely continue.
    `resilience.enabled` is on or the account belongs to a configured pool.
    For that case this ADR supersedes the "quota never moves" lines in
    `docs/development-plan.md` and `docs/contracts/routing.md`. With
-   resilience off, behaviour is unchanged: the account pauses. Content
+   resilience off and no pool configured, behaviour is unchanged: the account pauses. Content
    refusals are never retried or moved. Local-only projects never fail over
    to cloud routes.
 2. **Account pools require trusted machine config** and the operator's terms

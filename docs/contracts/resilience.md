@@ -36,6 +36,21 @@ evidence: String }`.
 ## parse_retry_after
 
 `parse_retry_after(value: &str, now: Timestamp) -> Option<Timestamp>`
-accepts delay-seconds and IMF-fixdate (RFC 9110 section 10.2.3). It returns
-`None` for malformed values, dates not after `now`, and delays above 7 days.
-`None` means the reset time is unknown.
+accepts delay-seconds and IMF-fixdate (RFC 9110 section 10.2.3). A delay of
+`0` and a date equal to `now` both return `Some(now)`. It returns `None` for
+malformed values, dates strictly before `now`, and delays above
+`MAX_RETRY_AFTER` (7 days = 604800 s; 604801 is `None`). The obsolete RFC 850
+and asctime date forms are not parsed and map to `None`. `None` means the
+reset time is unknown.
+
+## Constants and wire shape
+
+- `MAX_EVIDENCE_BYTES = 512`, `MAX_RETRY_AFTER = 7 days`.
+- `AdapterEvent` is internally tagged, so an incident serializes as
+  `{"type":"incident","class":"rate_limited","bucket":null,
+  "observed_at":"...","retry_after":null,"reset_source":"unknown",
+  "confidence":"typed","evidence":"..."}`.
+- `IncidentReport::new` is the only permitted constructor for
+  adapter-produced reports. Deserialization does not redact or truncate, so
+  persistence and SSE sinks must not rely on a deserialized report being
+  redacted; they must redact again before emitting untrusted input.

@@ -123,7 +123,7 @@ impl IncidentReport {
 
 /// Parse an HTTP `Retry-After` value (RFC 9110 section 10.2.3) into an
 /// absolute time. Accepts delay-seconds and IMF-fixdate. Malformed values,
-/// dates not after `now`, and delays above 7 days yield `None` (unknown).
+/// dates before `now`, and delays above 7 days yield `None` (unknown).
 pub fn parse_retry_after(value: &str, now: Timestamp) -> Option<Timestamp> {
     let value = value.trim();
     if value.is_empty() {
@@ -137,7 +137,7 @@ pub fn parse_retry_after(value: &str, now: Timestamp) -> Option<Timestamp> {
         );
         let dt = PrimitiveDateTime::parse(value, &fmt).ok()?.assume_utc();
         let at = Timestamp::from_unix_millis((dt.unix_timestamp_nanos() / 1_000_000) as i64)?;
-        if at <= now {
+        if at < now {
             return None;
         }
         at.since(now)
