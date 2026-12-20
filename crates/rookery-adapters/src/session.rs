@@ -26,6 +26,8 @@ struct Control {
     session: RwLock<Option<SessionId>>,
     state: Mutex<State>,
     tx: mpsc::Sender<E>,
+    bucket: QuotaBucket,
+    incident: std::sync::Mutex<Option<IncidentReport>>,
 }
 
 async fn write(input: &mut Input, bytes: &[u8]) -> Result<()> {
@@ -77,7 +79,9 @@ async fn rpc(
             return Err(error(F::ProtocolMismatch));
         }
         if !v["error"].is_null() {
-            return Err(error(wire::classify(&v["error"])));
+            return Err(error(
+                wire::classify_error(H::Codex, &v["error"], Timestamp::now_utc()).0,
+            ));
         }
         return Ok(v["result"].clone());
     }
@@ -134,6 +138,16 @@ pub(crate) async fn start(
         launcher,
         session: RwLock::new(r.resume.clone()),
         tx,
+        bucket: QuotaBucket {
+            provider: r.assignment.provider,
+            account: r.assignment.account_ref.clone(),
+            model: match &r.assignment.model {
+                ModelSelector::Provider { model_id } => Some(model_id.clone()),
+                _ => None,
+            },
+            scope: BucketScope::Account,
+        },
+        incident: std::sync::Mutex::new(None),
         state: Mutex::new(State {
             id: None,
             input: None,
@@ -251,14 +265,44 @@ impl Control {
                 }]);
             }
             if !v["error"].is_null() {
-                return Err(error(wire::classify(&v)));
+                let (class, incident) = wire::classify_error(self.h, &v, Timestamp::now_utc());
+                *self.incident.lock().unwrap() = self.stamp(incident);
+                return Err(error(class));
             }
             if let Some(id) = v["result"]["turn"]["id"].as_str() {
                 s.turn = Some(id.to_owned())
             }
             return Ok(vec![]);
         }
-        wire::decode(self.h, self.permission, &v)
+        let mut incident = None;
+        let events = wire::decode(
+            self.h,
+            self.permission,
+            &v,
+            Timestamp::now_utc(),
+            &mut incident,
+        );
+        if events.is_err() {
+            *self.incident.lock().unwrap() = self.stamp(incident);
+        }
+        events
+    }
+    /// Attach the assigned quota bucket to a typed incident. Heuristic
+    /// matches keep their `FailureClass` on the error but are not streamed
+    /// as incidents, so message text can never drive cooldown state.
+    fn stamp(&self, report: Option<IncidentReport>) -> Option<IncidentReport> {
+        let mut r = report.filter(|r| r.confidence == Confidence::Typed)?;
+        r.bucket = Some(match r.class {
+            F::ModelRetired => QuotaBucket {
+                scope: BucketScope::Model,
+                ..self.bucket.clone()
+            },
+            _ => QuotaBucket {
+                model: None,
+                ..self.bucket.clone()
+            },
+        });
+        Some(r)
     }
     async fn read(&self, out: &mut Output) -> Result<Option<E>> {
         let mut pending = None;
@@ -332,7 +376,11 @@ impl Control {
         let stopped = s.dead;
         s.dead = true;
         drop(s);
+        let incident = self.incident.lock().unwrap().take();
         if !stopped && (busy || code != Some(0) || result.is_err()) {
+            if let Some(report) = incident {
+                let _ = self.tx.send(E::Incident(report)).await;
+            }
             let _ = self
                 .tx
                 .send(wire::failed(result.err().map_or(F::Crashed, |e| e.class)))

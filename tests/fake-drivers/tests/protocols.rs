@@ -374,3 +374,224 @@ async fn busy_delivery_stays_queued_and_shutdown_ends_stream() {
     assert!(matches!(next(&mut s).await, AdapterEvent::Exited { .. }));
     assert!(s.events.next().await.is_none());
 }
+
+// Resilience classification (typed incidents) and the fixture modes that
+// drive it. Live provider error shapes are unverified.
+mod resilience {
+    use super::*;
+    use rookery_adapters::classify_error;
+    use rookery_core::resilience::{Confidence, IncidentReport, ResetSource};
+    use serde_json::json;
+
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_unix_millis(secs * 1000).unwrap()
+    }
+    /// Run one turn in `mode`; return the incident, the error class and what
+    /// followed the error, asserting the incident came immediately before it.
+    async fn failure(h: H, mode: &str) -> (Option<IncidentReport>, FailureClass) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path(), h, mode).await;
+        submit(&s).await;
+        let mut incident = None;
+        let class = loop {
+            match next(&mut s).await {
+                AdapterEvent::SessionStarted { .. } => {}
+                AdapterEvent::Incident(r) => {
+                    assert!(incident.is_none(), "{h} {mode} two incidents");
+                    incident = Some(r)
+                }
+                AdapterEvent::Error { class, .. } => break class,
+                other => panic!("{h} {mode} got {other:?}"),
+            }
+        };
+        assert!(matches!(next(&mut s).await, AdapterEvent::Exited { .. }));
+        (incident, class)
+    }
+
+    #[test]
+    fn ratelimit_seconds_is_typed_rate_limit() {
+        let now = at(1_800_000_000);
+        let p = json!({"type":"rate_limit_error","status":429,"retry_after":30});
+        let (class, r) = classify_error(H::ClaudeCode, &p, now);
+        let r = r.unwrap();
+        assert_eq!(class, FailureClass::RateLimited);
+        assert_eq!(r.retry_after, Some(at(1_800_000_030)));
+        assert_eq!(r.confidence, Confidence::Typed);
+        assert_eq!(r.reset_source, ResetSource::ProviderBody);
+        let hdr = json!({"status":429,"headers":{"Retry-After":"30"}});
+        let r = classify_error(H::Codex, &hdr, now).1.unwrap();
+        assert_eq!(r.retry_after, Some(at(1_800_000_030)));
+        assert_eq!(r.reset_source, ResetSource::ProviderHeader);
+        assert_eq!(r.confidence, Confidence::Typed);
+    }
+    #[test]
+    fn ratelimit_date_parses_http_date() {
+        let now = at(1_800_000_000);
+        // 1_800_000_090 = Fri, 15 Jan 2027 08:01:30 GMT
+        let p = json!({"type":"rate_limit_error","retry_after":"Fri, 15 Jan 2027 08:01:30 GMT"});
+        let r = classify_error(H::Antigravity, &p, now).1.unwrap();
+        assert_eq!(r.retry_after, Some(at(1_800_000_090)));
+        // Past, malformed and beyond-a-week values are unknown, not guessed.
+        for bad in ["Fri, 15 Jan 2027 08:00:00 GMT", "soon", "9999999"] {
+            let p = json!({"type":"rate_limit_error","retry_after":bad});
+            let r = classify_error(H::ClaudeCode, &p, at(1_800_000_090))
+                .1
+                .unwrap();
+            assert_eq!(r.retry_after, None, "{bad}");
+            assert_eq!(r.reset_source, ResetSource::Unknown);
+        }
+    }
+    #[test]
+    fn reset_fields_and_typed_codes() {
+        let now = at(1_800_000_000);
+        let p = json!({"error":{"type":"insufficient_quota","resets_at":1_800_003_600}});
+        let (class, r) = classify_error(H::Opencode, &p, now);
+        assert_eq!(class, FailureClass::QuotaExhausted);
+        assert_eq!(r.unwrap().retry_after, Some(at(1_800_003_600)));
+        let p = json!({"error":{"code":"credit_balance_too_low"}});
+        assert_eq!(
+            classify_error(H::ClaudeCode, &p, now).0,
+            FailureClass::ApiBudgetExhausted
+        );
+        let p = json!({"error":{"type":"model_deprecated"}});
+        assert_eq!(
+            classify_error(H::ClaudeCode, &p, now).0,
+            FailureClass::ModelRetired
+        );
+    }
+    #[test]
+    fn bare_429_is_rate_limit_without_reset() {
+        let now = at(1_800_000_000);
+        for p in [json!({"status":429}), json!({"error":"HTTP 429 Too Many"})] {
+            let (class, r) = classify_error(H::ClaudeCode, &p, now);
+            let r = r.unwrap();
+            assert_eq!(class, FailureClass::RateLimited);
+            assert_eq!(r.retry_after, None);
+            assert_eq!(r.confidence, Confidence::Heuristic);
+        }
+        // Text never supplies a reset, even when it mentions one.
+        let p = json!({"error":"quota exhausted, retry_after 30"});
+        let (class, r) = classify_error(H::ClaudeCode, &p, now);
+        assert_eq!(class, FailureClass::QuotaExhausted);
+        let r = r.unwrap();
+        assert_eq!((r.retry_after, r.confidence), (None, Confidence::Heuristic));
+    }
+    #[test]
+    fn unknown_error_stays_ambiguous() {
+        let p = json!({"error":{"message":"something odd happened"}});
+        let (class, r) = classify_error(H::ClaudeCode, &p, at(1_800_000_000));
+        assert_eq!(class, FailureClass::AmbiguousDenial);
+        assert!(r.is_none());
+    }
+    #[test]
+    fn incident_evidence_is_redacted_and_capped() {
+        let p = json!({"type":"rate_limit_error","message":"x".repeat(5000)});
+        let r = classify_error(H::ClaudeCode, &p, at(1_800_000_000))
+            .1
+            .unwrap();
+        assert!(r.evidence.len() <= 512);
+    }
+
+    #[tokio::test]
+    async fn ratelimit_modes_emit_incident_before_error() {
+        for h in H::ALL {
+            for (mode, secs) in [("ratelimit-seconds", 30), ("ratelimit-date", 120)] {
+                let before = Timestamp::now_utc();
+                let (incident, class) = failure(h, mode).await;
+                let after = Timestamp::now_utc();
+                let r = incident.unwrap_or_else(|| panic!("{h} {mode} no incident"));
+                assert_eq!(class, FailureClass::RateLimited, "{h} {mode}");
+                assert_eq!(r.class, class);
+                assert_eq!(r.confidence, Confidence::Typed);
+                let retry = r.retry_after.unwrap().unix_millis();
+                // The HTTP date has one-second resolution.
+                assert!(
+                    retry >= before.unix_millis() + secs * 1000 - 1000
+                        && retry <= after.unix_millis() + secs * 1000 + 1000,
+                    "{h} {mode} {retry}"
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn quota_typed_sets_bucket() {
+        for h in H::ALL {
+            let (incident, class) = failure(h, "quota-typed").await;
+            let r = incident.unwrap();
+            assert_eq!(class, FailureClass::QuotaExhausted, "{h}");
+            assert_eq!(r.confidence, Confidence::Typed);
+            let bucket = r.bucket.unwrap();
+            let expect = (h.supported_providers()[0] != ProviderKind::Local)
+                .then(|| AccountRef::new("tester").unwrap());
+            assert_eq!(bucket.account, expect, "{h}");
+            assert_eq!(bucket.provider, h.supported_providers()[0]);
+            assert!(r.retry_after.is_some());
+        }
+    }
+    #[tokio::test]
+    async fn refusal_context_and_outage_are_classified() {
+        for h in H::ALL {
+            for (mode, class) in [
+                ("refusal", FailureClass::ContentRefusal),
+                ("context", FailureClass::ContextOverflow),
+                ("outage", FailureClass::Transport),
+            ] {
+                let (incident, actual) = failure(h, mode).await;
+                assert_eq!(actual, class, "{h} {mode}");
+                assert!(incident.is_none(), "{h} {mode}");
+            }
+        }
+    }
+    #[tokio::test]
+    async fn refusal_is_content_refusal() {
+        let (_, class) = failure(H::ClaudeCode, "refusal").await;
+        assert_eq!(class, FailureClass::ContentRefusal);
+    }
+    #[tokio::test]
+    async fn context_is_context_overflow() {
+        let (_, class) = failure(H::Codex, "context").await;
+        assert_eq!(class, FailureClass::ContextOverflow);
+    }
+    #[tokio::test]
+    async fn outage_is_transport() {
+        let (_, class) = failure(H::Opencode, "outage").await;
+        assert_eq!(class, FailureClass::Transport);
+    }
+    #[tokio::test]
+    async fn silent_exit_is_crashed_without_final_event() {
+        for h in H::ALL {
+            let (incident, class) = failure(h, "silent-exit").await;
+            assert_eq!(class, FailureClass::Crashed, "{h}");
+            assert!(incident.is_none());
+        }
+    }
+    #[test]
+    fn usage_threshold_reports_the_requested_fraction() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("claude-code");
+        link_fixture(&exe);
+        let mut child = std::process::Command::new(&exe)
+            .arg("--print")
+            .env("ROOKERY_FIXTURE", "usage-threshold:0.85")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        for _ in 0..2 {
+            writeln!(stdin, r#"{{"type":"user"}}"#).unwrap();
+            let result = loop {
+                let v: serde_json::Value =
+                    serde_json::from_str(&out.next().unwrap().unwrap()).unwrap();
+                if v["type"] == "result" {
+                    break v;
+                }
+            };
+            assert_eq!(result["usage"]["quota_used_fraction"], 0.85);
+        }
+        drop(stdin);
+        child.wait().unwrap();
+    }
+}

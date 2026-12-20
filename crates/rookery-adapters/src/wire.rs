@@ -2,39 +2,189 @@
 use super::*;
 use AdapterEvent as E;
 
-pub(crate) fn classify(v: &Value) -> F {
+/// Error type, code and status strings that identify a failure without
+/// reading message text.
+fn typed_class(codes: &[String], status: Option<u64>) -> Option<F> {
+    for c in codes {
+        let class = match c.as_str() {
+            "rate_limit_error" | "rate_limit_exceeded" | "rate_limited" | "too_many_requests" => {
+                F::RateLimited
+            }
+            "insufficient_quota"
+            | "quota_exceeded"
+            | "quota_exhausted"
+            | "usage_limit_reached"
+            | "usage_limit_exceeded" => F::QuotaExhausted,
+            "billing_hard_limit_reached"
+            | "credit_balance_too_low"
+            | "insufficient_credits"
+            | "api_budget_exhausted" => F::ApiBudgetExhausted,
+            "model_retired" | "model_deprecated" | "model_sunset" | "model_decommissioned" => {
+                F::ModelRetired
+            }
+            "model_not_found" => F::ModelUnavailable,
+            "content_filter" | "content_policy_violation" => F::ContentRefusal,
+            "context_length_exceeded" | "context_window_exceeded" => F::ContextOverflow,
+            "authentication_error" | "invalid_api_key" | "unauthorized" => F::AuthRequired,
+            "overloaded_error" | "service_unavailable" | "server_error" => F::Transport,
+            _ => continue,
+        };
+        return Some(class);
+    }
+    match status? {
+        401 => Some(F::AuthRequired),
+        402 => Some(F::ApiBudgetExhausted),
+        502..=504 | 529 => Some(F::Transport),
+        _ => None,
+    }
+}
+
+fn norm(key: &str) -> String {
+    key.to_ascii_lowercase().replace('-', "_")
+}
+type Map = serde_json::Map<String, Value>;
+/// Scopes that may hold structured fields: the payload and its `error`.
+fn scopes(v: &Value) -> impl Iterator<Item = &Map> {
+    [v, &v["error"]].into_iter().filter_map(Value::as_object)
+}
+/// First non-null field named like one of `keys` (lowercase, underscores) in
+/// a scope or its `headers` object. The flag is true for a header.
+fn field<'a>(v: &'a Value, keys: &[&str]) -> Option<(&'a Value, bool)> {
+    let find = |m: &'a Map| {
+        m.iter()
+            .find(|(k, val)| !val.is_null() && keys.contains(&norm(k).as_str()))
+            .map(|(_, val)| val)
+    };
+    scopes(v).find_map(|m| {
+        find(m).map(|x| (x, false)).or_else(|| {
+            m.get("headers")
+                .and_then(Value::as_object)
+                .and_then(find)
+                .map(|x| (x, true))
+        })
+    })
+}
+fn text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+fn status_of(v: &Value) -> Option<u64> {
+    let (s, _) = field(v, &["status", "status_code", "http_status"])?;
+    s.as_u64().or_else(|| s.as_str()?.trim().parse().ok())
+}
+/// Reset time from structured fields only, validated like `Retry-After`.
+fn reset_of(v: &Value, now: Timestamp) -> (Option<Timestamp>, ResetSource) {
+    let source = |header| {
+        if header {
+            ResetSource::ProviderHeader
+        } else {
+            ResetSource::ProviderBody
+        }
+    };
+    for keys in [
+        &["retry_after", "retry_after_seconds"][..],
+        &["resets_in_seconds", "reset_after_seconds"],
+    ] {
+        if let Some((x, header)) = field(v, keys) {
+            if let Some(at) = text(x).and_then(|t| parse_retry_after(&t, now)) {
+                return (Some(at), source(header));
+            }
+        }
+    }
+    if let Some((x, header)) = field(v, &["resets_at", "reset_at"]) {
+        let at = x
+            .as_i64()
+            .and_then(|s| s.checked_mul(1000))
+            .and_then(Timestamp::from_unix_millis)
+            .or_else(|| Timestamp::parse_rfc3339(x.as_str()?));
+        if let Some(at) = at.filter(|a| *a >= now) {
+            let secs = at.since(now).as_secs().to_string();
+            if let Some(at) = parse_retry_after(&secs, now) {
+                return (Some(at), source(header));
+            }
+        }
+    }
+    (None, ResetSource::Unknown)
+}
+/// Text fallback. It is heuristic: it never yields a reset time.
+fn heuristic_class(v: &Value) -> F {
     let s = v.to_string().to_ascii_lowercase();
-    if [
+    let any = |keys: &[&str]| keys.iter().any(|k| s.contains(k));
+    if any(&[
         "content_filter",
         "safety refusal",
         "content_policy",
         "content refusal",
-    ]
-    .iter()
-    .any(|k| s.contains(k))
-    {
+    ]) {
         F::ContentRefusal
-    } else if ["quota", "429", "rate_limit", "rate limit"]
-        .iter()
-        .any(|k| s.contains(k))
-    {
+    } else if any(&["quota"]) {
         F::QuotaExhausted
-    } else if ["unauthorized", "401", "authentication", "login required"]
-        .iter()
-        .any(|k| s.contains(k))
-    {
+    } else if any(&["credit balance", "billing_hard_limit"]) {
+        F::ApiBudgetExhausted
+    } else if any(&["429", "rate_limit", "rate limit"]) {
+        F::RateLimited
+    } else if any(&["unauthorized", "401", "authentication", "login required"]) {
         F::AuthRequired
-    } else if s.contains("context_length") || s.contains("context window") {
+    } else if any(&["context_length", "context window"]) {
         F::ContextOverflow
-    } else if s.contains("model_not_found") {
+    } else if any(&["model_not_found"]) {
         F::ModelUnavailable
-    } else if s.contains("invalid_tool") {
+    } else if any(&["invalid_tool"]) {
         F::MalformedToolCall
-    } else if s.contains("overloaded") || s.contains("network_error") {
+    } else if any(&["overloaded", "network_error"]) {
         F::Transport
     } else {
         F::AmbiguousDenial
     }
+}
+/// Classify a provider error payload. Structured fields (status, error
+/// type or code, `Retry-After` and reset fields) give `Confidence::Typed`;
+/// message text gives `Confidence::Heuristic` and never a reset time. A bare
+/// 429 is `RateLimited`, not a quota exhaustion. Incidents are produced for
+/// the classes that drive failover; the session attaches the quota bucket.
+/// The field shapes are shared by all harnesses (see the live gate note in
+/// docs/contracts/adapters.md).
+pub fn classify_error(_harness: H, payload: &Value, now: Timestamp) -> (F, Option<IncidentReport>) {
+    let codes: Vec<String> = ["type", "code", "error_type", "status"]
+        .iter()
+        .filter_map(|k| field(payload, &[k]).and_then(|(x, _)| x.as_str().map(norm)))
+        .collect();
+    let status = status_of(payload);
+    let has_retry = field(payload, &["retry_after", "retry_after_seconds"]).is_some();
+    let (class, confidence) = match typed_class(&codes, status) {
+        Some(c) => (c, Confidence::Typed),
+        None if status == Some(429) && has_retry => (F::RateLimited, Confidence::Typed),
+        None => (heuristic_class(payload), Confidence::Heuristic),
+    };
+    let incident = matches!(
+        class,
+        F::RateLimited | F::QuotaExhausted | F::ApiBudgetExhausted | F::ModelRetired
+    )
+    .then(|| {
+        let (retry_after, source) = if confidence == Confidence::Typed {
+            reset_of(payload, now)
+        } else {
+            (None, ResetSource::Unknown)
+        };
+        IncidentReport::new(
+            class,
+            None,
+            now,
+            retry_after,
+            source,
+            confidence,
+            payload.to_string(),
+        )
+    });
+    (class, incident)
+}
+fn fail(h: H, payload: &Value, now: Timestamp, sink: &mut Option<IncidentReport>) -> AdapterError {
+    let (class, incident) = classify_error(h, payload, now);
+    *sink = incident;
+    error(class)
 }
 pub(crate) fn failed(class: F) -> E {
     E::Error {
@@ -68,14 +218,20 @@ fn complete(u: &Value, outcome: TurnOutcome) -> E {
         }),
     }
 }
-pub(crate) fn decode(h: H, permission: PermissionMode, v: &Value) -> Result<Vec<E>> {
+pub(crate) fn decode(
+    h: H,
+    permission: PermissionMode,
+    v: &Value,
+    now: Timestamp,
+    incident: &mut Option<IncidentReport>,
+) -> Result<Vec<E>> {
     let kind = match h {
         H::Codex => &v["method"],
         H::Antigravity => &v["event"],
         _ => &v["type"],
     };
     if !v["error"].is_null() || kind == "error" || v["is_error"] == true {
-        return Err(error(classify(v)));
+        return Err(fail(h, v, now, incident));
     }
     let kind = kind.as_str().ok_or_else(|| error(F::MalformedOutput))?;
     let p = &v["params"];
@@ -88,7 +244,7 @@ pub(crate) fn decode(h: H, permission: PermissionMode, v: &Value) -> Result<Vec<
             let outcome = match p["turn"]["status"].as_str() {
                 Some("completed") => TurnOutcome::Completed,
                 Some("interrupted") => TurnOutcome::Interrupted,
-                Some("failed") => return Err(error(classify(&p["turn"]["error"]))),
+                Some("failed") => return Err(fail(h, &p["turn"]["error"], now, incident)),
                 _ => return Err(error(F::MalformedOutput)),
             };
             complete(&Value::Null, outcome)
@@ -129,7 +285,7 @@ pub(crate) fn decode(h: H, permission: PermissionMode, v: &Value) -> Result<Vec<
         }
         (H::Antigravity, "result") => {
             if v["result"]["status"] != "SUCCESS" {
-                return Err(error(classify(&v["result"]["error"])));
+                return Err(fail(h, &v["result"]["error"], now, incident));
             }
             complete(&v["result"]["usage"], TurnOutcome::Completed)
         }
@@ -158,7 +314,7 @@ pub(crate) fn decode(h: H, permission: PermissionMode, v: &Value) -> Result<Vec<
         }
         (H::ClaudeCode | H::QwenCode, "result") => {
             if v["subtype"] != "success" {
-                return Err(error(classify(v)));
+                return Err(fail(h, v, now, incident));
             }
             complete(&v["usage"], TurnOutcome::Completed)
         }
@@ -206,7 +362,15 @@ mod tests {
     use super::*;
     #[test]
     fn unknowns_and_tools_preserve_only_sanitized_metadata() {
-        let decode = |v: &Value| super::decode(H::ClaudeCode, PermissionMode::ReadOnly, v);
+        let decode = |v: &Value| {
+            super::decode(
+                H::ClaudeCode,
+                PermissionMode::ReadOnly,
+                v,
+                Timestamp::now_utc(),
+                &mut None,
+            )
+        };
         let ev = decode(&json!({"type":"future","data":"do not relay"})).unwrap();
         assert_eq!(
             ev,
@@ -225,7 +389,12 @@ mod tests {
             F::MalformedToolCall
         );
         assert_eq!(
-            classify(&json!({"error":"content_policy refusal"})),
+            classify_error(
+                H::ClaudeCode,
+                &json!({"error":"content_policy refusal"}),
+                Timestamp::now_utc()
+            )
+            .0,
             F::ContentRefusal
         )
     }
