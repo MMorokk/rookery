@@ -1564,6 +1564,27 @@ git add crates docs tests
 git commit -m "Verify computer use end to end, document support matrix and live gates"
 ```
 
+### Task 23: Live desktop gates on KDE Plasma (run last)
+
+**Execution order:** this task runs after every other task in both plans. It needs the operator to log in to a KDE Plasma session. The controller stops before this task and asks the operator to switch sessions. It resumes only after the operator confirms they are in Plasma. Every other task, including the code and fake tests for Tasks 15–17, runs on the current Hyprland session.
+
+**Files:**
+- Modify: `docs/verification-report.md` (CU-04, CU-05, REL-02 rows; support matrix)
+
+**Interfaces:**
+- Consumes: Task 15 `rookery computer doctor`, Task 16 `live::host_portal_*`, Task 17 `live::host_x11_attended`, Task 22 opt-in harness matrix.
+
+- [ ] **Step 1: Confirm the environment.** Run `echo $XDG_SESSION_TYPE $XDG_CURRENT_DESKTOP` and `nix-shell --run 'cargo run -p rookery-cli -- computer doctor --json'`. Expected: `KDE`, plus the host-portal backend reporting `input: true` with a RemoteDesktop portal version. If `input` is false, record the doctor output and the disabled reason, and mark CU-05 input unverified with that reason.
+- [ ] **Step 2: CU-05 on Plasma Wayland.** With the operator present to accept the consent dialog, run `nix-shell --run 'cargo test -p rookery-desktop --features pipewire --test live -- --ignored host_portal'`. The run must show:
+  - capture and input confined to the granted surface
+  - coordinate mapping on a scaled output
+  - deny, cancel and revoke stop input
+  - no fallback after denied consent
+  - emergency stop releases held keys
+- [ ] **Step 3: CU-04 on a Plasma X11 session**, only if the distribution offers "Plasma (X11)" at login. The operator logs out and back in to it, then runs `nix-shell --run 'cargo test -p rookery-desktop --test live -- --ignored host_x11_attended'`. If no X11 session exists, keep CU-04 as "live gate unverified" with that prerequisite.
+- [ ] **Step 4: REL-02 rows** that need a real desktop: rerun the Task 22 opt-in harness matrix in the Plasma session, using only the existing accounts and only tiny, authorized checks.
+- [ ] **Step 5:** Record exact versions (Plasma, xdg-desktop-portal, xdg-desktop-portal-kde, PipeWire, kernel), commands and outcomes in the verification report. Keep the Hyprland capture-only row. Commit: `Record KDE Plasma live desktop gates`.
+
 ---
 
 ## Decisions taken where the spec is open
@@ -1584,8 +1605,8 @@ git commit -m "Verify computer use end to end, document support matrix and live 
 | CU-01 | 8, 9 | `disabled_feature_denies_before_backend`, `worker_without_grant_lists_no_computer_tools` |
 | CU-02 | 7, 22 | `two_displays_are_independent`, `e2e_gui_app_bug_found_fixed_and_independently_verified` |
 | CU-03 | 12 | `dom_click_and_screenshot_on_local_page`, `redirect_and_frame_to_denied_origin_blocked`, `downloads_and_uploads_denied`, `two_sessions_share_no_cookies_or_storage` |
-| CU-04 | 17 | `host_mode_*` on Xvfb; `live::host_x11_attended` (live gate unverified) |
-| CU-05 | 15, 16 | fake portal tests; `live::host_portal_capture_only` (capture only on Hyprland; input live gate unverified) |
+| CU-04 | 17, 23 | `host_mode_*` on Xvfb; `live::host_x11_attended` (live gate unverified) |
+| CU-05 | 15, 16, 23 | fake portal tests; `live::host_portal_capture_only` (capture only on Hyprland; input live gate unverified) |
 | CU-06 | 1, 11 | geometry tests, `atspi_*`, `stale_node_ref_rejected_after_generation_change` |
 | CU-07 | 6, 8 | `competing_workers_have_one_writer_and_old_generation_fails`, `watchdog_halts_input_and_releases_keys` |
 | CU-08 | 9, 12 | `screen_text_cannot_expand_authority`, `malicious_page_text_is_data` |
