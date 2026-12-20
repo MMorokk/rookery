@@ -148,9 +148,15 @@ fn heuristic_class(v: &Value) -> F {
 /// The field shapes are shared by all harnesses (see the live gate note in
 /// docs/contracts/adapters.md).
 pub fn classify_error(_harness: H, payload: &Value, now: Timestamp) -> (F, Option<IncidentReport>) {
-    let codes: Vec<String> = ["type", "code", "error_type", "status"]
+    // Every scope contributes candidates, the inner `error` first, so an
+    // envelope `type: "error"` cannot shadow `error.type`.
+    let mut scoped: Vec<&Map> = scopes(payload).collect();
+    scoped.reverse();
+    let codes: Vec<String> = scoped
         .iter()
-        .filter_map(|k| field(payload, &[k]).and_then(|(x, _)| x.as_str().map(norm)))
+        .flat_map(|m| m.iter())
+        .filter(|(k, _)| ["type", "code", "error_type", "status"].contains(&norm(k).as_str()))
+        .filter_map(|(_, x)| x.as_str().map(norm))
         .collect();
     let status = status_of(payload);
     let has_retry = field(payload, &["retry_after", "retry_after_seconds"]).is_some();

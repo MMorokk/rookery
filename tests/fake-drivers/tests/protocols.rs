@@ -603,3 +603,23 @@ mod resilience {
         child.wait().unwrap();
     }
 }
+
+#[test]
+fn error_envelope_type_does_not_shadow_inner_type() {
+    use rookery_adapters::classify_error;
+    use rookery_core::resilience::Confidence;
+    let now = Timestamp::from_unix_millis(1_800_000_000_000).unwrap();
+    let p = serde_json::json!({"type":"error","error":{"type":"insufficient_quota","resets_in_seconds":3600}});
+    let (class, r) = classify_error(H::ClaudeCode, &p, now);
+    let r = r.unwrap();
+    assert_eq!(class, FailureClass::QuotaExhausted);
+    assert_eq!(r.confidence, Confidence::Typed);
+    assert_eq!(r.retry_after, Some(now.add(Duration::from_secs(3600))));
+    let p =
+        serde_json::json!({"type":"error","error":{"type":"rate_limit_error","retry_after":30}});
+    let (class, r) = classify_error(H::ClaudeCode, &p, now);
+    let r = r.unwrap();
+    assert_eq!(class, FailureClass::RateLimited);
+    assert_eq!(r.confidence, Confidence::Typed);
+    assert_eq!(r.retry_after, Some(now.add(Duration::from_secs(30))));
+}
