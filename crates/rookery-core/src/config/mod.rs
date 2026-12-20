@@ -17,6 +17,7 @@ mod access;
 mod authorize;
 mod deps;
 mod machine;
+mod resilience;
 mod workspace;
 
 use std::fmt;
@@ -30,6 +31,9 @@ pub use deps::{DependencyLock, ToolPin};
 pub use machine::{
     DaemonConfig, InferenceBackend, LocalFallback, LocalModelConfig, MachineConfig, OciEngine,
     ProfileBinding, RouteConfig, RuntimeConfig, RuntimeKind,
+};
+pub use resilience::{
+    AccountPool, EfficiencyPolicy, EfficiencyProfile, FailoverStrategy, ResiliencePolicy, UsageCap,
 };
 pub use workspace::{
     ClassifierKind, PlanApproval, PlanReviewConfig, ProjectPolicy, RoleRouting, RoleSpec,

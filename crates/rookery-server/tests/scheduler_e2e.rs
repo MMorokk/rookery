@@ -387,6 +387,7 @@ fn build_single_harness_config(
             model_ref: model_ref.clone(),
             default_route: Some(route.clone()),
             executable: Some(executable),
+            usage_cap: None,
         },
     );
 
@@ -437,6 +438,7 @@ fn build_single_harness_config(
         allow_deploy: false,
         allow_cybersecurity: false,
         repository: Some(repo),
+        resilience: None,
     };
 
     let mut m_projects = BTreeMap::new();
@@ -476,6 +478,7 @@ fn build_single_harness_config(
             }),
             plan_review: None,
             security: None,
+            efficiency: None,
         },
     );
 
@@ -488,6 +491,7 @@ fn build_single_harness_config(
             local_models,
             model_routes,
             projects: m_projects,
+            account_pools: BTreeMap::new(),
         },
         WorkspaceManifest {
             schema_version: SCHEMA_VERSION,

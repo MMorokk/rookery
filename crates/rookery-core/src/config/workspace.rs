@@ -5,7 +5,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{finish, parse_versioned, ConfigError, ConfigIssue, SCHEMA_VERSION};
+use super::{
+    finish, parse_versioned, ConfigError, ConfigIssue, EfficiencyPolicy, ResiliencePolicy,
+    SCHEMA_VERSION,
+};
 use crate::domain::plan::PlanReviewMode;
 use crate::domain::provider::{BillingMode, ComplexityBand, DataPolicy, QualityTier};
 use crate::domain::worker::RoleKind;
@@ -77,6 +80,9 @@ pub struct ProjectPolicy {
     /// Verified local checkout path. Machine config only.
     #[serde(default)]
     pub repository: Option<PathBuf>,
+    /// Failover and retry policy (absent: resilience off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resilience: Option<ResiliencePolicy>,
 }
 
 fn d1() -> u32 {
@@ -125,6 +131,9 @@ impl ProjectPolicy {
                 format!("{path}.allowed_billing_modes"),
                 "a local-only project may only allow billing mode \"local\"",
             ));
+        }
+        if let Some(r) = &self.resilience {
+            r.validate(&format!("{path}.resilience"), issues);
         }
         for (field, list) in [
             ("allowed_profiles", dup(&self.allowed_profiles)),
@@ -351,6 +360,9 @@ pub struct TeamPreset {
     /// Cybersecurity configuration.
     #[serde(default)]
     pub security: Option<SecurityPresetConfig>,
+    /// Token-economy settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efficiency: Option<EfficiencyPolicy>,
 }
 
 /// Portable workspace manifest (`workspace.toml`, `swarms/*.toml`).
@@ -433,6 +445,9 @@ fn validate_team(path: &str, team: &TeamPreset, issues: &mut Vec<ConfigIssue>) {
             format!("{path}.roles"),
             "a team needs at least one role",
         ));
+    }
+    if let Some(e) = &team.efficiency {
+        e.validate(&format!("{path}.efficiency"), issues);
     }
     let mut has_auto = false;
     for (name, role) in &team.roles {

@@ -765,11 +765,13 @@ async fn full_operator_command_surface_and_json_snapshots() {
                                 allow_deploy: false,
                                 allow_cybersecurity: false,
                                 repository: None,
+                                resilience: None,
                             },
                             roles: BTreeMap::new(),
                             routing: None,
                             plan_review: PlanReviewConfig::default(),
                             security: None,
+                            efficiency: None,
                             version: ContentDigest::of_bytes(b"policy"),
                         };
                         MockReply::json(

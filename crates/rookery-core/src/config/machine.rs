@@ -6,13 +6,18 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{finish, parse_versioned, ConfigError, ConfigIssue, ProjectPolicy, SCHEMA_VERSION};
+use super::{
+    finish, parse_versioned, AccountPool, ConfigError, ConfigIssue, ProjectPolicy, UsageCap,
+    SCHEMA_VERSION,
+};
 use crate::domain::catalog::{ApiPrice, CostInfo, ModelSelector, RouteEntry};
 use crate::domain::profile::VerificationStatus;
 use crate::domain::provider::{
     BillingMode, DataPolicy, HarnessKind, ModelCapability, ProviderKind, QualityTier,
 };
-use crate::ids::{AccountRef, LocalModelRef, ProfileName, ProjectId, RouteId, RuntimeLabel};
+use crate::ids::{
+    AccountRef, LocalModelRef, PoolName, ProfileName, ProjectId, RouteId, RuntimeLabel,
+};
 
 /// Daemon settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +66,9 @@ pub struct ProfileBinding {
     /// Trusted executable path override (default: from the dependency lock).
     #[serde(default)]
     pub executable: Option<PathBuf>,
+    /// Operator cap on quota use (cloud profiles only, spec 7.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_cap: Option<UsageCap>,
 }
 
 /// Runtime isolation kind.
@@ -228,6 +236,9 @@ pub struct MachineConfig {
     /// Maximum project policies.
     #[serde(default)]
     pub projects: BTreeMap<ProjectId, ProjectPolicy>,
+    /// Account pools (opt-in; absent unless configured here).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub account_pools: BTreeMap<PoolName, AccountPool>,
 }
 
 impl MachineConfig {
@@ -339,6 +350,19 @@ impl MachineConfig {
         for (id, p) in &self.projects {
             self.validate_project(id, p, &mut issues);
         }
+        let mut owner: BTreeMap<&ProfileName, &PoolName> = BTreeMap::new();
+        for (name, pool) in &self.account_pools {
+            let path = format!("account_pools.{name}");
+            pool.validate(&path, &self.bindings, &mut issues);
+            for member in &pool.members {
+                if let Some(first) = owner.insert(member, name) {
+                    issues.push(ConfigIssue::new(
+                        format!("{path}.members"),
+                        format!("profile `{member}` is already a member of pool `{first}`; a profile belongs to at most one pool"),
+                    ));
+                }
+            }
+        }
         finish(source_name, issues)
     }
 
@@ -413,6 +437,16 @@ impl MachineConfig {
                     b.runtime, b.runtime
                 ),
             ));
+        }
+        if let Some(cap) = &b.usage_cap {
+            let cap_path = format!("{path}.usage_cap");
+            cap.validate(&cap_path, issues);
+            if !b.provider.is_cloud() {
+                issues.push(ConfigIssue::new(
+                    cap_path,
+                    "a local profile has no provider quota; remove `usage_cap`",
+                ));
+            }
         }
         if b.provider.is_cloud() {
             if b.account_ref.is_none() {

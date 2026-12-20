@@ -67,6 +67,7 @@ impl Default for DaemonConfigState {
                 local_models: BTreeMap::new(),
                 model_routes: BTreeMap::new(),
                 projects: BTreeMap::new(),
+                account_pools: BTreeMap::new(),
             },
             manifest: WorkspaceManifest {
                 schema_version: SCHEMA_VERSION,

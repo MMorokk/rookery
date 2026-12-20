@@ -101,6 +101,7 @@ fn test_configs() -> (MachineConfig, WorkspaceManifest) {
             model_ref: None,
             default_route: Some(strong_route.clone()),
             executable: None,
+            usage_cap: None,
         },
     );
     bindings.insert(
@@ -113,6 +114,7 @@ fn test_configs() -> (MachineConfig, WorkspaceManifest) {
             model_ref: None,
             default_route: Some(cheap_route.clone()),
             executable: None,
+            usage_cap: None,
         },
     );
 
@@ -181,6 +183,7 @@ fn test_configs() -> (MachineConfig, WorkspaceManifest) {
         allow_deploy: false,
         allow_cybersecurity: true,
         repository: None,
+        resilience: None,
     };
 
     let mut machine_projects = BTreeMap::new();
@@ -237,6 +240,7 @@ fn test_configs() -> (MachineConfig, WorkspaceManifest) {
                 allow_same_model: false,
             }),
             security: None,
+            efficiency: None,
         },
     );
 
@@ -248,6 +252,7 @@ fn test_configs() -> (MachineConfig, WorkspaceManifest) {
         local_models: BTreeMap::new(),
         model_routes,
         projects: machine_projects,
+        account_pools: BTreeMap::new(),
     };
     let manifest = WorkspaceManifest {
         schema_version: SCHEMA_VERSION,

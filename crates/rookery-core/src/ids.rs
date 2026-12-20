@@ -224,6 +224,9 @@ name_id!(
     /// Logical profile alias, e.g. `claude-lab` (bound to an account on each machine).
     ProfileName, "profile name");
 name_id!(
+    /// Account pool name from the machine config, e.g. `claude-main`.
+    PoolName, "pool name");
+name_id!(
     /// Model route catalog entry, e.g. `codex-premium`.
     RouteId, "route ID");
 name_id!(

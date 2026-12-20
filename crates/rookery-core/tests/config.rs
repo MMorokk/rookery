@@ -432,3 +432,387 @@ fn authorization_rejects_unvalidated_fixed_role_without_profile() {
     let err = authorize(&ws, &machine(), &id("demo"), &id("feature")).unwrap_err();
     assert_issue(&err, "teams.feature.roles.lead.profile", "needs `profile`");
 }
+
+// ---- resilience, efficiency, pools, usage caps -------------------------------
+
+use rookery_core::config::{
+    AccountPool, EfficiencyPolicy, EfficiencyProfile, FailoverStrategy, ResiliencePolicy, UsageCap,
+    WorkspaceManifest as Manifest,
+};
+
+const SECOND_CLAUDE: &str = "\n[bindings.claude-lab-2]\nprovider = \"claude\"\nharness = \"claude-code\"\nruntime = \"isolated-claude\"\naccount_ref = \"second-claude\"\n";
+
+/// Example machine plus a second claude binding and a pool over both.
+fn pooled(pool_body: &str) -> Result<MachineConfig, ConfigError> {
+    machine_with(|t| {
+        t.push_str(SECOND_CLAUDE);
+        t.push_str("\n[account_pools.claude-main]\n");
+        t.push_str(pool_body);
+    })
+}
+
+const GOOD_POOL: &str = "provider = \"claude\"\nmembers = [\"claude-lab\", \"claude-lab-2\"]\nterms_acknowledged = true\n";
+
+#[test]
+fn resilience_defaults_match_spec() {
+    let r: ResiliencePolicy = toml::from_str("").unwrap();
+    assert_eq!(r, ResiliencePolicy::default());
+    assert!(!r.enabled);
+    assert_eq!(r.strategy, FailoverStrategy::ClosestQualified);
+    assert!(r.allow_cross_provider && r.allow_local_fallback && r.respect_strict_pins);
+    assert_eq!(r.max_failovers_per_task, 2);
+    assert_eq!(r.max_failovers_per_run, 8);
+    assert_eq!(r.max_transient_retries, 2);
+    assert_eq!(r.retry_initial_ms, 1000);
+    assert_eq!(r.retry_max_ms, 30_000);
+    assert_eq!(r.min_cooldown_seconds, 60);
+    assert_eq!(r.recheck_capacity_seconds, 60);
+    assert!(r.resume_blocked_on_capacity);
+    let e: EfficiencyPolicy = toml::from_str("").unwrap();
+    assert_eq!(e, EfficiencyPolicy::default());
+    assert_eq!(e.profile, EfficiencyProfile::Balanced);
+    assert!(e.event_driven && !e.local_embeddings);
+    assert_eq!(e.max_repeated_calls_without_progress, 2);
+    assert_eq!((e.context_target_percent, e.warn_budget_percent), (70, 80));
+    assert_eq!(e.max_parallel_turns, None);
+    assert_eq!(e.effective_ceiling(), 4);
+    let p: AccountPool = toml::from_str("provider = \"claude\"\nmembers = []").unwrap();
+    assert_eq!(p.switch_threshold, 0.98);
+    assert!(p.in_session && !p.terms_acknowledged);
+    let cap: UsageCap = toml::from_str("max_fraction = 0.5").unwrap();
+    assert!(!cap.allow_unknown_usage);
+    assert!(toml::from_str::<ResiliencePolicy>("bogus = 1").is_err());
+}
+
+#[test]
+fn efficiency_effective_ceiling_takes_min() {
+    let mk = |profile, turns| EfficiencyPolicy {
+        profile,
+        max_parallel_turns: turns,
+        ..Default::default()
+    };
+    assert_eq!(
+        mk(EfficiencyProfile::Quality, Some(3)).effective_ceiling(),
+        3
+    );
+    assert_eq!(
+        mk(EfficiencyProfile::Economy, Some(6)).effective_ceiling(),
+        2
+    );
+    assert_eq!(mk(EfficiencyProfile::Quality, None).effective_ceiling(), 8);
+    assert_eq!(mk(EfficiencyProfile::Economy, None).effective_ceiling(), 2);
+}
+
+fn team_with(extra: &str) -> Result<Manifest, ConfigError> {
+    let mut text = read("swarms/feature.toml");
+    text.push_str(extra);
+    Manifest::from_toml_str(&text, "feature")
+}
+
+#[test]
+fn invalid_percent_rejected() {
+    for (field, v) in [
+        ("context_target_percent", 0),
+        ("context_target_percent", 101),
+        ("warn_budget_percent", 0),
+        ("warn_budget_percent", 101),
+    ] {
+        let err = team_with(&format!("\n[teams.feature.efficiency]\n{field} = {v}\n")).unwrap_err();
+        assert_issue(
+            &err,
+            &format!("teams.feature.efficiency.{field}"),
+            "1..=100",
+        );
+    }
+    assert!(team_with(
+        "\n[teams.feature.efficiency]\ncontext_target_percent = 100\nwarn_budget_percent = 1\n"
+    )
+    .is_ok());
+}
+
+#[test]
+fn retry_bounds_are_validated() {
+    let mut ws = workspace();
+    ws.projects.get_mut(&id("demo")).unwrap().resilience = Some(ResiliencePolicy {
+        retry_initial_ms: 5000,
+        retry_max_ms: 1000,
+        ..Default::default()
+    });
+    let err = ws.validate("ws").unwrap_err();
+    assert_issue(
+        &err,
+        "projects.demo.resilience.retry_initial_ms",
+        "retry_max_ms",
+    );
+}
+
+#[test]
+fn pool_validation() {
+    let m = pooled(GOOD_POOL).unwrap();
+    assert_eq!(m.account_pools.len(), 1);
+
+    let err =
+        pooled("provider = \"claude\"\nmembers = [\"claude-lab\"]\nterms_acknowledged = true\n")
+            .unwrap_err();
+    assert_issue(&err, "account_pools.claude-main.members", "at least 2");
+
+    let err = pooled("provider = \"claude\"\nmembers = [\"claude-lab\", \"codex-lab\"]\nterms_acknowledged = true\n")
+        .unwrap_err();
+    assert_issue(
+        &err,
+        "account_pools.claude-main.members",
+        "not the pool's `claude`",
+    );
+
+    let err = pooled("provider = \"claude\"\nmembers = [\"claude-lab\", \"qwen-lab\"]\nterms_acknowledged = true\n")
+        .unwrap_err();
+    assert_issue(&err, "account_pools.claude-main.members", "local binding");
+
+    let err = pooled(
+        "provider = \"claude\"\nmembers = [\"claude-lab\", \"nope\"]\nterms_acknowledged = true\n",
+    )
+    .unwrap_err();
+    assert_issue(
+        &err,
+        "account_pools.claude-main.members",
+        "not defined in `[bindings]`",
+    );
+
+    let err = machine_with(|t| {
+        t.push_str(SECOND_CLAUDE);
+        t.push_str("\n[account_pools.a]\nprovider = \"claude\"\nmembers = [\"claude-lab\", \"claude-lab-2\"]\nterms_acknowledged = true\n");
+        t.push_str("\n[account_pools.b]\nprovider = \"claude\"\nmembers = [\"claude-lab-2\", \"claude-lab\"]\nterms_acknowledged = true\n");
+    })
+    .unwrap_err();
+    assert_issue(&err, "account_pools.b.members", "at most one pool");
+
+    let err = pooled("provider = \"claude\"\nmembers = [\"claude-lab\", \"claude-lab-2\"]\n")
+        .unwrap_err();
+    assert_issue(
+        &err,
+        "account_pools.claude-main.terms_acknowledged",
+        "must be `true`",
+    );
+
+    for bad in ["0.0", "1.5", "nan"] {
+        let err = pooled(&format!("{GOOD_POOL}switch_threshold = {bad}\n")).unwrap_err();
+        assert_issue(&err, "account_pools.claude-main.switch_threshold", "(0, 1]");
+    }
+}
+
+#[test]
+fn manifest_cannot_loosen_resilience() {
+    let set_machine = |max: Option<ResiliencePolicy>| {
+        let mut m = machine();
+        m.projects.get_mut(&id("demo")).unwrap().resilience = max;
+        m
+    };
+    let mk_ws = |req: Option<ResiliencePolicy>| {
+        let mut ws = workspace_with_presets();
+        ws.projects.get_mut(&id("demo")).unwrap().resilience = req;
+        ws
+    };
+    let machine_cap = ResiliencePolicy {
+        enabled: true,
+        max_failovers_per_task: 1,
+        ..Default::default()
+    };
+    // Looser request: rejected, never silently clamped.
+    let err = authorize(
+        &mk_ws(Some(ResiliencePolicy {
+            enabled: true,
+            max_failovers_per_task: 5,
+            ..Default::default()
+        })),
+        &set_machine(Some(machine_cap.clone())),
+        &id("demo"),
+        &id("feature"),
+    )
+    .unwrap_err();
+    assert_issue(
+        &err,
+        "projects.demo.resilience.max_failovers_per_task",
+        "requests 5 but the machine maximum is 1",
+    );
+    // Silent manifest inherits the machine value; a tighter one wins.
+    let eff = authorize(
+        &mk_ws(None),
+        &set_machine(Some(machine_cap.clone())),
+        &id("demo"),
+        &id("feature"),
+    )
+    .unwrap();
+    assert_eq!(eff.limits.resilience.unwrap().max_failovers_per_task, 1);
+    let tighter = ResiliencePolicy {
+        enabled: false,
+        allow_cross_provider: false,
+        max_failovers_per_task: 0,
+        ..machine_cap.clone()
+    };
+    let eff = authorize(
+        &mk_ws(Some(tighter.clone())),
+        &set_machine(Some(machine_cap)),
+        &id("demo"),
+        &id("feature"),
+    )
+    .unwrap();
+    assert_eq!(eff.limits.resilience, Some(tighter));
+    // Machine without a resilience section is "off": a manifest cannot enable it.
+    let err = authorize(
+        &mk_ws(Some(ResiliencePolicy {
+            enabled: true,
+            ..Default::default()
+        })),
+        &set_machine(None),
+        &id("demo"),
+        &id("feature"),
+    )
+    .unwrap_err();
+    assert_issue(
+        &err,
+        "projects.demo.resilience.enabled",
+        "machine policy has `false`",
+    );
+    let err = authorize(
+        &mk_ws(Some(ResiliencePolicy {
+            respect_strict_pins: false,
+            ..Default::default()
+        })),
+        &set_machine(None),
+        &id("demo"),
+        &id("feature"),
+    )
+    .unwrap_err();
+    assert_issue(
+        &err,
+        "projects.demo.resilience.respect_strict_pins",
+        "machine policy has `true`",
+    );
+}
+
+#[test]
+fn usage_cap_validation_and_switch_point() {
+    for bad in ["0.0", "1.5", "nan", "-0.1"] {
+        let err = machine_with(|t| {
+            *t = t.replace(
+                "default_route = \"claude-premium\"\n",
+                &format!(
+                    "default_route = \"claude-premium\"\nusage_cap = {{ max_fraction = {bad} }}\n"
+                ),
+            )
+        })
+        .unwrap_err();
+        assert_issue(&err, "bindings.claude-lab.usage_cap.max_fraction", "(0, 1]");
+    }
+    let err = machine_with(|t| {
+        *t = t.replace(
+            "default_route = \"qwen-economy\"\n",
+            "default_route = \"qwen-economy\"\nusage_cap = { max_fraction = 0.5 }\n",
+        )
+    })
+    .unwrap_err();
+    assert_issue(&err, "bindings.qwen-lab.usage_cap", "no provider quota");
+
+    let uncapped = machine().bindings[&id::<rookery_core::ids::ProfileName>("claude-lab")].clone();
+    assert_eq!(uncapped.effective_cap(), 1.0);
+    let pool: AccountPool = toml::from_str(GOOD_POOL).unwrap();
+    assert_eq!(pool.switch_point(&uncapped), 0.98);
+    let capped = |f: f64| {
+        let mut b = uncapped.clone();
+        b.usage_cap = Some(UsageCap {
+            max_fraction: f,
+            allow_unknown_usage: false,
+        });
+        b
+    };
+    assert_eq!(capped(0.9).effective_cap(), 0.9);
+    assert_eq!(pool.switch_point(&capped(0.9)), 0.9);
+    assert_eq!(pool.switch_point(&capped(0.99)), 0.98);
+}
+
+#[test]
+fn existing_binding_digest_unchanged_without_cap() {
+    let m = machine();
+    let b = &m.bindings[&id::<rookery_core::ids::ProfileName>("claude-lab")];
+    assert_eq!(
+        serde_json::to_string(b).unwrap(),
+        r#"{"provider":"claude","harness":"claude-code","runtime":"isolated-claude","account_ref":"personal-claude","model_ref":null,"default_route":"claude-premium","executable":null}"#
+    );
+}
+
+#[test]
+fn existing_policy_digest_unchanged() {
+    // Computed at base commit fca26b2, before this configuration existed.
+    let expected = [
+        (
+            "feature",
+            "sha256:52e896b1d28e65e7885cc55fbf5d10679d3a917e587b1e715aadc2262fbc3d68",
+        ),
+        (
+            "adaptive",
+            "sha256:98a6d2328b9b13831571f1c168d2389b6f63e58919f6edec70a510c7bf15791c",
+        ),
+        (
+            "hybrid",
+            "sha256:76af2c27eecc55ff2b00d7ad6ccf5fa16bc62cff47aea757753b5d7867b91ed0",
+        ),
+        (
+            "local-only",
+            "sha256:7aa1b0fd8e59d0a289316aaeefb15f23557e0dc8503a76e1dcb0a519b0e310e2",
+        ),
+        (
+            "cybersecurity",
+            "sha256:14082fb9df9bc779849803714f252eab7290794ab750bdad9bb981215b841351",
+        ),
+    ];
+    let machine = machine();
+    let ws = workspace_with_presets();
+    for (preset, digest) in expected {
+        let project = if preset == "local-only" {
+            "private-demo"
+        } else {
+            "demo"
+        };
+        let eff = authorize(&ws, &machine, &id(project), &id(preset)).unwrap();
+        assert_eq!(eff.version.as_str(), digest, "{preset}");
+    }
+}
+
+#[test]
+fn new_sections_change_the_policy_digest() {
+    let machine = machine();
+    let base = authorize(
+        &workspace_with_presets(),
+        &machine,
+        &id("demo"),
+        &id("feature"),
+    )
+    .unwrap();
+    let mut ws = workspace_with_presets();
+    ws.teams.get_mut(&id("feature")).unwrap().efficiency = Some(EfficiencyPolicy::default());
+    let eff = authorize(&ws, &machine, &id("demo"), &id("feature")).unwrap();
+    assert_ne!(eff.version, base.version);
+    assert_eq!(eff.efficiency, Some(EfficiencyPolicy::default()));
+}
+
+#[test]
+fn example_machine_pool_and_cap_comments_are_valid_when_enabled() {
+    let text = read("config/machine.example.toml");
+    assert!(text.contains("# [account_pools.claude-main]"));
+    assert!(text.contains("# usage_cap = "));
+    // Uncomment the opt-in examples (and add the second member they name).
+    let mut enabled = text
+        .replace("# usage_cap = { max_fraction = 0.9 }", "usage_cap = { max_fraction = 0.9 }")
+        .replace("# [account_pools.claude-main]", "[account_pools.claude-main]")
+        .replace("# provider = \"claude\"\n# members", "provider = \"claude\"\nmembers")
+        .replace("# switch_threshold = 0.98", "switch_threshold = 0.98")
+        .replace("# in_session = true", "in_session = true")
+        .replace("# terms_acknowledged = true", "terms_acknowledged = true")
+        .replace("# [projects.demo.resilience]\n# enabled = true\n# max_failovers_per_task = 2\n# max_failovers_per_run = 8", "[projects.demo.resilience]\nenabled = true\nmax_failovers_per_task = 2\nmax_failovers_per_run = 8");
+    enabled.push_str(SECOND_CLAUDE);
+    let m = MachineConfig::from_toml_str(&enabled, "enabled").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(m.account_pools.len(), 1);
+    assert!(m.projects[&id("demo")].resilience.as_ref().unwrap().enabled);
+    // And the shipped example carries no pool unless the operator opts in.
+    assert!(machine().account_pools.is_empty());
+}

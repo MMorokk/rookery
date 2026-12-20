@@ -381,6 +381,7 @@ async fn add_profile(
                 model_ref: req.model_ref,
                 default_route: None,
                 executable: None,
+                usage_cap: None,
             },
         );
     }
@@ -1496,6 +1497,7 @@ async fn resolve_run_policy(
                 routing: None,
                 plan_review: None,
                 security: None,
+                efficiency: None,
             },
         );
         let policy =
