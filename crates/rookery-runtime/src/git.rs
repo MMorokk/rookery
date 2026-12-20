@@ -368,12 +368,25 @@ pub(super) async fn cleanup(slot: &Slot, mode: CleanupMode) -> Result<CleanupRep
     })
 }
 
-/// Apply a verified patch file (binary-capable); `index` also stages it.
-pub(super) async fn apply(dir: &Path, patch: &Path, index: bool) -> Result<()> {
+/// Apply already-verified patch bytes fed on stdin (no re-read of a path, so
+/// the verified bytes are exactly what is applied). `index` also stages;
+/// otherwise new files are marked intent-to-add so `git add -N` state survives.
+pub(super) async fn apply(dir: &Path, patch: &[u8], index: bool) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
     let mut cmd = command(dir);
     cmd.args(["apply", "--binary", "--whitespace=nowarn"]);
-    if index {
-        cmd.arg("--index");
+    cmd.arg(if index { "--index" } else { "--intent-to-add" });
+    cmd.arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(io)?;
+    let mut stdin = child.stdin.take().ok_or_else(isolation)?;
+    let write = stdin.write_all(patch).await;
+    drop(stdin);
+    let status = child.wait().await.map_err(io)?;
+    if write.is_err() || !status.success() {
+        return Err(RuntimeError::new(Git, "Git operation failed"));
     }
-    output(cmd.arg("--").arg(patch)).await.map(drop)
+    Ok(())
 }

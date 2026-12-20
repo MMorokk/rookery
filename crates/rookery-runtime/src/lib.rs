@@ -269,7 +269,7 @@ impl RuntimeManager for Manager {
         let slot = self.slot(w).await?;
         self.idle(&slot).await?;
         #[cfg(unix)]
-        return checkpoint::restore(&slot, m).await;
+        return checkpoint::restore(&slot, &self.root, m).await;
         #[cfg(not(unix))]
         {
             let _ = m;

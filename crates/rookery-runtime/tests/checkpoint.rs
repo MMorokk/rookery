@@ -149,6 +149,9 @@ async fn restores_staged_unstaged_binary_deleted_untracked_modes() {
     fs::set_permissions(r.join("run.sh"), fs::Permissions::from_mode(0o750)).unwrap();
     fs::write(r.join("new.bin"), [0u8, 255, 254, 0]).unwrap();
     symlink("a", r.join("rel_link")).unwrap();
+    // Intent-to-add: tracked in the index with no content staged.
+    fs::write(r.join("ita.txt"), "ita\n").unwrap();
+    git(r, &["add", "-N", "ita.txt"]);
 
     let task = TaskId::new();
     let m = fx.manager.capture_checkpoint(&src, task, 4).await.unwrap();
@@ -270,8 +273,8 @@ async fn corrupt_manifest_blocks_restore_and_preserves_source() {
 async fn capture_after_silent_exit() {
     let fx = fixture().await;
     let src = fx.manager.provision(fx.req.clone()).await.unwrap();
-    let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|p| p.join("python3"))
+    let sh = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("sh"))
         .find(|p| p.is_file())
         .unwrap();
     let p = fx
@@ -279,10 +282,10 @@ async fn capture_after_silent_exit() {
         .spawn(
             &src,
             CommandSpec {
-                program: python,
+                program: sh,
                 args: vec![
                     "-c".into(),
-                    "import os\nopen('made.txt','w').write('work\\n')\nopen('a','w').write('edited\\n')\nos._exit(9)".into(),
+                    "printf 'work\\n' > made.txt; printf 'edited\\n' > a; exit 9".into(),
                 ],
                 env: BTreeMap::new(),
                 cwd: PathBuf::from("."),
@@ -316,4 +319,109 @@ async fn legacy_checkpoint_preserves_binary_changes() {
     let cp = fx.manager.checkpoint(&src).await.unwrap();
     let patch = fs::read_to_string(cp.patch_path.unwrap()).unwrap();
     assert!(patch.contains("GIT binary patch"), "{patch}");
+}
+
+fn git_fails(root: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "user.name=F", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}
+
+#[tokio::test]
+async fn clone_isolation_restores_commits_ahead_of_base() {
+    let fx = fixture().await;
+    let mut req = fx.req.clone();
+    req.isolation = CheckoutIsolation::Clone;
+    let src = fx.manager.provision(req.clone()).await.unwrap();
+    fs::write(src.root.join("c1.txt"), "one\n").unwrap();
+    git(&src.root, &["add", "c1.txt"]);
+    git(&src.root, &["commit", "-m", "c1"]);
+    fs::write(src.root.join("c2.txt"), "two\n").unwrap();
+    git(&src.root, &["add", "c2.txt"]);
+    git(&src.root, &["commit", "-m", "c2"]);
+    fs::write(src.root.join("dirty.txt"), "dirty\n").unwrap();
+    let m = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 1)
+        .await
+        .unwrap();
+    assert!(m.commits.is_some());
+    req.worker_id = WorkerId::new();
+    req.branch = Some("task/b".into());
+    let dst = fx.manager.provision(req).await.unwrap();
+    // The commits exist only in the source clone, not in the target.
+    assert!(!Command::new("git")
+        .current_dir(&dst.root)
+        .args(["cat-file", "-e", &format!("{}^{{commit}}", m.head)])
+        .status()
+        .unwrap()
+        .success());
+    fx.manager.restore_checkpoint(&dst, &m).await.unwrap();
+    assert_eq!(git(&dst.root, &["rev-parse", "HEAD"]).trim(), m.head);
+    assert_eq!(
+        fs::read_to_string(dst.root.join("c2.txt")).unwrap(),
+        "two\n"
+    );
+    assert_eq!(status(&src.root), status(&dst.root));
+}
+
+#[tokio::test]
+async fn secret_in_workspace_fails_closed_and_leaves_nothing() {
+    let fx = fixture().await;
+    let src = fx.manager.provision(fx.req.clone()).await.unwrap();
+    fs::write(
+        src.root.join("notes.txt"),
+        "key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV\n",
+    )
+    .unwrap();
+    let err = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 1)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::Dirty);
+    let run_dir = fx
+        ._temp
+        .path()
+        .join("slots/checkpoints")
+        .join(src.run_id.to_string());
+    let left = fs::read_dir(&run_dir).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 0, "partial capture must be removed");
+    // Same for a tracked-file change that lands in a patch.
+    fs::remove_file(src.root.join("notes.txt")).unwrap();
+    fs::write(
+        src.root.join("a"),
+        "token sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV\n",
+    )
+    .unwrap();
+    let err = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 2)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::Dirty);
+}
+
+#[tokio::test]
+async fn unmerged_index_fails_closed() {
+    let fx = fixture().await;
+    let src = fx.manager.provision(fx.req.clone()).await.unwrap();
+    let r = &src.root;
+    fs::write(r.join("a"), "first\n").unwrap();
+    git(r, &["commit", "-qam", "first"]);
+    fs::write(r.join("a"), "second\n").unwrap();
+    git(r, &["commit", "-qam", "second"]);
+    // Reverting the first change conflicts with the second.
+    git_fails(r, &["revert", "--no-edit", "HEAD~1"]);
+    let err = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 1)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::Dirty);
 }

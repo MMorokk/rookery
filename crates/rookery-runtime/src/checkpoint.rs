@@ -136,7 +136,7 @@ async fn private_dir(path: &Path) -> Result<()> {
 /// Temp file + rename, so a crash never leaves a truncated artifact.
 async fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let name = path.file_name().ok_or_else(isolation)?.to_string_lossy();
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", WorkspaceId::new()));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -173,6 +173,7 @@ pub(super) async fn capture(
 ) -> Result<CheckpointManifest> {
     let w = &slot.workspace;
     verify(slot).await?;
+    quiescent(&w.root).await?;
     let snap = snapshot(&w.root).await?;
     let dir = state_root
         .join("checkpoints")
@@ -185,6 +186,47 @@ pub(super) async fn capture(
     result
 }
 
+/// Fail closed on an unmerged index or an in-progress merge/rebase/pick:
+/// the patches cannot represent that state.
+async fn quiescent(root: &Path) -> Result<()> {
+    if !git(root, &["ls-files", "--unmerged", "-z"])
+        .await?
+        .is_empty()
+    {
+        return Err(dirty());
+    }
+    for name in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+    ] {
+        let out = git(root, &["rev-parse", "--git-path", name]).await?;
+        let path = PathBuf::from(String::from_utf8_lossy(&out).trim());
+        let path = if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        };
+        if fs::try_exists(&path).await.map_err(io)? {
+            return Err(dirty());
+        }
+    }
+    Ok(())
+}
+
+/// Credentials must never be persisted: anything redaction would change
+/// quarantines the workspace instead of being written to an artifact.
+fn clean_text(bytes: &[u8]) -> Result<()> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if rookery_core::redact::redact(text) != text {
+            return Err(dirty());
+        }
+    }
+    Ok(())
+}
+
 async fn write_capture(
     slot: &Slot,
     dir: &Path,
@@ -193,6 +235,13 @@ async fn write_capture(
     generation: u64,
 ) -> Result<CheckpointManifest> {
     let w = &slot.workspace;
+    clean_text(&snap.staged)?;
+    clean_text(&snap.unstaged)?;
+    for e in &snap.untracked {
+        if let Some(t) = &e.symlink_target {
+            clean_text(t.to_string_lossy().as_bytes())?;
+        }
+    }
     let blobs = dir.join("blobs");
     private_dir(&blobs).await?;
     let staged_patch = artifact(dir.join("staged.patch"), &snap.staged).await?;
@@ -207,11 +256,34 @@ async fn write_capture(
         if sha(&bytes) != entry.sha256 {
             return Err(RuntimeError::new(Io, "checkout changed during checkpoint"));
         }
+        clean_text(&bytes)?;
         write_atomic(&blob, &bytes, 0o600).await?;
     }
     if snap.head != head(&w.root).await?.as_str() {
         return Err(RuntimeError::new(Io, "checkout changed during checkpoint"));
     }
+    // Commits made after base travel in a bundle so restore needs no access
+    // to the source object store (clone isolation, deleted branches, gc).
+    let commits = if snap.head != w.base_commit.as_str() {
+        let tmp = dir.join(".commits.bundle.tmp");
+        git(
+            &w.root,
+            &[
+                "bundle",
+                "create",
+                "--quiet",
+                &tmp.to_string_lossy(),
+                "HEAD",
+                &format!("^{}", w.base_commit.as_str()),
+            ],
+        )
+        .await?;
+        let bytes = fs::read(&tmp).await.map_err(io)?;
+        fs::remove_file(&tmp).await.map_err(io)?;
+        Some(artifact(dir.join("commits.bundle"), &bytes).await?)
+    } else {
+        None
+    };
     Ok(CheckpointManifest {
         version: CHECKPOINT_MANIFEST_VERSION,
         task,
@@ -220,6 +292,7 @@ async fn write_capture(
         head: snap.head,
         staged_patch,
         unstaged_patch,
+        commits,
         untracked: snap.untracked,
         deletions: snap.deletions,
         plan_revision: None,
@@ -230,11 +303,18 @@ async fn write_capture(
     })
 }
 
-async fn read_verified(path: &Path, expected: &str) -> Result<Vec<u8>> {
+async fn read_verified(path: &Path, expected: &str, confine: &Path) -> Result<Vec<u8>> {
     if !is_sha(expected) {
         return Err(corrupt("malformed artifact digest"));
     }
-    let bytes = fs::read(path)
+    // Canonical path must stay inside this run's checkpoint directory.
+    let canonical = fs::canonicalize(path)
+        .await
+        .map_err(|_| corrupt("checkpoint artifact missing or unreadable"))?;
+    if !canonical.starts_with(confine) {
+        return Err(corrupt("checkpoint artifact outside the run's directory"));
+    }
+    let bytes = fs::read(&canonical)
         .await
         .map_err(|_| corrupt("checkpoint artifact missing or unreadable"))?;
     if sha(&bytes) != expected {
@@ -259,8 +339,9 @@ async fn parents(root: &Path, rel: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn restore(slot: &Slot, m: &CheckpointManifest) -> Result<()> {
+pub(super) async fn restore(slot: &Slot, state_root: &Path, m: &CheckpointManifest) -> Result<()> {
     let w = &slot.workspace;
+    let confine = state_root.join("checkpoints").join(w.run_id.to_string());
     if m.version != CHECKPOINT_MANIFEST_VERSION {
         return Err(corrupt("unsupported checkpoint manifest version"));
     }
@@ -274,8 +355,9 @@ pub(super) async fn restore(slot: &Slot, m: &CheckpointManifest) -> Result<()> {
     let new_head = CommitSha::new(&m.head).map_err(|_| corrupt("malformed head commit"))?;
 
     // Verify everything before the target is touched.
-    let staged = read_verified(&m.staged_patch.path, &m.staged_patch.sha256).await?;
-    let unstaged = read_verified(&m.unstaged_patch.path, &m.unstaged_patch.sha256).await?;
+    let staged = read_verified(&m.staged_patch.path, &m.staged_patch.sha256, &confine).await?;
+    let unstaged =
+        read_verified(&m.unstaged_patch.path, &m.unstaged_patch.sha256, &confine).await?;
     let blobs = m
         .staged_patch
         .path
@@ -293,7 +375,7 @@ pub(super) async fn restore(slot: &Slot, m: &CheckpointManifest) -> Result<()> {
                 }
             }
             None => {
-                read_verified(&blobs.join(&e.sha256), &e.sha256).await?;
+                read_verified(&blobs.join(&e.sha256), &e.sha256, &confine).await?;
             }
         }
     }
@@ -301,8 +383,38 @@ pub(super) async fn restore(slot: &Slot, m: &CheckpointManifest) -> Result<()> {
         return Err(corrupt("deletion path escapes the checkout"));
     }
 
+    let bundle = match &m.commits {
+        Some(c) => Some(read_verified(&c.path, &c.sha256, &confine).await?),
+        None => None,
+    };
+
     let root = &w.root;
     if new_head != w.base_commit {
+        if let Some(bytes) = &bundle {
+            // Private copy of the verified bytes, outside the checkout.
+            let file = w
+                .root
+                .parent()
+                .ok_or_else(isolation)?
+                .join("restore.bundle");
+            write_atomic(&file, bytes, 0o600).await?;
+            let fetched = git(
+                root,
+                &[
+                    "-c",
+                    "fetch.fsckObjects=true",
+                    "fetch",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--",
+                    &file.to_string_lossy(),
+                    "HEAD",
+                ],
+            )
+            .await;
+            let _ = fs::remove_file(&file).await;
+            fetched.map_err(|_| corrupt("checkpoint commit bundle rejected"))?;
+        }
         let commit = format!("{}^{{commit}}", new_head.as_str());
         git(root, &["cat-file", "-e", &commit])
             .await
@@ -321,10 +433,10 @@ pub(super) async fn restore(slot: &Slot, m: &CheckpointManifest) -> Result<()> {
         git(root, &["reset", "--hard", "--quiet", new_head.as_str()]).await?;
     }
     if !staged.is_empty() {
-        super::git::apply(root, &m.staged_patch.path, true).await?;
+        super::git::apply(root, &staged, true).await?;
     }
     if !unstaged.is_empty() {
-        super::git::apply(root, &m.unstaged_patch.path, false).await?;
+        super::git::apply(root, &unstaged, false).await?;
     }
     for e in &m.untracked {
         parents(root, &e.path).await?;
@@ -335,7 +447,7 @@ pub(super) async fn restore(slot: &Slot, m: &CheckpointManifest) -> Result<()> {
         match &e.symlink_target {
             Some(target) => fs::symlink(target, &dest).await.map_err(io)?,
             None => {
-                let bytes = read_verified(&blobs.join(&e.sha256), &e.sha256).await?;
+                let bytes = read_verified(&blobs.join(&e.sha256), &e.sha256, &confine).await?;
                 write_atomic(&dest, &bytes, e.mode & 0o777).await?;
                 // The creation mode is masked by umask; restore it exactly.
                 fs::set_permissions(&dest, std::fs::Permissions::from_mode(e.mode & 0o777))

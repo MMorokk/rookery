@@ -57,6 +57,10 @@ pub struct CheckpointManifest {
     pub staged_patch: ArtifactRef,
     /// `git diff --binary` (index to worktree, tracked files).
     pub unstaged_patch: ArtifactRef,
+    /// Bundle of commits between `base` and `head` (present when they differ),
+    /// so restore works without the source object store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits: Option<ArtifactRef>,
     /// Untracked, non-ignored files and symlinks.
     #[serde(default)]
     pub untracked: Vec<FileEntry>,
@@ -83,8 +87,8 @@ impl CheckpointManifest {
     /// `sha256:<hex>` over the canonical JSON form of the manifest.
     pub fn digest(&self) -> String {
         ContentDigest::of_canonical(self)
-            .map(|d| d.to_string())
-            .unwrap_or_default()
+            .expect("checkpoint manifest is always serializable")
+            .to_string()
     }
 }
 
@@ -105,6 +109,7 @@ mod tests {
             head: "b".into(),
             staged_patch: art.clone(),
             unstaged_patch: art,
+            commits: None,
             untracked: vec![],
             deletions: vec![],
             plan_revision: None,

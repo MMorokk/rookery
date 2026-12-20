@@ -70,6 +70,8 @@ impl RuntimeError {
         match self.kind {
             RuntimeErrorKind::NotFound => ErrorCode::NotFound,
             RuntimeErrorKind::Dirty => ErrorCode::Conflict,
+            // Not retryable: the artifact will not heal by waiting.
+            RuntimeErrorKind::CorruptCheckpoint => ErrorCode::Internal,
             _ => ErrorCode::DependencyUnavailable,
         }
     }
@@ -316,6 +318,8 @@ pub trait RuntimeManager: Send + Sync {
     }
     /// Restore a manifest into a fresh workspace, verifying every artifact
     /// before changing it and the resulting tree and index afterwards.
+    /// After any error the target workspace is in an undefined state and must
+    /// be discarded, never reused or handed to a worker.
     async fn restore_checkpoint(
         &self,
         workspace: &Workspace,
