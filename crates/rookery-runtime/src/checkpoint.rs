@@ -93,24 +93,28 @@ async fn describe(root: &Path, rel: &Path) -> Result<FileEntry> {
     })
 }
 
+/// `git diff` arguments for the persisted patch (`--binary`, faithful apply)
+/// or for the credential scan (`--text`: repository `-diff`/`binary`
+/// attributes are untrusted and must not turn content into base85).
+fn diff_args<'a>(scan: bool, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        "diff",
+        if scan { "--text" } else { "--binary" },
+        "--full-index",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
+    args.extend_from_slice(extra);
+    args
+}
+
 async fn snapshot(root: &Path) -> Result<Snapshot> {
-    let diff = |extra: &'static [&'static str]| {
-        let mut args = vec![
-            "diff",
-            "--binary",
-            "--full-index",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-renames",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-        ];
-        args.extend_from_slice(extra);
-        args
-    };
-    let staged = git(root, &diff(&["--cached"])).await?;
-    let unstaged = git(root, &diff(&[])).await?;
+    let staged = git(root, &diff_args(false, &["--cached"])).await?;
+    let unstaged = git(root, &diff_args(false, &[])).await?;
     let mut untracked = Vec::new();
     for rel in paths(root, &["ls-files", "--others", "--exclude-standard", "-z"]).await? {
         untracked.push(describe(root, &rel).await?);
@@ -218,11 +222,29 @@ async fn quiescent(root: &Path) -> Result<()> {
 
 /// Credentials must never be persisted: anything redaction would change
 /// quarantines the workspace instead of being written to an artifact.
+/// Invalid UTF-8 is scanned lossily, never skipped: one latin-1 byte must not
+/// disable the scan of everything else in the buffer.
 fn clean_text(bytes: &[u8]) -> Result<()> {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        if rookery_core::redact::redact(text) != text {
-            return Err(dirty());
-        }
+    let text = String::from_utf8_lossy(bytes);
+    if rookery_core::redact::redact(&text) != text {
+        return Err(dirty());
+    }
+    Ok(())
+}
+
+/// Scan a `--text` rendering of the staged and unstaged changes: the
+/// persisted `--binary` patches show base85 for anything git (or a
+/// repository-controlled attribute) deems binary. The persisted patches are
+/// re-rendered afterwards so the scanned text describes the same state.
+async fn clean_patches(root: &Path, snap: &Snapshot) -> Result<()> {
+    clean_text(&snap.staged)?;
+    clean_text(&snap.unstaged)?;
+    clean_text(&git(root, &diff_args(true, &["--cached"])).await?)?;
+    clean_text(&git(root, &diff_args(true, &[])).await?)?;
+    if git(root, &diff_args(false, &["--cached"])).await? != snap.staged
+        || git(root, &diff_args(false, &[])).await? != snap.unstaged
+    {
+        return Err(RuntimeError::new(Io, "checkout changed during checkpoint"));
     }
     Ok(())
 }
@@ -235,8 +257,7 @@ async fn write_capture(
     generation: u64,
 ) -> Result<CheckpointManifest> {
     let w = &slot.workspace;
-    clean_text(&snap.staged)?;
-    clean_text(&snap.unstaged)?;
+    clean_patches(&w.root, &snap).await?;
     for e in &snap.untracked {
         if let Some(t) = &e.symlink_target {
             clean_text(t.to_string_lossy().as_bytes())?;
@@ -273,9 +294,11 @@ async fn write_capture(
             &w.root,
             &[
                 "log",
-                "--format=%B%n%an%n%ae",
+                "--format=%B%n%an%n%ae%n%cn%n%ce",
                 "--patch",
-                "--binary",
+                // `--text`, not `--binary`: a committed `-diff`/`binary`
+                // attribute would otherwise hide content as base85.
+                "--text",
                 "--full-index",
                 "--no-ext-diff",
                 "--no-textconv",

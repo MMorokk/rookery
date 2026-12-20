@@ -566,3 +566,118 @@ async fn bundle_of_a_different_head_is_rejected() {
     assert_eq!(err.kind, RuntimeErrorKind::CorruptCheckpoint, "{err}");
     assert!(err.message.contains("does not match manifest"), "{err}");
 }
+
+fn assert_dirty_and_empty(
+    fx: &Fx,
+    src: &Workspace,
+    err: rookery_core::traits::runtime::RuntimeError,
+) {
+    assert_eq!(err.kind, RuntimeErrorKind::Dirty, "{err}");
+    let run_dir = fx
+        ._temp
+        .path()
+        .join("slots/checkpoints")
+        .join(src.run_id.to_string());
+    assert_eq!(fs::read_dir(&run_dir).map(|d| d.count()).unwrap_or(0), 0);
+}
+
+#[tokio::test]
+async fn non_utf8_commit_does_not_disable_history_scan() {
+    let fx = fixture().await;
+    let src = fx.manager.provision(fx.req.clone()).await.unwrap();
+    let r = &src.root;
+    fs::write(
+        r.join("cfg.txt"),
+        "key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV\n",
+    )
+    .unwrap();
+    git(r, &["add", "cfg.txt"]);
+    git(r, &["commit", "-m", "add"]);
+    // Latin-1 text: one invalid UTF-8 byte in a different commit.
+    fs::write(r.join("latin1.txt"), b"caf\xe9\n").unwrap();
+    git(r, &["add", "latin1.txt"]);
+    git(r, &["commit", "-m", "latin1"]);
+    let err = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 1)
+        .await
+        .unwrap_err();
+    assert_dirty_and_empty(&fx, &src, err);
+}
+
+#[tokio::test]
+async fn non_utf8_patch_does_not_disable_scan() {
+    let fx = fixture().await;
+    let src = fx.manager.provision(fx.req.clone()).await.unwrap();
+    let r = &src.root;
+    fs::write(
+        r.join("a"),
+        b"caf\xe9\ntoken sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV\n",
+    )
+    .unwrap();
+    let err = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 1)
+        .await
+        .unwrap_err();
+    assert_dirty_and_empty(&fx, &src, err);
+    // Untracked file with a non-UTF-8 byte next to a token.
+    git(r, &["checkout", "--", "a"]);
+    fs::write(
+        r.join("blob.bin"),
+        b"\xff\x00key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV\n",
+    )
+    .unwrap();
+    let err = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 2)
+        .await
+        .unwrap_err();
+    assert_dirty_and_empty(&fx, &src, err);
+}
+
+#[tokio::test]
+async fn no_diff_attribute_in_history_does_not_hide_secret() {
+    let fx = fixture().await;
+    let src = fx.manager.provision(fx.req.clone()).await.unwrap();
+    let r = &src.root;
+    fs::write(r.join(".gitattributes"), "* -diff\n").unwrap();
+    fs::write(
+        r.join("cfg.txt"),
+        "key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV\n",
+    )
+    .unwrap();
+    git(r, &["add", ".gitattributes", "cfg.txt"]);
+    git(r, &["commit", "-m", "hide"]);
+    let err = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 1)
+        .await
+        .unwrap_err();
+    assert_dirty_and_empty(&fx, &src, err);
+}
+
+#[tokio::test]
+async fn no_diff_attribute_in_patches_does_not_hide_secret() {
+    let fx = fixture().await;
+    let src = fx.manager.provision(fx.req.clone()).await.unwrap();
+    let r = &src.root;
+    // Committed attribute (clean history); the token is an uncommitted change.
+    fs::write(r.join(".gitattributes"), "* -diff\n").unwrap();
+    git(r, &["add", ".gitattributes"]);
+    git(r, &["commit", "-m", "attrs"]);
+    fs::write(r.join("a"), "token sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV\n").unwrap();
+    let err = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 1)
+        .await
+        .unwrap_err();
+    assert_dirty_and_empty(&fx, &src, err);
+    git(r, &["add", "a"]);
+    let err = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 2)
+        .await
+        .unwrap_err();
+    assert_dirty_and_empty(&fx, &src, err);
+}
