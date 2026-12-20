@@ -494,3 +494,75 @@ async fn artifact_outside_run_dir_and_tampered_bundle_rejected() {
     fs::write(&bundle, &good).unwrap();
     fx.manager.restore_checkpoint(&dst, &m).await.unwrap();
 }
+
+#[tokio::test]
+async fn secret_removed_in_later_commit_still_fails_closed() {
+    let fx = fixture().await;
+    let src = fx.manager.provision(fx.req.clone()).await.unwrap();
+    let r = &src.root;
+    fs::write(
+        r.join("cfg.txt"),
+        "key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV\n",
+    )
+    .unwrap();
+    git(r, &["add", "cfg.txt"]);
+    git(r, &["commit", "-m", "add"]);
+    git(r, &["rm", "-q", "cfg.txt"]);
+    git(r, &["commit", "-m", "remove"]);
+    let err = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 1)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::Dirty);
+    let run_dir = fx
+        ._temp
+        .path()
+        .join("slots/checkpoints")
+        .join(src.run_id.to_string());
+    assert_eq!(fs::read_dir(&run_dir).map(|d| d.count()).unwrap_or(0), 0);
+}
+
+#[tokio::test]
+async fn bundle_of_a_different_head_is_rejected() {
+    let fx = fixture().await;
+    let src = fx.manager.provision(fx.req.clone()).await.unwrap();
+    let r = &src.root;
+    fs::write(r.join("c1.txt"), "1\n").unwrap();
+    git(r, &["add", "c1.txt"]);
+    git(r, &["commit", "-m", "c1"]);
+    let m = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 1)
+        .await
+        .unwrap();
+    // A valid bundle of a later commit, with the manifest hash updated to match.
+    fs::write(r.join("c2.txt"), "2\n").unwrap();
+    git(r, &["add", "c2.txt"]);
+    git(r, &["commit", "-m", "c2"]);
+    let other = fx._temp.path().join("other.bundle");
+    git(
+        r,
+        &[
+            "bundle",
+            "create",
+            "--quiet",
+            other.to_str().unwrap(),
+            "HEAD",
+            &format!("^{}", src.base_commit.as_str()),
+        ],
+    );
+    let bytes = fs::read(&other).unwrap();
+    let art = m.commits.as_ref().unwrap();
+    fs::write(&art.path, &bytes).unwrap();
+    let mut forged = m.clone();
+    forged.commits.as_mut().unwrap().sha256 = hex::encode(Sha256::digest(&bytes));
+    let dst = second_slot(&fx).await;
+    let err = fx
+        .manager
+        .restore_checkpoint(&dst, &forged)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::CorruptCheckpoint, "{err}");
+    assert!(err.message.contains("does not match manifest"), "{err}");
+}

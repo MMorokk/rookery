@@ -265,26 +265,28 @@ async fn write_capture(
     // Commits made after base travel in a bundle so restore needs no access
     // to the source object store (clone isolation, deleted branches, gc).
     let commits = if snap.head != w.base_commit.as_str() {
-        // Committed content is persisted by the bundle, so it gets the same
-        // credential gate as patches and blobs.
+        // The bundle persists every commit and blob in the range, so scan each
+        // commit (merges included), not just the net diff: a credential added
+        // and removed in later commits is still in the bundle.
         let range = format!("{}..{}", w.base_commit.as_str(), snap.head);
-        clean_text(
-            &git(
-                &w.root,
-                &[
-                    "diff",
-                    "--binary",
-                    "--full-index",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-color",
-                    "--no-renames",
-                    &range,
-                ],
-            )
-            .await?,
-        )?;
-        clean_text(&git(&w.root, &["log", "--format=%B%n%an%n%ae", &range]).await?)?;
+        let history = git(
+            &w.root,
+            &[
+                "log",
+                "--format=%B%n%an%n%ae",
+                "--patch",
+                "--binary",
+                "--full-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-renames",
+                "-m",
+                &range,
+            ],
+        )
+        .await?;
+        clean_text(&history)?;
         let tmp = dir.join(".commits.bundle.tmp");
         git(
             &w.root,
