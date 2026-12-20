@@ -41,8 +41,8 @@ use rookery_core::{
     policy::{PolicyDecision, PolicyEngine},
     redact::redact,
     resilience::{
-        checkpoint::CheckpointManifest, AccountUsage, BucketScope, IncidentReport, QuotaBucket,
-        RecoveryRecord, RecoveryState, RecoveryWait, UsageKey,
+        checkpoint::CheckpointManifest, AccountUsage, BucketScope, Confidence, IncidentReport,
+        QuotaBucket, RecoveryRecord, RecoveryState, RecoveryWait, ResetSource, UsageKey,
     },
     routing::{Requirements, Router as TaskRouter, Snapshot},
     security::Scope,
@@ -134,6 +134,8 @@ pub(crate) struct LaunchRecovery {
     pub(crate) generation: u64,
     pub(crate) digest: Option<String>,
     pub(crate) manifest: Option<CheckpointManifest>,
+    /// Redacted, capped handoff note from the previous worker (spec 7.9).
+    pub(crate) note: Option<String>,
 }
 
 /// Result of startup reconciliation after a daemon restart.
@@ -181,6 +183,8 @@ pub struct Scheduler {
     pub(crate) health: Arc<Registry>,
     /// Tasks whose recovery is being driven in this process.
     pub(crate) recovering: Mutex<HashSet<TaskId>>,
+    /// Recent output of each live worker, the source of a handoff note.
+    journals: Mutex<HashMap<WorkerId, String>>,
     /// Test seam: stop the driver after persisting this state (simulates a
     /// daemon dying there); halted tasks are not resumed by this process.
     pub(crate) recovery_halt: Mutex<Option<String>>,
@@ -231,6 +235,7 @@ impl Scheduler {
             run_policies: Mutex::new(HashMap::new()),
             health,
             recovering: Mutex::new(HashSet::new()),
+            journals: Mutex::new(HashMap::new()),
             recovery_halt: Mutex::new(None),
             halted: Mutex::new(HashSet::new()),
             wake_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1728,6 +1733,11 @@ impl Scheduler {
             updated_at: now,
         };
         self.store.insert_worker(&worker).await?;
+        // A replacement that is itself cut off passes the inherited note on.
+        if let Some(note) = recovery.as_ref().and_then(|r| r.note.as_deref()) {
+            self.journal(worker_id, crate::recovery::note_body(note))
+                .await;
+        }
 
         let adapter = self
             .adapters
@@ -1795,6 +1805,10 @@ impl Scheduler {
                     .map_or("none".to_owned(), |v| v.to_string()),
                 r.digest.as_deref().unwrap_or("none (fresh checkout)"),
             ));
+            if let Some(note) = &r.note {
+                prompt.push_str("\n\n");
+                prompt.push_str(note);
+            }
         }
         if serial {
             if let Err(error) = session
@@ -2033,6 +2047,7 @@ impl Scheduler {
                     }
                 }
                 AdapterEvent::OutputDelta { text } => {
+                    self.journal(worker_id, &text).await;
                     let _ = self
                         .events
                         .emit(
@@ -2047,6 +2062,8 @@ impl Scheduler {
                         .await;
                 }
                 AdapterEvent::ToolCall { name, summary, .. } => {
+                    self.journal(worker_id, &format!("tool call {name}: {summary}"))
+                        .await;
                     let _ = self
                         .events
                         .emit(
@@ -2141,6 +2158,7 @@ impl Scheduler {
                 AdapterEvent::TurnCompleted { outcome, usage } => {
                     let now = self.clock.now();
                     turns += 1;
+                    let mut handoff_due = false;
                     if let Some(u) = usage {
                         let spend = u.cost.map(|m| (m, Provenance::Reported));
                         let record = UsageRecord {
@@ -2174,13 +2192,16 @@ impl Scheduler {
                             None => self.store.record_usage(&record).await,
                         };
                         if let Some(bp) = u.quota_used_bp {
-                            self.observe_usage(&ctx, bp).await;
+                            handoff_due = self.observe_usage(&ctx, bp).await;
                         }
                     }
 
                     match outcome {
                         TurnOutcome::Completed => {
                             turn_completed_ok = true;
+                            if handoff_due && self.hand_off_at_turn_end(&ctx).await {
+                                continue;
+                            }
                             if let Some(bucket) = self.route_bucket(&route).await {
                                 let _ = self.health.mark_healthy(&bucket).await;
                             }
@@ -2230,6 +2251,7 @@ impl Scheduler {
                         .await;
                 }
                 AdapterEvent::Exited { code } => {
+                    self.journals.lock().await.remove(&worker_id);
                     if let Some(live) = self.live_workers.lock().await.remove(&worker_id) {
                         let _ = self.store.mark_process_exited(live.process_record_id).await;
                         if let Some(h) = live.broker_task {
@@ -2371,8 +2393,9 @@ impl Scheduler {
             if let Some(incident) = incident {
                 let mut snapshot = task_now;
                 snapshot.generation = ctx.generation;
+                let note = self.handoff_note_for(worker_id).await;
                 let _ = Driver::new(Arc::clone(self))
-                    .run_boxed(&snapshot, incident)
+                    .run_boxed(&snapshot, incident, note)
                     .await;
                 self.notify_all_active_runs().await;
                 return Ok(());
@@ -3426,9 +3449,34 @@ impl Scheduler {
             .is_none()
     }
 
+    /// Usage fraction at which new turns stop and running work is handed over
+    /// (spec 7.9): the pool switch point when the profile is pooled, else the
+    /// lower of the operator cap and `handoff_threshold`. With resilience off
+    /// only the operator cap applies.
+    pub(crate) async fn handoff_point(
+        &self,
+        profile: &rookery_core::ids::ProfileName,
+        resilience: &ResiliencePolicy,
+    ) -> Option<f64> {
+        let cfg = self.config.read().await;
+        let binding = cfg.machine.bindings.get(profile)?;
+        if !resilience.enabled {
+            return binding.usage_cap.map(|c| c.max_fraction);
+        }
+        let pooled = cfg
+            .machine
+            .account_pools
+            .values()
+            .find(|p| p.members.contains(profile));
+        Some(match pooled {
+            Some(pool) => pool.switch_point(binding),
+            None => binding.effective_cap().min(resilience.handoff_threshold),
+        })
+    }
+
     /// Why a route must not start a turn now: an active cooldown, or the
-    /// operator cap (spec 7.8) reached or unenforceable. Reaching the cap
-    /// records an `Exhausted` cooldown for the bucket.
+    /// operator cap or handoff point (specs 7.8, 7.9) reached or unenforceable.
+    /// Reaching it records an `Exhausted` cooldown for the bucket.
     pub(crate) async fn route_block(
         &self,
         entry: &rookery_core::domain::catalog::RouteEntry,
@@ -3450,21 +3498,31 @@ impl Scheduler {
                 .bindings
                 .get(&entry.profile)
                 .and_then(|b| b.usage_cap)
-        }?;
+        };
+        let point = self.handoff_point(&entry.profile, resilience).await?;
         let used = self
             .health
             .usage()
             .get(&entry.profile)
             .and_then(|u| u.used_fraction);
         match used {
-            Some(used) if used >= cap.max_fraction => self
+            Some(used) if used >= point => self
                 .health
-                .record_operator_cap(bucket, used, cap.max_fraction, None, resilience)
+                .record_threshold(
+                    bucket,
+                    used,
+                    point,
+                    None,
+                    resilience,
+                    cap.is_some_and(|c| point >= c.max_fraction),
+                )
                 .await
                 .ok()
                 .map(|rec| rec.last_incident),
             Some(_) => None,
-            None if cap.allow_unknown_usage => None,
+            // Unknown usage means no early handoff; only a cap that
+            // forbids unmeasured use blocks.
+            None if cap.is_none_or(|c| c.allow_unknown_usage) => None,
             None => Some(synthesized_incident(
                 FailureClass::QuotaExhausted,
                 bucket,
@@ -3474,12 +3532,14 @@ impl Scheduler {
         }
     }
 
-    /// A reported usage fraction (spec 7.8): remember it, and at or above the
-    /// operator cap mark the bucket exhausted and report the overshoot. A turn
-    /// already running is not killed.
-    async fn observe_usage(&self, ctx: &WorkerCtx, used_bp: u32) {
+    /// A reported usage fraction (specs 7.8, 7.9): remember it, and at or above
+    /// the handoff point mark the bucket exhausted and report the overshoot of
+    /// an operator cap. A turn already running is not killed. Returns whether
+    /// running work should now be handed over (resilience on and the point
+    /// reached).
+    async fn observe_usage(&self, ctx: &WorkerCtx, used_bp: u32) -> bool {
         let Some(bucket) = self.route_bucket(&ctx.route).await else {
-            return;
+            return false;
         };
         let used = f64::from(used_bp.min(10_000)) / 10_000.0;
         self.health.observe_usage(
@@ -3490,6 +3550,16 @@ impl Scheduler {
                 observed_at: self.clock.now(),
             },
         );
+        let resilience = match self.store.get_run(ctx.run_id).await {
+            Ok(run) => self.resilience_for(&run).await.unwrap_or_default(),
+            Err(_) => ResiliencePolicy::default(),
+        };
+        let Some(point) = self.handoff_point(&ctx.profile, &resilience).await else {
+            return false;
+        };
+        if used < point {
+            return false;
+        }
         let (cap, account) = {
             let cfg = self.config.read().await;
             let binding = cfg.machine.bindings.get(&ctx.profile);
@@ -3500,20 +3570,23 @@ impl Scheduler {
                     .map_or_else(|| ctx.profile.to_string(), |a| a.to_string()),
             )
         };
-        let Some(cap) = cap else {
-            return;
-        };
-        if used < cap {
-            return;
-        }
-        let resilience = match self.store.get_run(ctx.run_id).await {
-            Ok(run) => self.resilience_for(&run).await.unwrap_or_default(),
-            Err(_) => ResiliencePolicy::default(),
-        };
+        let at_cap = cap.is_some_and(|c| point >= c);
         let _ = self
             .health
-            .record_operator_cap(bucket, used, cap, None, &resilience)
+            .record_threshold(bucket, used, point, None, &resilience, at_cap)
             .await;
+        let message = if at_cap {
+            format!(
+                "operator cap reached on account {account} (profile {}): used {used:.3} of cap {point:.3}, overshoot {:.3}; no new turns start on it",
+                ctx.profile,
+                used - point
+            )
+        } else {
+            format!(
+                "handoff point reached on account {account} (profile {}): used {used:.3} of {point:.3}; no new turns start on it and its work is handed over",
+                ctx.profile
+            )
+        };
         let _ = self
             .events
             .emit(
@@ -3521,15 +3594,81 @@ impl Scheduler {
                 Actor::Daemon,
                 EventKind::Diagnostic {
                     level: "warn".into(),
-                    message: format!(
-                        "operator cap reached on account {account} (profile {}): used {used:.3} of cap {cap:.3}, overshoot {:.3}; no new turns start on it",
-                        ctx.profile,
-                        used - cap
-                    ),
+                    message,
                 },
             )
             .await;
         self.wake_notify.notify_one();
+        resilience.enabled
+    }
+
+    /// Record a worker's output for its handoff note (memory only).
+    async fn journal(&self, worker: WorkerId, text: &str) {
+        let mut journals = self.journals.lock().await;
+        crate::recovery::journal_push(journals.entry(worker).or_default(), text);
+    }
+
+    /// Bodies of messages still undelivered to `worker`.
+    async fn undelivered_messages(&self, worker: WorkerId) -> Vec<String> {
+        self.store
+            .inbox(worker, 0, 20)
+            .await
+            .map(|m| {
+                m.into_iter()
+                    .filter(|m| m.state == MessageState::Pending)
+                    .map(|m| m.body)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The handoff note for a worker leaving its route: its own recent
+    /// events plus undelivered messages, redacted, capped, marked untrusted.
+    async fn handoff_note_for(&self, worker: WorkerId) -> Option<String> {
+        let journal = self
+            .journals
+            .lock()
+            .await
+            .remove(&worker)
+            .unwrap_or_default();
+        let undelivered = self.undelivered_messages(worker).await;
+        crate::recovery::build_handoff_note(&journal, &undelivered)
+    }
+
+    /// Early handoff at a turn boundary (spec 7.9): the worker's turn has
+    /// finished on an account past its handoff point. If work remains (an
+    /// undelivered message), run the recovery transaction with the reason
+    /// "approaching limit" and return `true`; otherwise the turn completes
+    /// normally and only new turns are routed away.
+    async fn hand_off_at_turn_end(self: &Arc<Self>, ctx: &WorkerCtx) -> bool {
+        if self.undelivered_messages(ctx.worker_id).await.is_empty() {
+            return false;
+        }
+        let Some(bucket) = self.route_bucket(&ctx.route).await else {
+            return false;
+        };
+        let Ok(mut task) = self.store.get_task(ctx.task_id).await else {
+            return false;
+        };
+        if task.generation != ctx.generation || task.state != TaskState::Running {
+            return false;
+        }
+        task.generation = ctx.generation;
+        let incident = IncidentReport::new(
+            FailureClass::QuotaExhausted,
+            Some(bucket),
+            self.clock.now(),
+            None,
+            ResetSource::Unknown,
+            Confidence::Typed,
+            "approaching limit: the account reached its handoff point; turn finished, work handed over",
+        );
+        let note = self.handoff_note_for(ctx.worker_id).await;
+        let outcome = Driver::new(Arc::clone(self))
+            .run_boxed(&task, incident, note)
+            .await;
+        self.notify_all_active_runs().await;
+        outcome.is_ok()
     }
 
     /// Whether a held reservation belongs to an in-flight recovery attempt

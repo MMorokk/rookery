@@ -20,7 +20,7 @@ pub enum FailoverStrategy {
 
 /// Failover and retry policy. Disabled by default: with `enabled = false`
 /// existing behaviour (pause without fallback) is unchanged.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResiliencePolicy {
     /// Master switch.
@@ -62,6 +62,12 @@ pub struct ResiliencePolicy {
     /// Resume blocked work automatically when capacity returns.
     #[serde(default = "yes")]
     pub resume_blocked_on_capacity: bool,
+    /// Reported share of the quota window at which running work is handed
+    /// over before the provider rejects it (spec 7.9), used when neither a
+    /// pool switch point nor an operator cap is lower. In (0, 1]; a manifest
+    /// may only lower it.
+    #[serde(default = "d095")]
+    pub handoff_threshold: f64,
 }
 
 fn yes() -> bool {
@@ -82,6 +88,12 @@ fn d30000() -> u64 {
 fn d60() -> u64 {
     60
 }
+fn d095() -> f64 {
+    0.95
+}
+
+// Validation rejects NaN, so equality is reflexive for any accepted config.
+impl Eq for ResiliencePolicy {}
 
 impl Default for ResiliencePolicy {
     fn default() -> Self {
@@ -99,12 +111,25 @@ impl Default for ResiliencePolicy {
             min_cooldown_seconds: 60,
             recheck_capacity_seconds: 60,
             resume_blocked_on_capacity: true,
+            handoff_threshold: 0.95,
         }
     }
 }
 
 impl ResiliencePolicy {
     pub(crate) fn validate(&self, path: &str, issues: &mut Vec<ConfigIssue>) {
+        if !(self.handoff_threshold.is_finite()
+            && self.handoff_threshold > 0.0
+            && self.handoff_threshold <= 1.0)
+        {
+            issues.push(ConfigIssue::new(
+                format!("{path}.handoff_threshold"),
+                format!(
+                    "{} is invalid; must be a finite number in (0, 1]",
+                    self.handoff_threshold
+                ),
+            ));
+        }
         if self.retry_initial_ms > self.retry_max_ms {
             issues.push(ConfigIssue::new(
                 format!("{path}.retry_initial_ms"),
@@ -174,6 +199,15 @@ impl ResiliencePolicy {
                     format!("requests {r} but the machine maximum is {m}"),
                 ));
             }
+        }
+        if self.handoff_threshold > max.handoff_threshold {
+            out.push((
+                "handoff_threshold",
+                format!(
+                    "requests {} but the machine maximum is {}; a manifest may only lower it",
+                    self.handoff_threshold, max.handoff_threshold
+                ),
+            ));
         }
         for (field, r, m) in [
             (

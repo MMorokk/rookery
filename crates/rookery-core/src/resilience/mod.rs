@@ -299,6 +299,11 @@ pub struct RecoveryRecord {
     /// Checkpoint manifest digest.
     #[serde(default)]
     pub checkpoint: Option<String>,
+    /// Handoff note passed to the replacement: redacted, size-capped
+    /// untrusted data built from the old worker's own recorded events (spec
+    /// 7.9). Never evidence of success, approval or permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_note: Option<String>,
     /// Last change.
     pub updated_at: Timestamp,
 }

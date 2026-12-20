@@ -890,3 +890,67 @@ fn manifest_timing_fields_only_less_aggressive() {
         "machine policy has `true`",
     );
 }
+
+#[test]
+fn handoff_threshold_is_validated_and_manifest_may_only_lower_it() {
+    assert!((ResiliencePolicy::default().handoff_threshold - 0.95).abs() < f64::EPSILON);
+    let machine_with = |t: Option<ResiliencePolicy>| {
+        let mut m = machine();
+        m.projects.get_mut(&id("demo")).unwrap().resilience = t;
+        m
+    };
+    let ws_with = |t: Option<ResiliencePolicy>| {
+        let mut ws = workspace_with_presets();
+        ws.projects.get_mut(&id("demo")).unwrap().resilience = t;
+        ws
+    };
+    let cap = ResiliencePolicy {
+        enabled: true,
+        handoff_threshold: 0.9,
+        ..Default::default()
+    };
+    // A higher manifest value is looser: an error, never a silent clamp.
+    let err = authorize(
+        &ws_with(Some(ResiliencePolicy {
+            enabled: true,
+            handoff_threshold: 0.99,
+            ..Default::default()
+        })),
+        &machine_with(Some(cap.clone())),
+        &id("demo"),
+        &id("feature"),
+    )
+    .unwrap_err();
+    assert_issue(
+        &err,
+        "projects.demo.resilience.handoff_threshold",
+        "machine",
+    );
+    // A lower manifest value wins.
+    let lower = ResiliencePolicy {
+        handoff_threshold: 0.5,
+        ..cap.clone()
+    };
+    let eff = authorize(
+        &ws_with(Some(lower.clone())),
+        &machine_with(Some(cap)),
+        &id("demo"),
+        &id("feature"),
+    )
+    .unwrap();
+    assert_eq!(eff.limits.resilience, Some(lower));
+    // Out of range and non-finite values are rejected at validation.
+    for bad in [0.0, 1.5, f64::NAN, -0.2] {
+        let err = ws_with(Some(ResiliencePolicy {
+            handoff_threshold: bad,
+            ..Default::default()
+        }))
+        .validate("ws")
+        .unwrap_err();
+        assert_issue(
+            &err,
+            "projects.demo.resilience.handoff_threshold",
+            "finite number in (0, 1]",
+        );
+    }
+}

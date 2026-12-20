@@ -180,16 +180,18 @@ impl Registry {
         self.persist(rec).await
     }
 
-    /// Mark a bucket exhausted because reported usage reached the operator
-    /// cap (spec 7.8). Ends at the provider reset when known, else at the next
-    /// capacity recheck.
-    pub async fn record_operator_cap(
+    /// Mark a bucket exhausted because reported usage reached its limit: the
+    /// operator cap (spec 7.8, `at_cap`) or the handoff point below it (spec
+    /// 7.9, "approaching limit"). Ends at the provider reset when known, else
+    /// at the next capacity recheck.
+    pub async fn record_threshold(
         &self,
         bucket: QuotaBucket,
         used: f64,
         cap: f64,
         reset: Option<Timestamp>,
         policy: &ResiliencePolicy,
+        at_cap: bool,
     ) -> Result<CooldownRecord, ServerError> {
         let now = self.clock.now();
         let source = if reset.is_some() {
@@ -204,7 +206,11 @@ impl Registry {
             reset,
             source,
             Confidence::Typed,
-            format!("operator cap reached: used {used:.3} of cap {cap:.3}"),
+            if at_cap {
+                format!("operator cap reached: used {used:.3} of cap {cap:.3}")
+            } else {
+                format!("approaching limit: used {used:.3} reached handoff point {cap:.3}")
+            },
         );
         let previous = self
             .records()

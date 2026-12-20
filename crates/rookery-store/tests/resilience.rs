@@ -85,6 +85,7 @@ fn recovery(t: &Task) -> RecoveryRecord {
         to_route: None,
         tier: SwitchTier::PoolRoute,
         checkpoint: None,
+        handoff_note: None,
         updated_at: at(20),
     }
 }

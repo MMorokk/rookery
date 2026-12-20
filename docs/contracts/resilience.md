@@ -150,3 +150,27 @@ non-finite is treated as unknown.
   `RouteId`.
 - `routing::binding_digest` excludes `usage_cap`: changing a cap does not
   invalidate probes.
+
+## Graceful handoff (spec 7.9)
+
+- `ResiliencePolicy.handoff_threshold` (default `0.95`, finite, in (0, 1]).
+  A project manifest may only lower it; a higher value is a config error.
+- Handoff point of an account: `AccountPool::switch_point(binding)` when the
+  profile is pooled, else `min(effective_cap, handoff_threshold)`. With
+  `resilience.enabled = false` only the operator cap applies.
+- A usage report at or above the point records an `Exhausted` cooldown for the
+  bucket (evidence "approaching limit", or "operator cap" when the cap is the
+  binding limit), so no new turn starts on it. The running turn is never
+  killed. At the end of that turn, if the worker still has undelivered
+  messages, the recovery transaction runs with the reason "approaching limit".
+  Otherwise the turn completes and only later turns are routed away. Unknown
+  usage never triggers an early handoff.
+- `RecoveryRecord.handoff_note` (optional, absent when empty): built from the
+  old worker's own recent output and tool calls plus its undelivered message
+  bodies, redacted after joining, at most 8 KiB including a wrapper that marks
+  it untrusted data and not evidence of success, approval or permission.
+  Appended to the replacement's prompt next to the checkpoint. It survives
+  `Waiting { Capacity }` and is carried forward if the replacement is itself
+  cut off.
+- `UsageReport.quota_used_bp` (basis points of the quota window) is the
+  usage source. Live gate unverified: current harnesses do not report it.

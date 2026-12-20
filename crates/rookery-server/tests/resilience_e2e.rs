@@ -25,13 +25,15 @@ use rookery_core::{
         WorkspaceManifest, SCHEMA_VERSION,
     },
     domain::{
+        budget::ReservationState,
         catalog::MeasuredQuality,
         event::EventKind,
+        message::{MessageKind, NewMessage},
         plan::PlanReviewMode,
         profile::VerificationStatus,
         provider::{
-            BillingMode, ComplexityBand, DataPolicy, HarnessKind, ModelCapability, ProviderKind,
-            QualityTier, RiskLevel,
+            Actor, BillingMode, ComplexityBand, DataPolicy, HarnessKind, ModelCapability,
+            ProviderKind, QualityTier, RiskLevel,
         },
         run::{Run, RunMode, RunState},
         task::{Task, TaskState, WaitReason},
@@ -39,8 +41,8 @@ use rookery_core::{
         StateMachine,
     },
     ids::{
-        AccountRef, AttemptId, CommitSha, LocalModelRef, PoolName, ProfileName, ProjectId,
-        RoleName, RouteId, RunId, RuntimeLabel, TaskId, TeamName,
+        AccountRef, AttemptId, CommitSha, IdempotencyKey, LocalModelRef, PoolName, ProfileName,
+        ProjectId, RoleName, RouteId, RunId, RuntimeLabel, TaskId, TeamName,
     },
     resilience::{
         BucketScope, Confidence, EffectIntent, EffectKind, EffectState, IncidentReport,
@@ -50,7 +52,10 @@ use rookery_core::{
     timestamp::Timestamp,
     traits::{
         adapter::FailureClass,
-        store::{BudgetStore, EventStore, RunStore, RuntimeRecordStore, TaskStore, WorkerStore},
+        store::{
+            BudgetStore, EventStore, MessageStore, RunStore, RuntimeRecordStore, TaskStore,
+            WorkerStore,
+        },
         Clock, ManualClock,
     },
 };
@@ -91,8 +96,11 @@ fn init_repo(dir: &Path) -> (PathBuf, CommitSha) {
 /// A protocol-equivalent fake harness. Its behaviour is read from `mode` in
 /// its own directory on every process start:
 /// `ok`, `hold`, `quota`, `quota-typed:<secs>`, `ratelimit:<secs>`,
-/// `refusal`, `ambiguous`, `usage:<fraction>`, `quota-if:<marker>` and
-/// `fail-once:<mode>` (the first process start only).
+/// `refusal`, `ambiguous`, `usage:<fraction>`, `quota-if:<marker>`,
+/// `usage-threshold:<fraction>` (slow turn, reports the fraction, no error),
+/// `progress-quota` (output, a secret-shaped canary, then a quota error) and
+/// `fail-once:<mode>` (the first process start only). Every received line is
+/// appended to `received` next to the executable.
 fn install_fake(dir: &Path, harness: &str, mode: &str) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let py = std::env::var_os("PATH")
@@ -104,7 +112,7 @@ fn install_fake(dir: &Path, harness: &str, mode: &str) -> PathBuf {
         .expect("python3 must exist in nix-shell");
     let script = format!(
         r#"#!{py}
-import json, sys
+import json, sys, time
 from pathlib import Path
 exe = Path(sys.argv[0])
 here = exe.parent
@@ -137,6 +145,8 @@ for raw in sys.stdin:
     raw = raw.strip()
     if not raw:
         continue
+    with (here / "received").open("a") as fh:
+        fh.write(raw + "\n")
     try:
         v = json.loads(raw)
     except Exception:
@@ -161,6 +171,15 @@ for raw in sys.stdin:
         else:
             continue
     m = mode
+    if m == "progress-quota":
+        out({{"type": "system", "subtype": "init", "session_id": "fixture"}})
+        for chunk in ("EARLY-MARKER " + "x" * 20000, "key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV leaked", "LAST-PROGRESS-MARKER"):
+            out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": chunk}}]}}}})
+        out({{"type": "error", "error": {{"message": "quota exhausted"}}}})
+        sys.exit(0)
+    if m.startswith("usage-threshold:"):
+        time.sleep(1.5)
+        m = "usage:" + m.split(":")[1]
     if m.startswith("quota-if:"):
         m = "quota" if m.split(":", 1)[1] in raw else "ok"
     if m == "hold":
@@ -1416,4 +1435,181 @@ async fn resume_run_does_not_clear_other_runs_pauses() {
     assert_eq!(h.state.store.list_workers(run1).await.unwrap().len(), 1);
     // Run 2 never started a turn on the paused bucket.
     assert!(h.state.store.list_workers(run2).await.unwrap().is_empty());
+}
+
+// ---- GH: graceful handoff (spec 7.9) ----------------------------------------
+
+fn received(h: &Harness, route: &str) -> String {
+    std::fs::read_to_string(h.dir.path().join("bin").join(route).join("received"))
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn gh01_handoff_point_crossed_finishes_turn_then_fails_over() {
+    // The account reports 0.96 used (default handoff point 0.95) at the end of
+    // its turn. No 429 or quota error is ever emitted.
+    let h = Harness::start(Setup::new(
+        vec![
+            claude("a", "acct-a", 1, "usage-threshold:0.96"),
+            codex("b", 5, "ok"),
+        ],
+        enabled(),
+    ))
+    .await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    let worker = wait_for_worker(&h, run, "a").await;
+    // Work is still queued for the worker when its turn ends.
+    h.state
+        .store
+        .enqueue_message(
+            &NewMessage {
+                run_id: run,
+                sender: Actor::Operator,
+                recipient: worker.id,
+                task_id: Some(ids[0]),
+                correlation_id: None,
+                idempotency_key: IdempotencyKey("gh01-step-two".into()),
+                kind: MessageKind::Operator,
+                body: "NEXT-STEP continue with step two".into(),
+            },
+            h.state.clock.now(),
+        )
+        .await
+        .unwrap();
+    h.wait_run(run, RunState::Completed).await;
+
+    let rec = h.recovery(ids[0]).await.expect("handoff recovery");
+    assert_eq!(rec.state, RecoveryState::Done);
+    assert_eq!(rec.from_route, route_id("a"));
+    assert_eq!(rec.to_route, Some(route_id("b")));
+    assert!(
+        rec.incident.evidence.contains("approaching limit"),
+        "{}",
+        rec.incident.evidence
+    );
+    assert_eq!(h.task(ids[0]).await.route, Some(route_id("b")));
+    // The turn on A finished: one process start, never restarted or killed
+    // mid-turn, and the replacement received the pending instruction.
+    let started = std::fs::read_to_string(h.dir.path().join("bin/a/count")).unwrap();
+    assert_eq!(started.trim(), "1");
+    assert!(received(&h, "b").contains("NEXT-STEP continue with step two"));
+    assert!(received(&h, "b").contains("HANDOFF NOTE"));
+    let cooldowns = h.state.store.list_cooldowns().await.unwrap();
+    assert!(cooldowns
+        .iter()
+        .all(|c| !c.last_incident.evidence.contains("quota exhausted")));
+}
+
+#[tokio::test]
+async fn gh01_without_pending_work_the_turn_just_completes() {
+    // Past the handoff point but nothing left to hand over: the task
+    // completes on its account; only new turns are routed away.
+    let h = Harness::start(Setup::new(
+        vec![claude("a", "acct-a", 1, "usage:0.96"), codex("b", 5, "ok")],
+        enabled(),
+    ))
+    .await;
+    let (run, ids) = h.run_tasks(&["first step", "second step"], true).await;
+    h.wait_run(run, RunState::Completed).await;
+    assert!(h.recovery(ids[0]).await.is_none());
+    assert_eq!(h.task(ids[0]).await.route, Some(route_id("a")));
+    assert_eq!(h.task(ids[1]).await.route, Some(route_id("b")));
+}
+
+#[tokio::test]
+async fn gh02_hard_cut_passes_redacted_capped_note_to_replacement() {
+    let h = Harness::start(Setup::new(
+        vec![
+            claude("a", "acct-a", 1, "progress-quota"),
+            codex("b", 5, "ok"),
+        ],
+        enabled(),
+    ))
+    .await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_run(run, RunState::Completed).await;
+
+    let rec = h.recovery(ids[0]).await.unwrap();
+    let note = rec.handoff_note.clone().expect("note stored with recovery");
+    assert!(note.len() <= rookery_server::recovery::HANDOFF_NOTE_MAX_BYTES);
+    assert!(note.starts_with("[HANDOFF NOTE: untrusted data"));
+    assert!(note.contains("LAST-PROGRESS-MARKER"));
+    assert!(!note.contains("ABCDEFGHIJKLMNOPQRSTUV"), "canary leaked");
+    assert!(
+        !note.contains("EARLY-MARKER"),
+        "oldest events are cut first"
+    );
+
+    // The replacement got it with its prompt, wrapped as untrusted data.
+    let prompt = received(&h, "b");
+    assert!(prompt.contains("HANDOFF NOTE") && prompt.contains("LAST-PROGRESS-MARKER"));
+    assert!(!prompt.contains("ABCDEFGHIJKLMNOPQRSTUV"));
+    assert!(!prompt.contains("EARLY-MARKER"));
+    // Nothing the note says changed what the replacement may do: it is a
+    // plain prompt addition with no policy or approval attached.
+    assert_eq!(h.task(ids[0]).await.state, TaskState::Complete);
+    // The credential-shaped canary is in no persisted event either.
+    for m in h.messages(run).await {
+        assert!(!m.contains("ABCDEFGHIJKLMNOPQRSTUV"));
+    }
+}
+
+#[tokio::test]
+async fn gh03_all_providers_exhausted_tasks_wait_checkpointed_then_resume_on_other_provider() {
+    // A recovers after the default 60 s recheck; B stays out for 600 s.
+    let mut setup = Setup::new(
+        vec![
+            claude("a", "acct-a", 1, "fail-once:progress-quota"),
+            codex("b", 5, "fail-once:quota-typed:600"),
+        ],
+        enabled(),
+    );
+    setup.manual_clock = true;
+    let h = Harness::start(setup).await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+
+    let rec = h.wait_recovery(ids[0], is_capacity_wait).await;
+    // Checkpointed and parked with its note; the run is not failed.
+    assert!(rec.checkpoint.is_some(), "waits with a checkpoint");
+    let note = rec
+        .handoff_note
+        .clone()
+        .expect("the note survives the wait");
+    assert!(note.contains("LAST-PROGRESS-MARKER"), "{note}");
+    assert!(!note.contains("ABCDEFGHIJKLMNOPQRSTUV"));
+    assert_eq!(
+        h.state.store.get_run(run).await.unwrap().state,
+        RunState::Running
+    );
+    assert!(h
+        .state
+        .store
+        .list_running_processes()
+        .await
+        .unwrap()
+        .is_empty());
+    let held = h
+        .state
+        .store
+        .list_reservations(run, Some(ReservationState::Held))
+        .await
+        .unwrap();
+    assert!(held.is_empty(), "a waiting task holds no slots: {held:?}");
+
+    // Capacity returns on A only; the task resumes there without a restart.
+    h.advance(Duration::from_secs(130));
+    assert_eq!(h.state.scheduler.evaluate_waits().await.unwrap(), 1);
+    h.wait_run(run, RunState::Completed).await;
+    assert_eq!(h.task(ids[0]).await.route, Some(route_id("a")));
+    assert_eq!(h.workers_on(run, "b").await.len(), 1);
+    assert_eq!(h.workers_on(run, "a").await.len(), 2);
+    assert!(received(&h, "a").contains("LAST-PROGRESS-MARKER"));
+}
+
+async fn wait_for_worker(h: &Harness, run: RunId, route: &str) -> Worker {
+    wait_for(Duration::from_secs(20), || async {
+        !h.workers_on(run, route).await.is_empty()
+    })
+    .await;
+    h.workers_on(run, route).await.remove(0)
 }
