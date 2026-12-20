@@ -77,3 +77,14 @@ Methods on `RuntimeRecordStore` (so on `Store`); each defaults to
   another digest is `Conflict`; `EffectIntent::derive_op` derives `op` from
   task, kind and digest. `set_effect_state` is a CAS;
   `list_unresolved_effects` returns `Dispatched` and `Unknown`.
+
+`commit_dispatch_intent` also enforces the fence: a first commit for a
+generation other than the task's current `generation` is `Conflict` and
+reserves and counts nothing. A replay of a generation that already has an
+attempt returns the stored row even after the task moved on. Because the
+returned attempt may differ from the one passed in, callers must compare the
+returned `attempt` id with their own before launching a worker; only the
+caller whose id came back owns the launch.
+
+The migration adds no index for `list_unresolved_effects`; it reads the
+task's `effect` rows through the owner index.

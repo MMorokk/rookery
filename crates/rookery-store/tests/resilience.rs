@@ -213,6 +213,7 @@ async fn dispatch_intent_replay_counts_once() {
     let run = RunId::new();
     let t = task(run);
     db.insert_tasks(std::slice::from_ref(&t)).await.unwrap();
+    db.begin_recovery(&recovery(&t), 0).await.unwrap();
     let hold = ReservationRequest {
         run_id: run,
         task_id: Some(t.id),
@@ -243,6 +244,7 @@ async fn dispatch_intent_replay_counts_once() {
     assert!(counters.retries.is_empty());
     assert_eq!(db.list_reservations(run, None).await.unwrap().len(), 1);
     // A new generation is a new dispatch and counts again, as a retry too.
+    db.begin_recovery(&recovery(&t), 1).await.unwrap();
     let next = attempt(&t, 2);
     let both = FailoverDelta {
         retry: true,
@@ -263,6 +265,7 @@ async fn dispatch_intent_that_overbooks_leaves_nothing_behind() {
     let run = RunId::new();
     let t = task(run);
     db.insert_tasks(std::slice::from_ref(&t)).await.unwrap();
+    db.begin_recovery(&recovery(&t), 0).await.unwrap();
     let hold = ReservationRequest {
         run_id: run,
         task_id: Some(t.id),
@@ -459,5 +462,67 @@ async fn database_created_with_only_0001_upgrades_and_loads_old_rows() {
     assert_eq!(loaded.title, t.title);
     // The new schema works against the migrated file.
     db.begin_recovery(&recovery(&loaded), 0).await.unwrap();
+    assert_eq!(db.get_task(t.id).await.unwrap().generation, 1);
+}
+
+#[tokio::test]
+async fn stale_generation_commit_conflicts_and_reserves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let run = RunId::new();
+    let t = task(run);
+    db.insert_tasks(std::slice::from_ref(&t)).await.unwrap();
+    db.begin_recovery(&recovery(&t), 0).await.unwrap();
+    let hold = ReservationRequest {
+        run_id: run,
+        task_id: Some(t.id),
+        route: None,
+        kind: ReservationKind::WorkerSlot,
+    };
+    let delta = FailoverDelta {
+        task: t.id,
+        failover: true,
+        retry: true,
+    };
+    for generation in [0, 2] {
+        assert!(matches!(
+            db.commit_dispatch_intent(
+                &attempt(&t, generation),
+                std::slice::from_ref(&hold),
+                &limits(),
+                delta
+            )
+            .await,
+            Err(StoreError::Conflict(_))
+        ));
+    }
+    assert!(db.list_reservations(run, None).await.unwrap().is_empty());
+    assert_eq!(db.failover_counters(run).await.unwrap(), Default::default());
+    // An old generation that already has an attempt still replays.
+    let first = attempt(&t, 1);
+    db.commit_dispatch_intent(&first, &[], &limits(), delta)
+        .await
+        .unwrap();
+    db.begin_recovery(&recovery(&t), 1).await.unwrap();
+    let replay = db
+        .commit_dispatch_intent(&attempt(&t, 1), &[], &limits(), delta)
+        .await
+        .unwrap();
+    assert_eq!(replay, first);
+}
+
+#[tokio::test]
+async fn stale_task_copy_update_conflicts_after_begin_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let t = task(RunId::new());
+    db.insert_tasks(std::slice::from_ref(&t)).await.unwrap();
+    db.begin_recovery(&recovery(&t), 0).await.unwrap();
+    let mut stale = t.clone();
+    stale.attempts += 1;
+    assert!(matches!(
+        db.update_task(&stale, TaskState::Queued).await,
+        Err(StoreError::Conflict(_))
+    ));
     assert_eq!(db.get_task(t.id).await.unwrap().generation, 1);
 }

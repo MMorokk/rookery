@@ -342,6 +342,19 @@ pub enum EffectKind {
     GuiAction,
 }
 
+impl EffectKind {
+    /// Stable wire name, hashed into operation IDs: never change a value.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Shell => "shell",
+            Self::Submission => "submission",
+            Self::Publish => "publish",
+            Self::AdminChange => "admin_change",
+            Self::GuiAction => "gui_action",
+        }
+    }
+}
+
 /// Lifecycle of an effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -384,7 +397,7 @@ impl EffectIntent {
         let mut h = Sha256::new();
         h.update(task.to_string().as_bytes());
         h.update([0]);
-        h.update(format!("{kind:?}").as_bytes());
+        h.update(kind.tag().as_bytes());
         h.update([0]);
         h.update(payload_digest.as_bytes());
         let d = h.finalize();
@@ -405,5 +418,17 @@ mod record_tests {
         assert_eq!(a, EffectIntent::derive_op(t, EffectKind::Shell, "d1"));
         assert_ne!(a, EffectIntent::derive_op(t, EffectKind::Shell, "d2"));
         assert_ne!(a, EffectIntent::derive_op(t, EffectKind::Publish, "d1"));
+    }
+}
+
+#[cfg(test)]
+mod op_pin_tests {
+    use super::*;
+
+    #[test]
+    fn derived_operation_id_is_pinned() {
+        let task: TaskId = "task-0193c5b4-9a6e-7c3d-8f00-1a2b3c4d5e6f".parse().unwrap();
+        let op = EffectIntent::derive_op(task, EffectKind::Publish, "digest-1");
+        assert_eq!(op.to_string(), "op-97b80c76-13f0-8ddc-bf1d-6ec6ed7f2e44");
     }
 }

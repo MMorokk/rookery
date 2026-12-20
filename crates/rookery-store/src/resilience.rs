@@ -127,6 +127,7 @@ impl SqliteStore {
                         .iter()
                         .all(|h| h.run_id == task.run_id && h.task_id.is_none_or(|t| t == task.id)),
             )?;
+            ensure(attempt.generation == task.generation)?;
             reserve_all(db, holds, limits, attempt.intent_committed_at).await?;
             put(db, "attempt", attempt.attempt, task.id, attempt, false).await?;
             if counters_delta.failover || counters_delta.retry {

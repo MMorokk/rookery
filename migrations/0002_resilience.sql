@@ -9,5 +9,3 @@ CREATE UNIQUE INDEX attempt_generation ON records(json_extract(data,'$.task'),js
 -- One usage record per (attempt, provider event).
 CREATE UNIQUE INDEX usage_events ON records(json_extract(data,'$.attempt'),json_extract(data,'$.provider_event')) WHERE kind='usage_key';
 
--- Unresolved-effect lookup per task.
-CREATE INDEX effect_state ON records(json_extract(data,'$.task'),json_extract(data,'$.state')) WHERE kind='effect';
