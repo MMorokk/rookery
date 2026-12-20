@@ -778,6 +778,11 @@ impl Driver {
             Err(StoreError::Conflict(_)) => return Ok(Some(RecoveryOutcome::Superseded)),
             Err(e) => return Err(e.into()),
         };
+        // Test seam: die right after the intent commit, before the Reserved write.
+        if s.recovery_halt.lock().await.as_deref() == Some("committed") {
+            s.halted.lock().await.insert(rec.task);
+            return Ok(Some(RecoveryOutcome::Halted));
+        }
         // A replayed intent (after a crash between commit and the state
         // write) carries the original route; adopt it.
         let route = stored.route.clone();
@@ -1281,6 +1286,49 @@ pub(crate) fn note_body(note: &str) -> &str {
 #[cfg(test)]
 mod note_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn remove_capture_is_confined_to_the_run_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let confine = root.path().join("checkpoints/run-1");
+        let inside = confine.join("cap-1");
+        let other = root.path().join("checkpoints/run-2/cap-9");
+        for d in [&inside, &other] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("p.patch"), "x").unwrap();
+        }
+        let manifest = |dir: &std::path::Path| CheckpointManifest {
+            version: 1,
+            task: TaskId::new(),
+            generation: 1,
+            base: "a".into(),
+            head: "b".into(),
+            staged_patch: rookery_core::resilience::checkpoint::ArtifactRef {
+                path: dir.join("p.patch"),
+                sha256: "00".into(),
+            },
+            unstaged_patch: rookery_core::resilience::checkpoint::ArtifactRef {
+                path: dir.join("p.patch"),
+                sha256: "00".into(),
+            },
+            commits: None,
+            untracked: vec![],
+            deletions: vec![],
+            plan_revision: None,
+            scope_revision: None,
+            message_cursor: None,
+            pending_questions: vec![],
+            created_at: Timestamp::now_utc(),
+        };
+        // A tampered manifest aimed at another run, at the run directory
+        // itself, or climbing out with `..` deletes nothing.
+        remove_capture(&confine, &manifest(&other)).await;
+        remove_capture(&confine, &manifest(&confine)).await;
+        remove_capture(&confine, &manifest(&confine.join("../run-2/cap-9"))).await;
+        assert!(other.join("p.patch").exists() && confine.exists());
+        remove_capture(&confine, &manifest(&inside)).await;
+        assert!(!inside.exists());
+    }
 
     #[test]
     fn note_is_redacted_capped_and_wrapped() {

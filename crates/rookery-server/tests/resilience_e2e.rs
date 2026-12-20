@@ -1162,21 +1162,45 @@ async fn rf15_crash_between_submission_and_receipt_needs_reconciliation() {
 
 #[tokio::test]
 async fn recovery_resumes_after_restart_in_each_state() {
-    for halt in ["draining", "checkpointed", "reserved", "restoring"] {
-        let h = Harness::start(Setup::new(
-            vec![claude("a", "acct-a", 1, "quota"), codex("b", 5, "ok")],
+    for halt in [
+        "draining",
+        "checkpointed",
+        "reserved",
+        "restoring",
+        "committed",
+    ] {
+        // b is a claude fixture so the replacement reports usage and exactly
+        // one debit is observable.
+        let mut setup = Setup::new(
+            vec![
+                claude("a", "acct-a", 1, "quota"),
+                claude("b", "acct-b", 2, "ok"),
+            ],
             enabled(),
-        ))
-        .await;
+        );
+        setup.pools = pool(&["a", "b"]);
+        let h = Harness::start(setup).await;
         h.state.scheduler.set_recovery_halt(Some(halt)).await;
         let (run, ids) = h.run_tasks(&["implement the change"], false).await;
         h.wait_recovery(ids[0], |s| match halt {
             "draining" => *s == RecoveryState::Draining,
             "checkpointed" => *s == RecoveryState::Checkpointed,
             "reserved" => *s == RecoveryState::Reserved,
+            "committed" => *s == RecoveryState::Checkpointed,
             _ => *s == RecoveryState::Restoring,
         })
         .await;
+        if halt == "committed" {
+            // The intent and its holds are committed before the Reserved write.
+            wait_for(Duration::from_secs(10), || async {
+                h.state
+                    .store
+                    .list_reservations(run, Some(ReservationState::Held))
+                    .await
+                    .is_ok_and(|r| !r.is_empty())
+            })
+            .await;
+        }
         // The old worker's process ends on its own (quota fixture exits).
         wait_for(Duration::from_secs(10), || async {
             h.state
@@ -1243,8 +1267,7 @@ async fn recovery_resumes_after_restart_in_each_state() {
             let counters = state.store.failover_counters(run).await.unwrap();
             assert_eq!(counters.per_run, 1, "{halt}: one failover debit");
             let usage = state.store.list_usage(run).await.unwrap();
-            // The Codex fixture reports no usage, so zero or one, never two.
-            assert!(usage.len() <= 1, "{halt}: at most one usage debit");
+            assert_eq!(usage.len(), 1, "{halt}: exactly one usage debit");
             let rec = state.store.get_recovery(ids[0]).await.unwrap().unwrap();
             assert_eq!(rec.state, RecoveryState::Done, "{halt}");
             let attempt = state
@@ -1459,7 +1482,8 @@ async fn gh01_handoff_point_crossed_finishes_turn_then_fails_over() {
     let (run, ids) = h.run_tasks(&["implement the change"], false).await;
     let worker = wait_for_worker(&h, run, "a").await;
     // Work is still queued for the worker when its turn ends.
-    h.state
+    let (queued, _) = h
+        .state
         .store
         .enqueue_message(
             &NewMessage {
@@ -1492,7 +1516,26 @@ async fn gh01_handoff_point_crossed_finishes_turn_then_fails_over() {
     // mid-turn, and the replacement received the pending instruction.
     let started = std::fs::read_to_string(h.dir.path().join("bin/a/count")).unwrap();
     assert_eq!(started.trim(), "1");
+    // Real delivery: the message keeps its id, was re-addressed to the
+    // replacement and handed to it. The note carries ids, never bodies.
+    let replacement = h.workers_on(run, "b").await.remove(0);
+    let moved = h
+        .state
+        .store
+        .inbox(replacement.id, 0, 20)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == queued.id)
+        .expect("message re-addressed to the replacement");
+    assert_ne!(
+        moved.state,
+        rookery_core::domain::message::MessageState::Pending
+    );
     assert!(received(&h, "b").contains("NEXT-STEP continue with step two"));
+    let note = rec.handoff_note.clone().unwrap_or_default();
+    assert!(!note.contains("NEXT-STEP"), "{note}");
+    assert!(note.contains(&queued.id.to_string()));
     assert!(received(&h, "b").contains("HANDOFF NOTE"));
     let cooldowns = h.state.store.list_cooldowns().await.unwrap();
     assert!(cooldowns
@@ -1639,4 +1682,112 @@ async fn i1_replacement_failure_recovers_again_on_the_new_generation() {
     assert_eq!(rec.generation, 2, "two recoveries, two generations");
     let counters = h.state.store.failover_counters(run).await.unwrap();
     assert_eq!(counters.per_task.get(&ids[0]), Some(&2));
+}
+
+#[tokio::test]
+async fn i3_resilience_off_pause_has_no_expiry_and_is_cleared_only_by_its_run() {
+    let mut setup = Setup::new(vec![claude("a", "acct-a", 1, "quota")], None);
+    setup.manual_clock = true;
+    let h = Harness::start(setup).await;
+    let (run1, ids1) = h.run_tasks(&["first run"], false).await;
+    h.wait_task(ids1[0], |t| {
+        t.state == TaskState::Waiting(WaitReason::Quota)
+    })
+    .await;
+    let cooldowns = h.state.store.list_cooldowns().await.unwrap();
+    assert_eq!(cooldowns.len(), 1);
+    assert!(cooldowns[0].until.is_none(), "no automatic end");
+    // Far past any local cooldown: the paused account is still not used.
+    h.advance(Duration::from_secs(3600));
+    let (run2, _ids2) = h.run_tasks(&["second run"], false).await;
+    settle().await;
+    assert!(h.state.store.list_workers(run2).await.unwrap().is_empty());
+    assert_eq!(h.state.scheduler.evaluate_waits().await.unwrap(), 0);
+    assert_eq!(h.state.store.list_workers(run1).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn i5_rerouting_queued_tasks_does_not_extend_the_cooldown() {
+    let (h, _run, _ids) = {
+        let mut a = claude("a", "acct-a", 1, "usage:0.6");
+        a.cap = Some(UsageCap {
+            max_fraction: 0.5,
+            allow_unknown_usage: true,
+        });
+        let h = Harness::start(Setup::new(vec![a, codex("b", 5, "ok")], enabled())).await;
+        let (run, ids) = h.run_tasks(&["one", "two", "three", "four"], true).await;
+        h.wait_run(run, RunState::Completed).await;
+        (h, run, ids)
+    };
+    let cooldowns = h.state.store.list_cooldowns().await.unwrap();
+    let cap = cooldowns
+        .iter()
+        .find(|c| c.bucket.account == Some(AccountRef::new("acct-a").unwrap()))
+        .unwrap();
+    assert_eq!(
+        cap.consecutive_failures, 1,
+        "three reroutes must not count as failures"
+    );
+}
+
+#[tokio::test]
+async fn s1_replacement_that_never_acknowledges_is_an_incident() {
+    let mut setup = Setup::new(
+        vec![
+            claude("a", "acct-a", 1, "quota"),
+            claude("b", "acct-b", 2, "hold"),
+            codex("c", 5, "ok"),
+        ],
+        enabled(),
+    );
+    setup.pools = pool(&["a", "b"]);
+    let h = Harness::start(setup).await;
+    h.state
+        .scheduler
+        .set_ack_timeout(Duration::from_millis(800))
+        .await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_run(run, RunState::Completed).await;
+    assert_eq!(h.workers_on(run, "b").await.len(), 1);
+    assert_eq!(h.task(ids[0]).await.route, Some(route_id("c")));
+    assert_eq!(h.recovery(ids[0]).await.unwrap().generation, 2);
+}
+
+#[tokio::test]
+async fn s2_pool_without_resilience_switches_within_the_pool_only() {
+    let mut setup = Setup::new(
+        vec![
+            claude("a", "acct-a", 1, "quota"),
+            claude("b", "acct-b", 2, "ok"),
+            codex("c", 5, "ok"),
+        ],
+        None,
+    );
+    setup.pools = pool(&["a", "b"]);
+    let h = Harness::start(setup).await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_run(run, RunState::Completed).await;
+    assert_eq!(h.task(ids[0]).await.route, Some(route_id("b")));
+    assert_eq!(
+        h.recovery(ids[0]).await.unwrap().tier,
+        SwitchTier::PoolRoute
+    );
+    assert!(h.workers_on(run, "c").await.is_empty());
+
+    // Whole pool exhausted: never another provider while resilience is off.
+    let mut setup = Setup::new(
+        vec![
+            claude("a", "acct-a", 1, "quota"),
+            claude("b", "acct-b", 2, "quota"),
+            codex("c", 5, "ok"),
+        ],
+        None,
+    );
+    setup.pools = pool(&["a", "b"]);
+    let h = Harness::start(setup).await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_recovery(ids[0], is_capacity_wait).await;
+    settle().await;
+    assert!(h.workers_on(run, "c").await.is_empty());
+    h.stop(run).await;
 }
