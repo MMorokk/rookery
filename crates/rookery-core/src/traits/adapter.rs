@@ -61,6 +61,12 @@ pub enum FailureClass {
     Canceled,
     /// Process crashed.
     Crashed,
+    /// Provider rate limit (typically short-lived, e.g. HTTP 429).
+    RateLimited,
+    /// Pay-as-you-go API budget or credit balance exhausted.
+    ApiBudgetExhausted,
+    /// The requested model has been retired by the provider.
+    ModelRetired,
 }
 
 /// What the scheduler may do after a failure (spec 6.12.3 table).
@@ -87,12 +93,15 @@ impl FailureClass {
     /// The permitted automatic action for this failure class.
     pub fn permitted_action(self) -> FailureAction {
         match self {
-            Self::Transport | Self::Crashed => FailureAction::RetryThenFallback,
+            Self::Transport | Self::Crashed | Self::RateLimited => FailureAction::RetryThenFallback,
             Self::ModelUnavailable
+            | Self::ModelRetired
             | Self::ContextOverflow
             | Self::UnsupportedCapability
             | Self::ProtocolMismatch => FailureAction::Reroute,
-            Self::QuotaExhausted | Self::AuthRequired => FailureAction::PauseAccount,
+            Self::QuotaExhausted | Self::ApiBudgetExhausted | Self::AuthRequired => {
+                FailureAction::PauseAccount
+            }
             Self::MalformedOutput | Self::MalformedToolCall => FailureAction::EscalateOrClarify,
             Self::ContentRefusal => FailureAction::StopTask,
             Self::AmbiguousDenial => FailureAction::PauseForClarification,
@@ -413,6 +422,8 @@ pub enum TurnOutcome {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AdapterEvent {
+    /// Typed incident, emitted immediately before the matching [`AdapterEvent::Error`].
+    Incident(crate::resilience::IncidentReport),
     /// Session established; identity as reported.
     SessionStarted {
         /// Session ID for resume.

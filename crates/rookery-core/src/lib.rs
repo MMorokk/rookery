@@ -9,6 +9,7 @@
 //! * [`traits`] — `Store`, `ProviderAdapter`, `RuntimeManager`, `Clock`.
 //! * [`api`] — versioned operator/worker API DTOs.
 //! * [`redact`] — secret redaction for strings and tracing output.
+//! * [`resilience`] — typed incident contract and Retry-After parsing.
 //! * [`error`] — error types, API error codes and CLI exit codes.
 //!
 //! Dependency rule: this crate depends on no provider SDK, UI framework,
@@ -25,6 +26,7 @@ pub mod ids;
 pub mod planning;
 pub mod policy;
 pub mod redact;
+pub mod resilience;
 pub mod routing;
 pub mod security;
 pub mod timestamp;
