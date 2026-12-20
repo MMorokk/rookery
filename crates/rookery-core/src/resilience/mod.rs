@@ -181,6 +181,11 @@ pub struct CooldownRecord {
     pub last_incident: IncidentReport,
     /// Consecutive failures observed.
     pub consecutive_failures: u32,
+    /// Runs whose resilience-off pause holds this bucket (spec ruling R22).
+    /// The bucket stays blocked while any owner remains; resuming a run
+    /// removes only its own entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pause_owners: Vec<RunId>,
 }
 
 /// Why a recovery is waiting.

@@ -2452,7 +2452,10 @@ impl Scheduler {
                         let _ = self.health.record(&incident, &resilience).await;
                     } else {
                         // Resilience off: pause with no end, as before.
-                        let _ = self.health.record_pause(&incident, &resilience).await;
+                        let _ = self
+                            .health
+                            .record_pause(&incident, &resilience, run_id)
+                            .await;
                     }
                 }
 
@@ -2493,6 +2496,11 @@ impl Scheduler {
                             .await;
                     }
                 }
+                // The run pauses with its account so `resume_run` applies
+                // and releases this run's pause entry (ruling R22).
+                let _ = self
+                    .pause_run_internal(run_id, "account paused due to quota/auth limit")
+                    .await;
             }
             FailureAction::StopTask => {
                 // Content refusal: stop task immediately; never retry or replay.
@@ -2834,7 +2842,7 @@ impl Scheduler {
         // bucket health is not cleared, and a task owned by a recovery stays
         // with its driver: a deadline or review wait needs `recovery resume`.
         let tasks = self.store.list_tasks(run_id).await?;
-        self.clear_own_pauses(run_id, &tasks).await;
+        let _ = self.health.release_run(run_id).await;
         for t in tasks {
             let owned = matches!(
                 self.store.get_recovery(t.id).await,
@@ -2857,6 +2865,7 @@ impl Scheduler {
             .store
             .transition_run(run_id, prev, RunState::Running, now)
             .await?;
+        self.requeue_unblocked_quota_waits().await;
         self.events
             .emit(
                 Some(run_id),
@@ -2874,26 +2883,10 @@ impl Scheduler {
         Ok(updated)
     }
 
-    /// Operator resume (resilience off): end the indefinite pause of a bucket
-    /// only when no other run's task is waiting on it, so one run's resume
-    /// never frees another run's paused account.
-    async fn clear_own_pauses(&self, run_id: RunId, tasks: &[Task]) {
-        let mut mine = Vec::new();
-        for t in tasks {
-            if t.state == TaskState::Waiting(WaitReason::Quota) {
-                if let Some(b) = match &t.route {
-                    Some(r) => self.route_bucket(r).await,
-                    None => None,
-                } {
-                    if !mine.contains(&b) {
-                        mine.push(b);
-                    }
-                }
-            }
-        }
-        if mine.is_empty() {
-            return;
-        }
+    /// After a pause is released, tasks of running runs that waited on a
+    /// bucket that is open again go back to the queue (ruling R22).
+    async fn requeue_unblocked_quota_waits(self: &Arc<Self>) {
+        let now = self.clock.now();
         let Ok(runs) = self
             .store
             .list_runs(&RunFilter {
@@ -2905,31 +2898,33 @@ impl Scheduler {
         else {
             return;
         };
-        for run in runs
-            .into_iter()
-            .filter(|r| r.id != run_id && !r.state.is_terminal())
-        {
-            let Ok(others) = self.store.list_tasks(run.id).await else {
+        for run in runs.into_iter().filter(|r| r.state == RunState::Running) {
+            let Ok(tasks) = self.store.list_tasks(run.id).await else {
                 continue;
             };
-            for t in others
-                .iter()
-                .filter(|t| t.state == TaskState::Waiting(WaitReason::Quota))
-            {
-                // A waiting task with no route yet may sit on any bucket: keep them.
-                if t.route.is_none() {
-                    mine.clear();
+            for t in tasks {
+                if t.state != TaskState::Waiting(WaitReason::Quota) {
+                    continue;
                 }
-                if let Some(b) = match &t.route {
-                    Some(r) => self.route_bucket(r).await,
-                    None => None,
-                } {
-                    mine.retain(|m| *m != b);
+                if matches!(
+                    self.store.get_recovery(t.id).await,
+                    Ok(Some(rec)) if !rec.state.is_terminal() && rec.generation == t.generation
+                ) {
+                    continue;
+                }
+                let open = match &t.route {
+                    Some(r) => self.route_available(r).await,
+                    // Router-blocked tasks have no route yet: dispatch decides.
+                    None => true,
+                };
+                if open {
+                    let _ = self
+                        .store
+                        .transition_task(t.id, t.state, TaskState::Queued, now)
+                        .await;
+                    self.notify_run(run.id);
                 }
             }
-        }
-        for b in mine {
-            let _ = self.health.clear_pause(&b).await;
         }
     }
 
@@ -3701,6 +3696,11 @@ impl Scheduler {
         n
     }
 
+    /// Forget a registered acknowledgement (launch failed or halted).
+    pub(crate) async fn drop_ack(&self, attempt: AttemptId) {
+        self.acks.lock().await.remove(&attempt);
+    }
+
     /// Wait for the first event of a launch; false when none arrives within
     /// the launch timeout.
     pub(crate) async fn await_ack(&self, attempt: AttemptId, n: Arc<tokio::sync::Notify>) -> bool {
@@ -3849,7 +3849,8 @@ impl Scheduler {
 
     /// Checkpoint retention: once a recovery is terminal its manifest and
     /// captured artifacts are removed.
-    pub(crate) async fn discard_checkpoint(&self, rec: &RecoveryRecord) {
+    #[doc(hidden)]
+    pub async fn discard_checkpoint(&self, rec: &RecoveryRecord) {
         let Some(digest) = &rec.checkpoint else {
             return;
         };
@@ -3862,9 +3863,17 @@ impl Scheduler {
             }
         }
         let _ = tokio::fs::remove_file(manifest_path(&self.checkpoint_root, rec.run, digest)).await;
-        // Drop the directories left empty (remove_dir fails when not empty).
-        let _ = tokio::fs::remove_dir(confine.join("manifests")).await;
-        let _ = tokio::fs::remove_dir(&confine).await;
+        // The run directory is shared by the run's other tasks: only a
+        // terminal run may drop it (remove_dir fails unless empty).
+        if self
+            .store
+            .get_run(rec.run)
+            .await
+            .is_ok_and(|r| r.state.is_terminal())
+        {
+            let _ = tokio::fs::remove_dir(confine.join("manifests")).await;
+            let _ = tokio::fs::remove_dir(&confine).await;
+        }
     }
 
     pub(crate) fn checkpoint_dir(&self, run: RunId) -> PathBuf {

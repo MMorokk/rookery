@@ -71,6 +71,7 @@ fn cooldown(account: &str) -> CooldownRecord {
         reset_source: ResetSource::ProviderHeader,
         last_incident: incident(account),
         consecutive_failures: 2,
+        pause_owners: Vec::new(),
     }
 }
 

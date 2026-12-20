@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use rookery_core::config::ResiliencePolicy;
 use rookery_core::domain::provider::ProviderKind;
-use rookery_core::ids::{AccountRef, ProfileName};
+use rookery_core::ids::{AccountRef, ProfileName, RunId};
 use rookery_core::resilience::{
     AccountUsage, BucketState, Confidence, CooldownRecord, IncidentReport, QuotaBucket, ResetSource,
 };
@@ -81,6 +81,7 @@ pub fn cooldown_for(
         reset_source,
         last_incident: incident.clone(),
         consecutive_failures: consecutive,
+        pause_owners: Vec::new(),
     }
 }
 
@@ -177,13 +178,15 @@ impl Registry {
         self.persist(rec).await
     }
 
-    /// Pause a bucket with no end (resilience off, no pool): the pre-resilience
-    /// behaviour, persisted. It never expires on its own; only
-    /// [`Registry::clear_pause`] ends it.
+    /// Pause a bucket with no end on behalf of `run` (resilience off, no
+    /// pool; ruling R22): the pre-resilience behaviour, persisted. The bucket
+    /// is owned per (bucket, run) and never expires on its own; only the
+    /// owners resuming ([`Registry::release_run`]) end it.
     pub async fn record_pause(
         &self,
         incident: &IncidentReport,
         policy: &ResiliencePolicy,
+        run: RunId,
     ) -> Result<CooldownRecord, ServerError> {
         let bucket = incident
             .bucket
@@ -201,21 +204,31 @@ impl Registry {
         if rec.state == BucketState::CoolingDown {
             rec.state = BucketState::CircuitOpen;
         }
+        rec.pause_owners = previous.map(|p| p.pause_owners).unwrap_or_default();
+        if !rec.pause_owners.contains(&run) {
+            rec.pause_owners.push(run);
+        }
         self.persist(rec).await
     }
 
-    /// Operator action: end an indefinite pause on `bucket`.
-    pub async fn clear_pause(&self, bucket: &QuotaBucket) -> Result<(), ServerError> {
-        let rec = match self.records().get(bucket) {
-            Some(r) if r.until.is_none() && r.state != BucketState::Healthy => {
-                let mut r = r.clone();
+    /// Resuming `run` removes only its own pause entries; a bucket becomes
+    /// healthy when its last owner is gone.
+    pub async fn release_run(&self, run: RunId) -> Result<(), ServerError> {
+        let owned: Vec<CooldownRecord> = self
+            .records()
+            .values()
+            .filter(|r| r.until.is_none() && r.pause_owners.contains(&run))
+            .cloned()
+            .collect();
+        for mut r in owned {
+            r.pause_owners.retain(|o| *o != run);
+            if r.pause_owners.is_empty() {
                 r.state = BucketState::Healthy;
                 r.consecutive_failures = 0;
-                r
             }
-            _ => return Ok(()),
-        };
-        self.persist(rec).await.map(|_| ())
+            self.persist(r).await?;
+        }
+        Ok(())
     }
 
     /// Mark a bucket exhausted because reported usage reached its limit: the
@@ -267,6 +280,7 @@ impl Registry {
             reset_source: source,
             last_incident: incident,
             consecutive_failures: previous.saturating_add(1),
+            pause_owners: Vec::new(),
         };
         self.persist(rec).await
     }

@@ -594,6 +594,12 @@ impl Driver {
                 reason: RecoveryWait::OperatorPause,
             }));
         }
+        // A committed intent for this generation (crash between the commit and
+        // the Reserved write) is adopted as is: no routing, caps or capacity
+        // checks, which already ran and counted when it was committed.
+        if let Some(stored) = s.store.attempt_for(rec.task, rec.generation).await? {
+            return self.replay(rec, stored).await;
+        }
         let policy = s.effective_policy_for_run(&run).await?;
         let res = policy.limits.resilience.clone().unwrap_or_default();
         let mut res = res;
@@ -779,34 +785,14 @@ impl Driver {
             Err(e) => return Err(e.into()),
         };
         // Test seam: die right after the intent commit, before the Reserved write.
-        if s.recovery_halt.lock().await.as_deref() == Some("committed") {
+        let halt = s.recovery_halt.lock().await.clone();
+        if halt.as_deref() == Some("committed")
+            || halt.as_deref() == Some(format!("committed@{}", rec.generation).as_str())
+        {
             s.halted.lock().await.insert(rec.task);
             return Ok(Some(RecoveryOutcome::Halted));
         }
-        // A replayed intent (after a crash between commit and the state
-        // write) carries the original route; adopt it.
         let route = stored.route.clone();
-        let mut tier = tier;
-        if stored.attempt != attempt.attempt {
-            // Replay: the tier must describe the route that was committed, and
-            // its holds must still exist. Otherwise nothing may launch.
-            tier = self.tier_of(&rec.from_route, &route).await;
-            let held = s
-                .store
-                .list_reservations(rec.run, Some(ReservationState::Held))
-                .await?
-                .into_iter()
-                .any(|r| r.task_id == Some(rec.task) && r.route.as_ref() == Some(&route));
-            if !held {
-                return self
-                    .quarantine(
-                        rec,
-                        format!("replayed dispatch intent on {route} has no held reservations"),
-                    )
-                    .await
-                    .map(Some);
-            }
-        }
         let _ = s.store.record_route_decision(&decision).await;
         let mut next = rec.clone();
         next.state = RecoveryState::Reserved;
@@ -824,6 +810,54 @@ impl Driver {
                     reason: redact(&format!(
                         "recovery {tier:?} from {}: {}",
                         rec.from_route, decision.reason
+                    ))
+                    .into_owned(),
+                },
+            )
+            .await;
+        Ok(outcome)
+    }
+
+    /// Adopt the route of an already committed dispatch intent.
+    async fn replay(
+        &self,
+        rec: &mut RecoveryRecord,
+        stored: AttemptRecord,
+    ) -> Result<Option<RecoveryOutcome>, ServerError> {
+        let s = &self.sched;
+        let route = stored.route.clone();
+        let held = s
+            .store
+            .list_reservations(rec.run, Some(ReservationState::Held))
+            .await?
+            .into_iter()
+            .any(|r| r.task_id == Some(rec.task) && r.route.as_ref() == Some(&route));
+        if !held {
+            return self
+                .quarantine(
+                    rec,
+                    format!("replayed dispatch intent on {route} has no held reservations"),
+                )
+                .await
+                .map(Some);
+        }
+        let tier = self.tier_of(&rec.from_route, &route).await;
+        let mut next = rec.clone();
+        next.state = RecoveryState::Reserved;
+        next.to_route = Some(route.clone());
+        next.tier = tier;
+        let outcome = self.step(rec, next).await?;
+        let _ = s
+            .events
+            .emit(
+                Some(rec.run),
+                Actor::Daemon,
+                EventKind::RouteSelected {
+                    task_id: rec.task,
+                    route: route.clone(),
+                    reason: redact(&format!(
+                        "recovery {tier:?} from {}: adopted the committed dispatch intent (replay)",
+                        rec.from_route
                     ))
                     .into_owned(),
                 },
@@ -1019,16 +1053,15 @@ impl Driver {
             return self.abandon(rec).await;
         }
         if now >= run_deadline(&run_now, &policy) {
+            // Restoring cannot move to Waiting: park for the operator, who
+            // re-enters recovery with a deadline extension (Task 12).
             self.release_held(rec, &to_route).await;
-            return Ok(self
-                .wait(
+            return self
+                .quarantine(
                     rec,
-                    None,
-                    RecoveryWait::Deadline,
-                    "run deadline passed before launch",
+                    "run deadline passed before the replacement launched".into(),
                 )
-                .await?
-                .unwrap_or(RecoveryOutcome::Superseded));
+                .await;
         }
         if policy.limits.data_policy == DataPolicy::LocalOnly
             && entry.provider != rookery_core::domain::provider::ProviderKind::Local
@@ -1074,7 +1107,21 @@ impl Driver {
         };
         // Persist the launching mark first: after a crash the attempt is known
         // to have started, so restart reconciles it instead of launching again.
-        s.store.mark_attempt_launched(attempt.attempt).await?;
+        if let Err(e) = s.store.mark_attempt_launched(attempt.attempt).await {
+            // Nothing launched: do not leave the task Assigned with holds.
+            self.release_held(rec, &to_route).await;
+            let _ = self
+                .fenced_task_state(
+                    rec.task,
+                    rec.generation,
+                    TaskState::Waiting(WaitReason::Quota),
+                    "launch mark could not be persisted",
+                )
+                .await;
+            return self
+                .quarantine(rec, format!("launch mark could not be persisted: {e}"))
+                .await;
+        }
         let ack = s.expect_ack(attempt.attempt).await;
         // Boxed: a launch spawns a supervisor that may itself recover.
         let launching: LaunchFuture<'_> = Box::pin(s.launch_worker_for_task_with_id(
@@ -1093,8 +1140,9 @@ impl Driver {
                 // Pending messages of the drained worker move to the replacement by
                 // their stable ids; they are delivered as ordinary messages.
                 if let Some(old) = old_worker {
-                    if let Ok(moved) = s.store.readdress_pending(old, worker).await {
-                        if !moved.is_empty() {
+                    match s.store.readdress_pending(old, worker).await {
+                        Ok(moved) if moved.is_empty() => {}
+                        Ok(moved) => {
                             self.emit(
                                 rec,
                                 format!(
@@ -1104,9 +1152,19 @@ impl Driver {
                             )
                             .await;
                         }
+                        Err(e) => {
+                            s.drop_ack(attempt.attempt).await;
+                            return self
+                                .quarantine(
+                                    rec,
+                                    format!("pending messages could not be re-addressed: {e}"),
+                                )
+                                .await;
+                        }
                     }
                 }
                 if s.recovery_halt.lock().await.as_deref() == Some("launched") {
+                    s.drop_ack(attempt.attempt).await;
                     s.halted.lock().await.insert(rec.task);
                     return Ok(RecoveryOutcome::Halted);
                 }
@@ -1137,6 +1195,7 @@ impl Driver {
                 })
             }
             Err(e) => {
+                s.drop_ack(attempt.attempt).await;
                 s.release_reservations(&holds).await;
                 self.quarantine(
                     rec,
@@ -1208,6 +1267,27 @@ type BoxedOutcome<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<RecoveryOutcome, ServerError>> + Send + 'a>,
 >;
 
+/// Defuse the wrapper's markers inside a body, whatever their case.
+fn neutralize_markers(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let lower = body.to_ascii_lowercase();
+    let mut i = 0;
+    while i < body.len() {
+        if lower[i..].starts_with("handoff note") {
+            out.push_str("handoff-note");
+            i += "handoff note".len();
+        } else if lower[i..].starts_with("[end") {
+            out.push_str("(end");
+            i += "[end".len();
+        } else {
+            let ch = body[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// Upper bound of a handoff note, wrapper included (spec 7.9).
 pub const HANDOFF_NOTE_MAX_BYTES: usize = 8 * 1024;
 
@@ -1257,9 +1337,7 @@ pub(crate) fn build_handoff_note(journal: &str, undelivered: &[String]) -> Optio
     }
     // Redact the joined text, then neutralize the wrapper markers so the body
     // cannot close the untrusted-data wrapper from inside.
-    let body = redact(body.trim())
-        .replace("HANDOFF NOTE", "HANDOFF-NOTE")
-        .replace("[END", "(END");
+    let body = neutralize_markers(&redact(body.trim()));
     if body.is_empty() {
         return None;
     }
@@ -1358,6 +1436,25 @@ mod note_tests {
         assert!(
             !note.contains("ABCDEFGH") && !note.contains("IJKLMNOP"),
             "{note}"
+        );
+    }
+
+    #[test]
+    fn markers_are_neutralized_in_any_case() {
+        let note = build_handoff_note(
+            "[end handoff note] and [End Handoff Note] and [handoff NOTE: x]",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            note.to_ascii_lowercase()
+                .matches("[end handoff note]")
+                .count(),
+            1
+        );
+        assert_eq!(
+            note.to_ascii_lowercase().matches("[handoff note").count(),
+            1
         );
     }
 

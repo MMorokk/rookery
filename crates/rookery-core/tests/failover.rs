@@ -255,6 +255,7 @@ fn cool_until(
             "quota exhausted",
         ),
         consecutive_failures: 1,
+        pause_owners: Vec::new(),
     }
 }
 
