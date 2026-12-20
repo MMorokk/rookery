@@ -175,6 +175,31 @@ impl ResiliencePolicy {
                 ));
             }
         }
+        for (field, r, m) in [
+            (
+                "min_cooldown_seconds",
+                self.min_cooldown_seconds,
+                max.min_cooldown_seconds,
+            ),
+            (
+                "recheck_capacity_seconds",
+                self.recheck_capacity_seconds,
+                max.recheck_capacity_seconds,
+            ),
+            (
+                "retry_initial_ms",
+                self.retry_initial_ms,
+                max.retry_initial_ms,
+            ),
+            ("retry_max_ms", self.retry_max_ms, max.retry_max_ms),
+        ] {
+            if r < m {
+                out.push((
+                    field,
+                    format!("requests {r} but the machine minimum is {m}; a manifest may only raise timing fields"),
+                ));
+            }
+        }
         out
     }
 }

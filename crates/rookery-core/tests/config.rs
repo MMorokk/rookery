@@ -816,3 +816,77 @@ fn example_machine_pool_and_cap_comments_are_valid_when_enabled() {
     // And the shipped example carries no pool unless the operator opts in.
     assert!(machine().account_pools.is_empty());
 }
+
+#[test]
+fn manifest_timing_fields_only_less_aggressive() {
+    let machine_policy = ResiliencePolicy {
+        enabled: true,
+        resume_blocked_on_capacity: false,
+        ..Default::default()
+    };
+    let run = |req: ResiliencePolicy| {
+        let mut m = machine();
+        m.projects.get_mut(&id("demo")).unwrap().resilience = Some(machine_policy.clone());
+        let mut ws = workspace_with_presets();
+        ws.projects.get_mut(&id("demo")).unwrap().resilience = Some(req);
+        authorize(&ws, &m, &id("demo"), &id("feature"))
+    };
+    let base = machine_policy.clone();
+    type Edit = fn(&mut ResiliencePolicy, bool);
+    // (field, edit(req, loosen)): loosen=true moves toward more aggressive.
+    let cases: [(&str, Edit); 5] = [
+        ("min_cooldown_seconds", |p, l| {
+            p.min_cooldown_seconds = if l { 30 } else { 120 }
+        }),
+        ("recheck_capacity_seconds", |p, l| {
+            p.recheck_capacity_seconds = if l { 30 } else { 120 }
+        }),
+        ("retry_initial_ms", |p, l| {
+            p.retry_initial_ms = if l { 500 } else { 2000 }
+        }),
+        ("retry_max_ms", |p, l| {
+            p.retry_max_ms = if l { 10_000 } else { 60_000 }
+        }),
+        ("max_transient_retries", |p, l| {
+            p.max_transient_retries = if l { 3 } else { 1 }
+        }),
+    ];
+    for (field, edit) in cases {
+        let mut tight = base.clone();
+        edit(&mut tight, false);
+        let eff = run(tight.clone()).unwrap_or_else(|e| panic!("{field}: {e}"));
+        assert_eq!(eff.limits.resilience, Some(tight), "{field}");
+        let mut loose = base.clone();
+        edit(&mut loose, true);
+        let err = run(loose).unwrap_err();
+        assert_issue(
+            &err,
+            &format!("projects.demo.resilience.{field}"),
+            "requests",
+        );
+    }
+    // Equal values are fine.
+    assert!(run(base.clone()).is_ok());
+    // Cannot turn resume on when the machine has it off; can turn it off elsewhere.
+    let err = run(ResiliencePolicy {
+        resume_blocked_on_capacity: true,
+        ..base.clone()
+    })
+    .unwrap_err();
+    assert_issue(
+        &err,
+        "projects.demo.resilience.resume_blocked_on_capacity",
+        "machine policy has `false`",
+    );
+    // Cannot drop strict pins when the machine respects them.
+    let err = run(ResiliencePolicy {
+        respect_strict_pins: false,
+        ..base
+    })
+    .unwrap_err();
+    assert_issue(
+        &err,
+        "projects.demo.resilience.respect_strict_pins",
+        "machine policy has `true`",
+    );
+}
