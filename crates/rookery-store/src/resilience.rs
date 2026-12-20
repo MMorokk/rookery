@@ -88,7 +88,7 @@ impl SqliteStore {
     ) -> StoreResult<()> {
         self.write(async |db| {
             let mut rec: RecoveryRecord = get(db, "recovery", task).await?;
-            ensure(rec.generation == generation && &rec.state == from)?;
+            ensure(rec.generation == generation && &rec.state == from && from.can_advance_to(to))?;
             rec.state = to.clone();
             put(db, "recovery", task, rec.run, &rec, true).await
         })
@@ -238,5 +238,59 @@ impl SqliteStore {
             .into_iter()
             .filter(|e| matches!(e.state, EffectState::Dispatched | EffectState::Unknown))
             .collect())
+    }
+
+    pub(crate) async fn put_recovery_step_impl(
+        &self,
+        rec: &RecoveryRecord,
+        from: &RecoveryState,
+    ) -> StoreResult<()> {
+        self.write(async |db| {
+            let stored: RecoveryRecord = get(db, "recovery", rec.task).await?;
+            ensure(
+                stored.generation == rec.generation
+                    && stored.run == rec.run
+                    && &stored.state == from
+                    && from.can_advance_to(&rec.state),
+            )?;
+            put(db, "recovery", rec.task, rec.run, rec, true).await
+        })
+        .await
+    }
+
+    pub(crate) async fn attempt_for_impl(
+        &self,
+        task: TaskId,
+        generation: u64,
+    ) -> StoreResult<Option<AttemptRecord>> {
+        let mut guard = self.db.lock().await;
+        let db: &mut Db = &mut guard;
+        let row: Option<String> = sqlx::query_scalar(
+            "
+            SELECT data
+            FROM records
+            WHERE kind='attempt'
+            AND json_extract(data,'$.task')=?
+            AND json_extract(data,'$.generation')=?
+            ",
+        )
+        .bind(task.to_string())
+        .bind(i64::try_from(generation).map_err(|_| conflict())?)
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(backend)?;
+        row.map(decode).transpose()
+    }
+
+    pub(crate) async fn mark_attempt_launched_impl(&self, attempt: AttemptId) -> StoreResult<()> {
+        self.write(async |db| {
+            let mut rec: AttemptRecord = get(db, "attempt", attempt).await?;
+            if rec.launched {
+                return Ok(());
+            }
+            rec.launched = true;
+            put(db, "attempt", attempt, rec.task, &rec, true).await
+        })
+        .await
     }
 }

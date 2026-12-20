@@ -1465,6 +1465,26 @@ impl RuntimeRecordStore for SqliteStore {
     async fn list_unresolved_effects(&self, task: TaskId) -> StoreResult<Vec<EffectIntent>> {
         self.list_unresolved_effects_impl(task).await
     }
+    async fn put_recovery_step(
+        &self,
+        rec: &RecoveryRecord,
+        from: &RecoveryState,
+    ) -> StoreResult<()> {
+        self.put_recovery_step_impl(rec, from).await
+    }
+    async fn attempt_for(
+        &self,
+        task: TaskId,
+        generation: u64,
+    ) -> StoreResult<Option<AttemptRecord>> {
+        self.attempt_for_impl(task, generation).await
+    }
+    async fn mark_attempt_launched(
+        &self,
+        attempt: rookery_core::ids::AttemptId,
+    ) -> StoreResult<()> {
+        self.mark_attempt_launched_impl(attempt).await
+    }
     async fn upsert_workspace(&self, workspace: &Workspace) -> StoreResult<()> {
         self.write(async |db| {
             put(

@@ -1,0 +1,1044 @@
+//! Fenced recovery transaction (spec 7.2, 7.5, 7.6, 7.7).
+//!
+//! When a worker's route runs out (quota, API budget, rate limit, retired
+//! model) the driver moves the task through the persisted states
+//! `Draining → Checkpointed → Reserved → Restoring → Done`, or parks it in
+//! `Waiting` / `NeedsReview`. Every step is a CAS on the task generation
+//! issued by `begin_recovery`, so racing handlers and a restarted daemon
+//! never launch a second writer or debit twice.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rookery_core::config::EffectivePolicy;
+use rookery_core::domain::budget::ReservationState;
+use rookery_core::domain::catalog::ModelSelector;
+use rookery_core::domain::event::EventKind;
+use rookery_core::domain::message::MessageState;
+use rookery_core::domain::provider::{Actor, DataPolicy};
+use rookery_core::domain::run::{Run, RunState};
+use rookery_core::domain::task::{Task, TaskState, WaitReason};
+use rookery_core::domain::worker::WorkerState;
+use rookery_core::domain::StateMachine;
+use rookery_core::ids::{AttemptId, ReservationId, RouteId, TaskId, WorkerId};
+use rookery_core::redact::redact;
+use rookery_core::resilience::checkpoint::CheckpointManifest;
+use rookery_core::resilience::{
+    AttemptRecord, Confidence, FailoverDelta, IncidentReport, QuotaBucket, RecoveryRecord,
+    RecoveryState, RecoveryWait, ResetSource, SwitchTier,
+};
+use rookery_core::routing::{FailoverRequest, Requirements, Router as TaskRouter};
+use rookery_core::timestamp::Timestamp;
+use rookery_core::traits::adapter::{FailureClass, ShutdownMode};
+use rookery_core::traits::runtime::{ProcessLiveness, RuntimeErrorKind, RuntimeManager, Workspace};
+use rookery_core::traits::store::{
+    BudgetStore, MessageStore, PlanStore, RunStore, RuntimeRecordStore, StoreError, TaskStore,
+    WorkerStore,
+};
+
+use crate::error::ServerError;
+use crate::scheduler::{LaunchRecovery, Scheduler};
+
+/// Result of one pass of the recovery driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+    /// A replacement worker was launched.
+    Resumed {
+        /// Replacement route.
+        route: RouteId,
+        /// Switch tier.
+        tier: SwitchTier,
+        /// Replacement worker.
+        worker: WorkerId,
+    },
+    /// Parked until something changes.
+    Waiting {
+        /// When to look again, if known.
+        wake_at: Option<Timestamp>,
+        /// What it waits for.
+        reason: RecoveryWait,
+    },
+    /// Quarantined for an operator.
+    NeedsReview {
+        /// Why.
+        reason: String,
+    },
+    /// Finished without a replacement (task canceled or no longer live).
+    Abandoned,
+    /// Another handler owns this generation; nothing was done.
+    Superseded,
+    /// Stopped by the test halt seam after persisting a state.
+    Halted,
+}
+
+/// Failure classes the driver recovers from by failover (spec 7.1). Content
+/// refusals, ambiguous denials and authentication problems never fail over.
+pub fn is_recovery_class(class: FailureClass) -> bool {
+    matches!(
+        class,
+        FailureClass::QuotaExhausted
+            | FailureClass::ApiBudgetExhausted
+            | FailureClass::RateLimited
+            | FailureClass::ModelRetired
+    )
+}
+
+/// Model key of a route, matching quota bucket model names.
+pub(crate) fn model_key(model: &ModelSelector) -> &str {
+    match model {
+        ModelSelector::Provider { model_id } => model_id,
+        ModelSelector::Local { model_ref } => model_ref.as_str(),
+    }
+}
+
+/// Name of a recovery state for the halt seam and events.
+fn state_name(state: &RecoveryState) -> &'static str {
+    match state {
+        RecoveryState::Draining => "draining",
+        RecoveryState::Checkpointed => "checkpointed",
+        RecoveryState::Reserved => "reserved",
+        RecoveryState::Restoring => "restoring",
+        RecoveryState::Waiting { .. } => "waiting",
+        RecoveryState::NeedsReview { .. } => "needs_review",
+        RecoveryState::Done => "done",
+    }
+}
+
+/// Drives one task's recovery. Cheap to construct.
+pub struct Driver {
+    sched: Arc<Scheduler>,
+}
+
+impl Driver {
+    pub(crate) fn new(sched: Arc<Scheduler>) -> Self {
+        Self { sched }
+    }
+
+    /// Start recovering `task` after `incident`. `task.generation` must be the
+    /// generation the failed worker ran under: a stale incident (the task has
+    /// moved on) loses the `begin_recovery` CAS and returns `Superseded`.
+    pub async fn run(
+        &self,
+        task: &Task,
+        incident: IncidentReport,
+    ) -> Result<RecoveryOutcome, ServerError> {
+        let s = &self.sched;
+        if incident.class == FailureClass::ContentRefusal {
+            return Err(ServerError::conflict(
+                "a content refusal is never retried or failed over",
+            ));
+        }
+        let Some(from_route) = task.route.clone() else {
+            return Err(ServerError::conflict("task has no route to recover from"));
+        };
+        let rec = RecoveryRecord {
+            task: task.id,
+            run: task.run_id,
+            generation: 0,
+            state: RecoveryState::Draining,
+            incident,
+            from_route,
+            to_route: None,
+            tier: SwitchTier::Provider,
+            checkpoint: None,
+            updated_at: s.clock.now(),
+        };
+        self.begin(task, rec).await
+    }
+
+    /// [`Driver::run`] behind a boxed future. The scheduler's failure handler
+    /// calls this: a recovery launches a worker whose supervisor may recover
+    /// again, and the box breaks that type cycle.
+    pub(crate) fn run_boxed<'a>(
+        &'a self,
+        task: &'a Task,
+        incident: IncidentReport,
+    ) -> BoxedOutcome<'a> {
+        Box::pin(self.run(task, incident))
+    }
+
+    /// Route new work away from an unavailable route: the task never ran on
+    /// it, so there is nothing to drain or checkpoint.
+    pub(crate) async fn reroute_unstarted(
+        &self,
+        task: &Task,
+        route: RouteId,
+        incident: IncidentReport,
+    ) -> Result<RecoveryOutcome, ServerError> {
+        let rec = RecoveryRecord {
+            task: task.id,
+            run: task.run_id,
+            generation: 0,
+            state: RecoveryState::Checkpointed,
+            incident,
+            from_route: route,
+            to_route: None,
+            tier: SwitchTier::Provider,
+            checkpoint: None,
+            updated_at: self.sched.clock.now(),
+        };
+        self.begin(task, rec).await
+    }
+
+    async fn begin(
+        &self,
+        task: &Task,
+        rec: RecoveryRecord,
+    ) -> Result<RecoveryOutcome, ServerError> {
+        let s = &self.sched;
+        if !s.recovering.lock().await.insert(task.id) {
+            return Ok(RecoveryOutcome::Superseded);
+        }
+        let result = async {
+            match s.store.begin_recovery(&rec, task.generation).await {
+                Ok(()) => {}
+                Err(StoreError::Conflict(_)) => return Ok(RecoveryOutcome::Superseded),
+                Err(e) => return Err(e.into()),
+            }
+            let rec = s
+                .store
+                .get_recovery(task.id)
+                .await?
+                .ok_or_else(|| ServerError::internal("recovery record vanished"))?;
+            let run = s.store.get_run(rec.run).await?;
+            let res = s.resilience_for(&run).await?;
+            if rec.incident.bucket.is_some() {
+                let _ = s.health.record(&rec.incident, &res).await;
+            }
+            s.wake_notify.notify_one();
+            self.emit(
+                &rec,
+                format!(
+                    "recovery of task {} began after {:?} on route {} (generation {})",
+                    rec.task, rec.incident.class, rec.from_route, rec.generation
+                ),
+            )
+            .await;
+            self.drive(rec).await
+        }
+        .await;
+        s.recovering.lock().await.remove(&task.id);
+        result
+    }
+
+    /// Continue a persisted recovery from its recorded state (restart, wake
+    /// timer, run resume).
+    pub async fn resume(&self, task_id: TaskId) -> Result<RecoveryOutcome, ServerError> {
+        let s = &self.sched;
+        if s.halted.lock().await.contains(&task_id) {
+            return Ok(RecoveryOutcome::Halted);
+        }
+        if !s.recovering.lock().await.insert(task_id) {
+            return Ok(RecoveryOutcome::Superseded);
+        }
+        let result = async {
+            let Some(rec) = s.store.get_recovery(task_id).await? else {
+                return Ok(RecoveryOutcome::Superseded);
+            };
+            if rec.state.is_terminal() {
+                return Ok(RecoveryOutcome::Superseded);
+            }
+            self.drive(rec).await
+        }
+        .await;
+        s.recovering.lock().await.remove(&task_id);
+        result
+    }
+
+    /// Persist `next` as the following step of `rec` and apply the halt seam.
+    async fn step(
+        &self,
+        rec: &mut RecoveryRecord,
+        next: RecoveryRecord,
+    ) -> Result<Option<RecoveryOutcome>, ServerError> {
+        let s = &self.sched;
+        let mut next = next;
+        next.updated_at = s.clock.now();
+        match s.store.put_recovery_step(&next, &rec.state).await {
+            Ok(()) => {}
+            Err(StoreError::Conflict(_)) => return Ok(Some(RecoveryOutcome::Superseded)),
+            Err(e) => return Err(e.into()),
+        }
+        *rec = next;
+        let halt = s.recovery_halt.lock().await.clone();
+        if halt.as_deref() == Some(state_name(&rec.state)) {
+            s.halted.lock().await.insert(rec.task);
+            return Ok(Some(RecoveryOutcome::Halted));
+        }
+        Ok(None)
+    }
+
+    async fn drive(&self, mut rec: RecoveryRecord) -> Result<RecoveryOutcome, ServerError> {
+        let s = &self.sched;
+        if s.recovery_halt.lock().await.as_deref() == Some(state_name(&rec.state))
+            && rec.state == RecoveryState::Draining
+        {
+            s.halted.lock().await.insert(rec.task);
+            return Ok(RecoveryOutcome::Halted);
+        }
+        loop {
+            let outcome = match rec.state.clone() {
+                RecoveryState::Draining => self.drain_and_checkpoint(&mut rec).await?,
+                RecoveryState::Checkpointed | RecoveryState::Waiting { .. } => {
+                    self.reserve(&mut rec).await?
+                }
+                RecoveryState::Reserved => {
+                    let mut next = rec.clone();
+                    next.state = RecoveryState::Restoring;
+                    self.step(&mut rec, next).await?
+                }
+                RecoveryState::Restoring => Some(self.restore(&mut rec).await?),
+                RecoveryState::NeedsReview { reason } => {
+                    Some(RecoveryOutcome::NeedsReview { reason })
+                }
+                RecoveryState::Done => Some(RecoveryOutcome::Abandoned),
+            };
+            if let Some(outcome) = outcome {
+                return Ok(outcome);
+            }
+        }
+    }
+
+    async fn emit(&self, rec: &RecoveryRecord, message: String) {
+        let _ = self
+            .sched
+            .events
+            .emit(
+                Some(rec.run),
+                Actor::Daemon,
+                EventKind::Diagnostic {
+                    level: "warn".into(),
+                    message: redact(&message).into_owned(),
+                },
+            )
+            .await;
+    }
+
+    /// Move the task to `state` only while it still belongs to `generation`.
+    async fn fenced_task_state(
+        &self,
+        task: TaskId,
+        generation: u64,
+        to: TaskState,
+        reason: &str,
+    ) -> Result<Task, ServerError> {
+        let s = &self.sched;
+        let t = s.store.get_task(task).await?;
+        if t.generation != generation {
+            return Err(ServerError::conflict("task generation moved on"));
+        }
+        if t.state == to || t.state.is_terminal() {
+            return Ok(t);
+        }
+        let from = t.state;
+        let updated = s
+            .store
+            .transition_task(task, from, to, s.clock.now())
+            .await?;
+        let _ = s
+            .events
+            .emit(
+                Some(t.run_id),
+                Actor::Daemon,
+                EventKind::TaskStateChanged {
+                    task_id: task,
+                    from,
+                    to,
+                    reason: Some(redact(reason).into_owned()),
+                },
+            )
+            .await;
+        Ok(updated)
+    }
+
+    async fn quarantine(
+        &self,
+        rec: &mut RecoveryRecord,
+        reason: String,
+    ) -> Result<RecoveryOutcome, ServerError> {
+        let reason = redact(&reason).into_owned();
+        let mut next = rec.clone();
+        next.state = RecoveryState::NeedsReview {
+            reason: reason.clone(),
+        };
+        if let Some(o) = self.step(rec, next).await? {
+            if o != RecoveryOutcome::Halted {
+                return Ok(o);
+            }
+        }
+        let _ = self
+            .fenced_task_state(
+                rec.task,
+                rec.generation,
+                TaskState::Waiting(WaitReason::Clarification),
+                &format!("recovery needs operator review: {reason}"),
+            )
+            .await;
+        self.emit(
+            rec,
+            format!("task {} recovery needs review: {reason}", rec.task),
+        )
+        .await;
+        Ok(RecoveryOutcome::NeedsReview { reason })
+    }
+
+    /// Draining → Checkpointed: stop and verify the old writer, then capture
+    /// the checkpoint manifest.
+    async fn drain_and_checkpoint(
+        &self,
+        rec: &mut RecoveryRecord,
+    ) -> Result<Option<RecoveryOutcome>, ServerError> {
+        let s = &self.sched;
+        let task = s.store.get_task(rec.task).await?;
+        if task.generation != rec.generation {
+            return Ok(Some(RecoveryOutcome::Superseded));
+        }
+        let _ = self
+            .fenced_task_state(
+                rec.task,
+                rec.generation,
+                TaskState::Waiting(WaitReason::Quota),
+                &format!(
+                    "{:?} on route {}: draining for recovery",
+                    rec.incident.class, rec.from_route
+                ),
+            )
+            .await;
+
+        let workspace = match self.drain(&task).await {
+            Ok(ws) => ws,
+            Err(reason) => return self.quarantine(rec, reason).await.map(Some),
+        };
+
+        let mut checkpoint = None;
+        if let Some(ws) = workspace {
+            match s
+                .runtime
+                .capture_checkpoint(&ws, rec.task, rec.generation)
+                .await
+            {
+                Ok(mut manifest) => {
+                    self.fill_manifest(&mut manifest, &task).await;
+                    let digest = manifest.digest();
+                    if let Err(e) = s.save_manifest(rec.run, &manifest, &digest).await {
+                        remove_capture(&manifest).await;
+                        return self
+                            .quarantine(rec, format!("checkpoint could not be persisted: {e}"))
+                            .await
+                            .map(Some);
+                    }
+                    checkpoint = Some(digest);
+                }
+                Err(e) if e.kind == RuntimeErrorKind::Dirty => {
+                    return self
+                        .quarantine(
+                            rec,
+                            "workspace quarantined: secret-shaped content or an unrepresentable state; checkpoint refused"
+                                .into(),
+                        )
+                        .await
+                        .map(Some);
+                }
+                Err(e) => {
+                    return self
+                        .quarantine(
+                            rec,
+                            format!("workspace quarantined: checkpoint unverifiable ({e})"),
+                        )
+                        .await
+                        .map(Some);
+                }
+            }
+        }
+        let mut next = rec.clone();
+        next.state = RecoveryState::Checkpointed;
+        next.checkpoint = checkpoint;
+        self.step(rec, next).await
+    }
+
+    /// Stop the old worker and verify through the runtime that its process
+    /// tree is gone. Returns its workspace when one exists.
+    async fn drain(&self, task: &Task) -> Result<Option<Workspace>, String> {
+        let s = &self.sched;
+        let Some(worker_id) = task.assigned_worker else {
+            return Ok(None);
+        };
+        let live = s.live_workers.lock().await.remove(&worker_id);
+        let now = s.clock.now();
+        let workspace = if let Some(live) = live {
+            let _ = live
+                .control
+                .shutdown(ShutdownMode::Graceful {
+                    timeout: Duration::from_millis(500),
+                })
+                .await;
+            if let Some(h) = live.broker_task {
+                h.abort();
+            }
+            s.auth.revoke_worker(worker_id).await;
+            let _ = s
+                .runtime
+                .terminate_tree(live.runtime_process, Duration::from_secs(1))
+                .await;
+            match s.runtime.reconcile(&live.identity).await {
+                Ok(ProcessLiveness::Gone) => {}
+                other => {
+                    return Err(format!(
+                        "old writer of worker {worker_id} could not be confirmed stopped ({other:?})"
+                    ));
+                }
+            }
+            let _ = s.store.mark_process_exited(live.process_record_id).await;
+            s.release_reservations(&live.reservations).await;
+            Some(live.workspace)
+        } else {
+            s.auth.revoke_worker(worker_id).await;
+            // After a restart or once the process exited: a process record
+            // still marked running must be confirmed gone.
+            let running = s
+                .store
+                .list_running_processes()
+                .await
+                .map_err(|e| e.to_string())?;
+            for p in running.into_iter().filter(|p| p.worker_id == worker_id) {
+                match s.runtime.reconcile(&p.identity).await {
+                    Ok(ProcessLiveness::Gone) => {
+                        let _ = s.store.mark_process_exited(p.id).await;
+                    }
+                    other => {
+                        return Err(format!(
+                            "old writer of worker {worker_id} could not be confirmed stopped ({other:?})"
+                        ));
+                    }
+                }
+            }
+            let worker = s.store.get_worker(worker_id).await.ok();
+            match worker.and_then(|w| w.workspace) {
+                Some(id) => Some(s.store.get_workspace(id).await.map_err(|e| e.to_string())?),
+                None => None,
+            }
+        };
+        s.mark_worker_terminal(worker_id, WorkerState::Failed, now)
+            .await;
+        Ok(workspace)
+    }
+
+    /// Plan and scope revisions, message cursor and open questions belong to
+    /// the digested manifest, so they are filled before `digest()`.
+    async fn fill_manifest(&self, m: &mut CheckpointManifest, task: &Task) {
+        let s = &self.sched;
+        let Ok(run) = s.store.get_run(task.run_id).await else {
+            return;
+        };
+        if let Some(plan_id) = run.plan_id {
+            if let Ok(plan) = s.store.get_plan(plan_id).await {
+                m.plan_revision = Some(plan.current_revision.0);
+            }
+            if let Ok(questions) = s.store.list_questions(plan_id, true).await {
+                m.pending_questions = questions
+                    .into_iter()
+                    .map(|q| redact(&q.question).into_owned())
+                    .collect();
+            }
+        }
+        m.scope_revision = run.scope.as_ref().map(|r| r.revision.0);
+        if let Some(worker) = task.assigned_worker {
+            if let Ok(messages) = s.store.list_messages(task.run_id, 10_000).await {
+                m.message_cursor = messages
+                    .iter()
+                    .filter(|msg| msg.recipient == worker && msg.state == MessageState::Acked)
+                    .map(|msg| msg.sequence)
+                    .max();
+            }
+        }
+    }
+
+    /// Checkpointed / Waiting → Reserved (or Waiting / NeedsReview / Done).
+    async fn reserve(
+        &self,
+        rec: &mut RecoveryRecord,
+    ) -> Result<Option<RecoveryOutcome>, ServerError> {
+        let s = &self.sched;
+        let task = s.store.get_task(rec.task).await?;
+        let run = s.store.get_run(rec.run).await?;
+        // Cancellation and scope revocation outrank timers.
+        if task.state.is_terminal() || run.state.is_terminal() {
+            return self.abandon(rec).await.map(Some);
+        }
+        if task.generation != rec.generation {
+            return Ok(Some(RecoveryOutcome::Superseded));
+        }
+        if run.state != RunState::Running {
+            return Ok(Some(RecoveryOutcome::Waiting {
+                wake_at: None,
+                reason: RecoveryWait::OperatorPause,
+            }));
+        }
+        let policy = s.effective_policy_for_run(&run).await?;
+        let res = policy.limits.resilience.clone().unwrap_or_default();
+        let now = s.clock.now();
+        let deadline = run_deadline(&run, &policy);
+        if now >= deadline {
+            return self
+                .wait(rec, None, RecoveryWait::Deadline, "run deadline passed")
+                .await;
+        }
+        // No handoff while an effect's outcome is unknown (spec 7.5).
+        let unresolved = s.store.list_unresolved_effects(rec.task).await?;
+        if !unresolved.is_empty() {
+            return self
+                .quarantine(
+                    rec,
+                    format!(
+                        "{} effect(s) with unknown outcome must be reconciled before handoff",
+                        unresolved.len()
+                    ),
+                )
+                .await
+                .map(Some);
+        }
+
+        let counters = s.store.failover_counters(rec.run).await?;
+        let retries = counters.retries.get(&rec.task).copied().unwrap_or(0);
+        let rate_limited = rec.incident.class == FailureClass::RateLimited;
+        let from_available = s.route_available(&rec.from_route).await;
+
+        let (role_name, _) = s
+            .default_role(&policy)
+            .ok_or_else(|| ServerError::invalid_config("no authorized role"))?;
+        let snapshot = s.routing_snapshot(rec.run).await?;
+        let cfg = s.config.read().await;
+        let router = TaskRouter::new(&cfg.machine, &policy, &snapshot, now);
+        let reqs = Requirements {
+            local_only: policy.limits.data_policy == DataPolicy::LocalOnly,
+            input: 1024,
+            output: 512,
+            ..Default::default()
+        };
+        let ceiling = router.ceiling();
+        let mut routable = task.clone();
+        routable.state = TaskState::Queued;
+
+        // Prefer the original route once it is healthy again (spec 7.6); a
+        // rate limit retries the same route within the transient budget.
+        let same_route = from_available && (!rate_limited || retries < res.max_transient_retries);
+        let choice = if same_route {
+            let only = Requirements {
+                candidates: Some(BTreeSet::from([rec.from_route.clone()])),
+                ..reqs.clone()
+            };
+            let proposal = router.select(&routable, &role_name, &only);
+            proposal.decision.selected.clone().map(|route| {
+                (
+                    route,
+                    SwitchTier::SameRoute,
+                    proposal.requests,
+                    proposal.decision,
+                )
+            })
+        } else if rate_limited && retries < res.max_transient_retries {
+            // Back off on the same route rather than switching for a short
+            // throttle.
+            None
+        } else {
+            let tried = BTreeSet::from([rec.from_route.clone()]);
+            let cooldowns = s.health.cooldowns();
+            let usage = s.health.usage();
+            let decision = router.select_failover(&FailoverRequest {
+                task: &routable,
+                role: &role_name,
+                requirements: reqs.clone(),
+                previous: &rec.from_route,
+                previous_quality: None,
+                tried: &tried,
+                cooldowns: &cooldowns,
+                pools: &cfg.machine.account_pools,
+                policy: &res,
+                usage: &usage,
+            });
+            let explanation = decision.explanation.clone();
+            let _ = s.store.record_route_decision(&explanation).await;
+            match decision.selected.clone() {
+                Some(route) => Some((route, decision.tier, decision.requests, explanation)),
+                None => {
+                    self.emit(
+                        rec,
+                        format!(
+                            "task {} has no qualified replacement: {}",
+                            rec.task, explanation.reason
+                        ),
+                    )
+                    .await;
+                    None
+                }
+            }
+        };
+        drop(cfg);
+
+        let Some((route, tier, holds, decision)) = choice else {
+            let wake = s
+                .health
+                .next_wake()
+                .unwrap_or_else(|| now.add(Duration::from_secs(res.recheck_capacity_seconds)));
+            if wake >= deadline {
+                return self
+                    .wait(
+                        rec,
+                        None,
+                        RecoveryWait::Deadline,
+                        "capacity returns only after the run deadline",
+                    )
+                    .await;
+            }
+            let wake_at = res.resume_blocked_on_capacity.then_some(wake);
+            return self
+                .wait(
+                    rec,
+                    wake_at,
+                    RecoveryWait::Capacity,
+                    "no route has capacity",
+                )
+                .await;
+        };
+
+        let failover = tier != SwitchTier::SameRoute && task.attempts > 0;
+        if failover {
+            let per_task = counters.per_task.get(&rec.task).copied().unwrap_or(0);
+            if per_task >= res.max_failovers_per_task
+                || counters.per_run >= res.max_failovers_per_run
+            {
+                return self
+                    .quarantine(
+                        rec,
+                        format!(
+                            "failover cap reached (task {per_task}/{}, run {}/{}); options: wait for capacity on {} and `rookery recovery resume`, authorize another route or a downgrade, or cancel the task",
+                            res.max_failovers_per_task,
+                            counters.per_run,
+                            res.max_failovers_per_run,
+                            rec.from_route
+                        ),
+                    )
+                    .await
+                    .map(Some);
+            }
+        }
+        let attempt = AttemptRecord {
+            attempt: AttemptId::new(),
+            task: rec.task,
+            generation: rec.generation,
+            route: route.clone(),
+            intent_committed_at: now,
+            launched: false,
+        };
+        let delta = FailoverDelta {
+            task: rec.task,
+            failover,
+            retry: tier == SwitchTier::SameRoute && rate_limited,
+        };
+        let stored = match s
+            .store
+            .commit_dispatch_intent(&attempt, &holds, &ceiling, delta)
+            .await
+        {
+            Ok(stored) => stored,
+            Err(StoreError::CapacityExceeded(msg)) => {
+                // A slot frees when a worker finishes; that notifies the timer.
+                let wake = now.add(Duration::from_secs(res.recheck_capacity_seconds));
+                return self
+                    .wait(rec, Some(wake), RecoveryWait::Capacity, &msg)
+                    .await;
+            }
+            Err(StoreError::Conflict(_)) => return Ok(Some(RecoveryOutcome::Superseded)),
+            Err(e) => return Err(e.into()),
+        };
+        // A replayed intent (after a crash between commit and the state
+        // write) carries the original route; adopt it.
+        let route = stored.route.clone();
+        let _ = s.store.record_route_decision(&decision).await;
+        let mut next = rec.clone();
+        next.state = RecoveryState::Reserved;
+        next.to_route = Some(route.clone());
+        next.tier = tier;
+        let outcome = self.step(rec, next).await?;
+        let _ = s
+            .events
+            .emit(
+                Some(rec.run),
+                Actor::Daemon,
+                EventKind::RouteSelected {
+                    task_id: rec.task,
+                    route: route.clone(),
+                    reason: redact(&format!(
+                        "recovery {tier:?} from {}: {}",
+                        rec.from_route, decision.reason
+                    ))
+                    .into_owned(),
+                },
+            )
+            .await;
+        Ok(outcome)
+    }
+
+    async fn wait(
+        &self,
+        rec: &mut RecoveryRecord,
+        wake_at: Option<Timestamp>,
+        reason: RecoveryWait,
+        why: &str,
+    ) -> Result<Option<RecoveryOutcome>, ServerError> {
+        let s = &self.sched;
+        let state = RecoveryState::Waiting { wake_at, reason };
+        if rec.state != state {
+            let mut next = rec.clone();
+            next.state = state;
+            if let Some(o) = self.step(rec, next).await? {
+                if o != RecoveryOutcome::Halted {
+                    return Ok(Some(o));
+                }
+            }
+            let _ = self
+                .fenced_task_state(
+                    rec.task,
+                    rec.generation,
+                    TaskState::Waiting(WaitReason::Quota),
+                    &format!("recovery waiting ({reason:?}): {why}"),
+                )
+                .await;
+            self.emit(
+                rec,
+                format!(
+                    "task {} waits for {reason:?}{}: {why}",
+                    rec.task,
+                    wake_at.map_or(String::new(), |t| format!(" until {}", t.to_rfc3339()))
+                ),
+            )
+            .await;
+        }
+        s.wake_notify.notify_one();
+        Ok(Some(RecoveryOutcome::Waiting { wake_at, reason }))
+    }
+
+    async fn abandon(&self, rec: &mut RecoveryRecord) -> Result<RecoveryOutcome, ServerError> {
+        let s = &self.sched;
+        let mut next = rec.clone();
+        next.state = RecoveryState::Done;
+        let outcome = self.step(rec, next).await?;
+        if let Ok(holds) = s
+            .store
+            .list_reservations(rec.run, Some(ReservationState::Held))
+            .await
+        {
+            let ids: Vec<ReservationId> = holds
+                .into_iter()
+                .filter(|r| r.task_id == Some(rec.task) && r.route == rec.to_route)
+                .map(|r| r.id)
+                .collect();
+            s.release_reservations(&ids).await;
+        }
+        s.discard_checkpoint(rec).await;
+        Ok(match outcome {
+            Some(RecoveryOutcome::Superseded) => RecoveryOutcome::Superseded,
+            _ => RecoveryOutcome::Abandoned,
+        })
+    }
+
+    /// Reserved/Restoring → Done: verify the manifest, launch the replacement
+    /// with the persisted attempt and restore the checkpoint into it.
+    async fn restore(&self, rec: &mut RecoveryRecord) -> Result<RecoveryOutcome, ServerError> {
+        let s = &self.sched;
+        let Some(to_route) = rec.to_route.clone() else {
+            return self
+                .quarantine(rec, "reserved recovery has no route".into())
+                .await;
+        };
+        let Some(attempt) = s.store.attempt_for(rec.task, rec.generation).await? else {
+            return self
+                .quarantine(rec, "reserved recovery has no dispatch intent".into())
+                .await;
+        };
+        if attempt.launched {
+            return self
+                .quarantine(
+                    rec,
+                    format!(
+                        "attempt {} was already launched; reconcile its worker before another launch",
+                        attempt.attempt
+                    ),
+                )
+                .await;
+        }
+        let run = s.store.get_run(rec.run).await?;
+        let task = s.store.get_task(rec.task).await?;
+        if task.state.is_terminal() || run.state.is_terminal() {
+            return self.abandon(rec).await;
+        }
+        if task.generation != rec.generation {
+            return Ok(RecoveryOutcome::Superseded);
+        }
+        if run.state != RunState::Running {
+            // Resumed when the operator resumes the run.
+            return Ok(RecoveryOutcome::Waiting {
+                wake_at: None,
+                reason: RecoveryWait::OperatorPause,
+            });
+        }
+        let manifest = match &rec.checkpoint {
+            None => None,
+            Some(digest) => match s.load_manifest(rec.run, digest).await {
+                // restore_checkpoint does not check the digest: do it here.
+                Ok(m) if m.digest() == *digest && m.task == rec.task => Some(m),
+                Ok(_) => {
+                    return self
+                        .quarantine(rec, "checkpoint manifest digest mismatch".into())
+                        .await;
+                }
+                Err(e) => {
+                    return self
+                        .quarantine(rec, format!("checkpoint manifest unreadable: {e}"))
+                        .await;
+                }
+            },
+        };
+        let policy = s.effective_policy_for_run(&run).await?;
+        let (role, role_kind) = s
+            .default_role(&policy)
+            .ok_or_else(|| ServerError::invalid_config("no authorized role"))?;
+        let entry = s.route_entry(&policy, rec.run, &to_route).await?;
+        let holds: Vec<ReservationId> = s
+            .store
+            .list_reservations(rec.run, Some(ReservationState::Held))
+            .await?
+            .into_iter()
+            .filter(|r| r.task_id == Some(rec.task) && r.route.as_ref() == Some(&to_route))
+            .map(|r| r.id)
+            .collect();
+
+        // Assign under the fence.
+        let mut assigned = task.clone();
+        let from = assigned.state;
+        assigned.state = TaskState::Assigned;
+        assigned.route = Some(to_route.clone());
+        assigned.assigned_worker = None;
+        assigned.attempts = assigned.attempts.saturating_add(1);
+        assigned.updated_at = s.clock.now();
+        if let Err(e) = s.store.update_task(&assigned, from).await {
+            return match e {
+                StoreError::Conflict(_) => Ok(RecoveryOutcome::Superseded),
+                e => Err(e.into()),
+            };
+        }
+        let launch = LaunchRecovery {
+            attempt: attempt.attempt,
+            generation: rec.generation,
+            digest: rec.checkpoint.clone(),
+            manifest,
+        };
+        // Boxed: a launch spawns a supervisor that may itself recover.
+        let launching: LaunchFuture<'_> = Box::pin(s.launch_worker_for_task_with_id(
+            &run,
+            &policy,
+            assigned,
+            role,
+            role_kind,
+            entry,
+            holds.clone(),
+            None,
+            Some(launch),
+        ));
+        match launching.await {
+            Ok(worker) => {
+                let _ = s.store.mark_attempt_launched(attempt.attempt).await;
+                let tier = rec.tier;
+                let mut next = rec.clone();
+                next.state = RecoveryState::Done;
+                let _ = self.step(rec, next).await?;
+                s.discard_checkpoint(rec).await;
+                self.emit(
+                    rec,
+                    format!(
+                        "task {} recovered: {tier:?} switch from {} to {to_route}, worker {worker}, generation {}",
+                        rec.task, rec.from_route, rec.generation
+                    ),
+                )
+                .await;
+                Ok(RecoveryOutcome::Resumed {
+                    route: to_route,
+                    tier,
+                    worker,
+                })
+            }
+            Err(e) => {
+                s.release_reservations(&holds).await;
+                let _ = s
+                    .store
+                    .transition_task(
+                        rec.task,
+                        TaskState::Assigned,
+                        TaskState::Waiting(WaitReason::Quota),
+                        s.clock.now(),
+                    )
+                    .await;
+                self.quarantine(
+                    rec,
+                    format!("replacement launch on {to_route} failed: {}", e.message),
+                )
+                .await
+            }
+        }
+    }
+}
+
+/// The run's deadline: its start plus the effective `max_minutes`. Recovery
+/// never extends it (spec 7.6).
+pub(crate) fn run_deadline(run: &Run, policy: &EffectivePolicy) -> Timestamp {
+    run.created_at.add(Duration::from_secs(
+        u64::from(policy.limits.max_minutes).saturating_mul(60),
+    ))
+}
+
+/// Remove a capture directory (the parent of its artifacts).
+pub(crate) async fn remove_capture(m: &CheckpointManifest) {
+    if let Some(dir) = m.staged_patch.path.parent() {
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+}
+
+/// An incident for a failure that arrived without one (ruling R9: Codex
+/// handshake errors): the bucket comes from the route's binding.
+pub(crate) fn synthesized_incident(
+    class: FailureClass,
+    bucket: QuotaBucket,
+    now: Timestamp,
+    message: &str,
+) -> IncidentReport {
+    IncidentReport::new(
+        class,
+        Some(bucket),
+        now,
+        None,
+        ResetSource::Unknown,
+        Confidence::Heuristic,
+        format!("{class:?} without a typed incident: {message}"),
+    )
+}
+
+/// Manifest path for a run and digest under the checkpoint root.
+pub(crate) fn manifest_path(
+    root: &std::path::Path,
+    run: rookery_core::ids::RunId,
+    digest: &str,
+) -> PathBuf {
+    let name = digest.trim_start_matches("sha256:");
+    root.join(run.to_string())
+        .join("manifests")
+        .join(format!("{name}.json"))
+}
+
+type LaunchFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<WorkerId, ServerError>> + Send + 'a>>;
+
+type BoxedOutcome<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<RecoveryOutcome, ServerError>> + Send + 'a>,
+>;

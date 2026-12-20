@@ -526,3 +526,92 @@ async fn stale_task_copy_update_conflicts_after_begin_recovery() {
     ));
     assert_eq!(db.get_task(t.id).await.unwrap().generation, 1);
 }
+
+#[tokio::test]
+async fn advance_recovery_rejects_illegal_transitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let t = task(RunId::new());
+    db.insert_tasks(std::slice::from_ref(&t)).await.unwrap();
+    db.begin_recovery(&recovery(&t), 0).await.unwrap();
+    // Draining cannot skip the checkpoint.
+    assert!(matches!(
+        db.advance_recovery(t.id, 1, &RecoveryState::Draining, &RecoveryState::Reserved)
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+    db.advance_recovery(t.id, 1, &RecoveryState::Draining, &RecoveryState::Done)
+        .await
+        .unwrap();
+    // Done is terminal.
+    assert!(matches!(
+        db.advance_recovery(t.id, 1, &RecoveryState::Done, &RecoveryState::Draining)
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn put_recovery_step_is_a_validated_cas_that_rewrites_the_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let t = task(RunId::new());
+    db.insert_tasks(std::slice::from_ref(&t)).await.unwrap();
+    db.begin_recovery(&recovery(&t), 0).await.unwrap();
+    let mut next = db.get_recovery(t.id).await.unwrap().unwrap();
+    next.state = RecoveryState::Checkpointed;
+    next.checkpoint = Some("sha256:abc".into());
+    next.updated_at = at(77);
+    // Stale generation and wrong `from` are refused.
+    let mut stale = next.clone();
+    stale.generation = 0;
+    assert!(matches!(
+        db.put_recovery_step(&stale, &RecoveryState::Draining).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        db.put_recovery_step(&next, &RecoveryState::Reserved).await,
+        Err(StoreError::Conflict(_))
+    ));
+    db.put_recovery_step(&next, &RecoveryState::Draining)
+        .await
+        .unwrap();
+    assert_eq!(db.get_recovery(t.id).await.unwrap().unwrap(), next);
+    // Illegal transitions are refused even with the right `from`.
+    let mut skip = next.clone();
+    skip.state = RecoveryState::Restoring;
+    assert!(matches!(
+        db.put_recovery_step(&skip, &RecoveryState::Checkpointed)
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn attempts_are_found_by_generation_and_marked_launched() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let run = RunId::new();
+    let t = task(run);
+    db.insert_tasks(std::slice::from_ref(&t)).await.unwrap();
+    db.begin_recovery(&recovery(&t), 0).await.unwrap();
+    assert_eq!(db.attempt_for(t.id, 1).await.unwrap(), None);
+    let a = attempt(&t, 1);
+    let delta = FailoverDelta {
+        task: t.id,
+        failover: true,
+        retry: false,
+    };
+    db.commit_dispatch_intent(&a, &[], &limits(), delta)
+        .await
+        .unwrap();
+    assert_eq!(db.attempt_for(t.id, 1).await.unwrap(), Some(a.clone()));
+    db.mark_attempt_launched(a.attempt).await.unwrap();
+    db.mark_attempt_launched(a.attempt).await.unwrap();
+    let stored = db.attempt_for(t.id, 1).await.unwrap().unwrap();
+    assert!(stored.launched);
+    assert!(matches!(
+        db.mark_attempt_launched(AttemptId::new()).await,
+        Err(StoreError::NotFound { .. })
+    ));
+}

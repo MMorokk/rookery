@@ -1,0 +1,1419 @@
+//! Resilience end-to-end tests (spec 7, plan Task 7): the scheduler's fenced
+//! recovery transaction, failover routing, capacity wake timers, operator
+//! caps and restart recovery, driven through the real daemon, SQLite store,
+//! Git runtime and native adapters with deterministic fake drivers. Each
+//! route gets its own fake executable whose behaviour comes from a `mode`
+//! file next to it, so one test can make one account fail and another work.
+//! Two accounts of one provider and real quota exhaustion are live gates
+//! (unverified here): the fakes speak the documented protocol shapes.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{routing::get, Json, Router};
+use rookery_core::{
+    api::operator::StopMode,
+    config::{
+        AccountPool, InferenceBackend, LocalFallback, LocalModelConfig, MachineConfig,
+        ProfileBinding, ProjectPolicy, ResiliencePolicy, RoleRouting, RoleSpec, RouteConfig,
+        RoutingStrategy, RuntimeConfig, RuntimeKind, TeamPreset, TeamRouting, UsageCap,
+        WorkspaceManifest, SCHEMA_VERSION,
+    },
+    domain::{
+        catalog::MeasuredQuality,
+        event::EventKind,
+        plan::PlanReviewMode,
+        profile::VerificationStatus,
+        provider::{
+            BillingMode, ComplexityBand, DataPolicy, HarnessKind, ModelCapability, ProviderKind,
+            QualityTier, RiskLevel,
+        },
+        run::{Run, RunMode, RunState},
+        task::{Task, TaskState, WaitReason},
+        worker::{RoleKind, Worker},
+        StateMachine,
+    },
+    ids::{
+        AccountRef, AttemptId, CommitSha, LocalModelRef, PoolName, ProfileName, ProjectId,
+        RoleName, RouteId, RunId, RuntimeLabel, TaskId, TeamName,
+    },
+    resilience::{
+        BucketScope, Confidence, EffectIntent, EffectKind, EffectState, IncidentReport,
+        QuotaBucket, RecoveryRecord, RecoveryState, RecoveryWait, ResetSource, SwitchTier,
+    },
+    routing::{binding_digest, Status as RouteStatus},
+    timestamp::Timestamp,
+    traits::{
+        adapter::FailureClass,
+        store::{BudgetStore, EventStore, RunStore, RuntimeRecordStore, TaskStore, WorkerStore},
+        Clock, ManualClock,
+    },
+};
+use rookery_server::{recovery::RecoveryOutcome, DaemonOptions, DaemonState};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+
+// ---- fixtures ---------------------------------------------------------------
+
+fn init_repo(dir: &Path) -> (PathBuf, CommitSha) {
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["config", "user.name", "Rookery Test"]);
+    std::fs::write(
+        repo.join("money.py"),
+        "def format_cents(v):\n    return ''\n",
+    )
+    .unwrap();
+    git(&["add", "money.py"]);
+    git(&["commit", "-m", "initial"]);
+    let sha = git(&["rev-parse", "HEAD"]).trim().to_owned();
+    (repo, CommitSha::new(sha).unwrap())
+}
+
+/// A protocol-equivalent fake harness. Its behaviour is read from `mode` in
+/// its own directory on every process start:
+/// `ok`, `hold`, `quota`, `quota-typed:<secs>`, `ratelimit:<secs>`,
+/// `refusal`, `ambiguous`, `usage:<fraction>`, `quota-if:<marker>` and
+/// `fail-once:<mode>` (the first process start only).
+fn install_fake(dir: &Path, harness: &str, mode: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let py = std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|p| p.join("python3"))
+                .find(|p| p.is_file())
+        })
+        .expect("python3 must exist in nix-shell");
+    let script = format!(
+        r#"#!{py}
+import json, sys
+from pathlib import Path
+exe = Path(sys.argv[0])
+here = exe.parent
+h = exe.stem
+versions = {{"claude-code": "2.1.337", "codex": "0.174.0", "qwen-code": "0.28.7"}}
+if len(sys.argv) > 1 and sys.argv[1] == "--version":
+    print(f"{{h}} {{versions[h]}}", flush=True)
+    sys.exit(0)
+counter = here / "count"
+n = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(n + 1))
+mode = (here / "mode").read_text().strip()
+if mode.startswith("fail-once:"):
+    mode = mode[len("fail-once:"):] if n == 0 else "ok"
+def out(v):
+    print(json.dumps(v), flush=True)
+def error_payload(m):
+    if m == "quota":
+        return {{"message": "quota exhausted"}}
+    if m.startswith("quota-typed:"):
+        return {{"type": "insufficient_quota", "code": "insufficient_quota", "message": "plan limit reached", "retry_after": int(m.split(":")[1])}}
+    if m.startswith("ratelimit:"):
+        return {{"type": "rate_limit_error", "status": 429, "message": "rate limited", "retry_after": int(m.split(":")[1])}}
+    if m == "refusal":
+        return {{"type": "invalid_request_error", "code": "content_filter"}}
+    if m == "ambiguous":
+        return {{"message": "request denied"}}
+    return None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        v = json.loads(raw)
+    except Exception:
+        v = {{}}
+    if h == "codex":
+        rid = v.get("id")
+        method = v.get("method")
+        if method == "initialize":
+            out({{"id": rid, "result": {{"userAgent": "fixture"}}}})
+            continue
+        if method == "initialized":
+            continue
+        if method in ("thread/start", "thread/resume"):
+            p = v.get("params", {{}})
+            out({{"id": rid, "result": {{"thread": {{"id": "fixture"}}, "cwd": p.get("cwd"), "model": p.get("model"), "sandbox": {{"type": "readOnly" if p.get("sandbox") == "read-only" else "workspaceWrite"}}, "approvalPolicy": "on-request"}}}})
+            continue
+        if method == "turn/start":
+            out({{"id": rid, "result": {{"turn": {{"id": "t"}}}}}})
+        elif method == "turn/interrupt":
+            out({{"method": "turn/completed", "params": {{"turn": {{"status": "interrupted"}}}}}})
+            continue
+        else:
+            continue
+    m = mode
+    if m.startswith("quota-if:"):
+        m = "quota" if m.split(":", 1)[1] in raw else "ok"
+    if m == "hold":
+        continue
+    err = error_payload(m)
+    if err is not None:
+        if h == "codex":
+            out({{"method": "turn/completed", "params": {{"turn": {{"status": "failed", "error": err}}}}}})
+        else:
+            out({{"type": "error", "error": err}})
+        sys.exit(0)
+    usage = {{"input_tokens": 2}}
+    if m.startswith("usage:"):
+        usage["quota_used_fraction"] = float(m.split(":")[1])
+    if h == "codex":
+        out({{"method": "item/agentMessage/delta", "params": {{"delta": "ok"}}}})
+        out({{"method": "turn/completed", "params": {{"turn": {{"status": "completed"}}}}}})
+    else:
+        out({{"type": "system", "subtype": "init", "session_id": "fixture"}})
+        out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "ok"}}]}}}})
+        out({{"type": "result", "subtype": "success", "usage": usage}})
+"#,
+        py = py.display()
+    );
+    let dest = dir.join(harness);
+    std::fs::write(&dest, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(dir.join("mode"), mode).unwrap();
+    dest
+}
+
+async fn start_fake_ollama(model_tag: &str) -> String {
+    let tag = model_tag.to_owned();
+    let app = Router::new().route(
+        "/api/tags",
+        get(move || {
+            let tag = tag.clone();
+            async move { Json(json!({ "models": [{ "name": tag }] })) }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+#[derive(Clone)]
+struct RouteSpec {
+    name: &'static str,
+    harness: HarnessKind,
+    provider: ProviderKind,
+    account: Option<&'static str>,
+    model: &'static str,
+    cost: u32,
+    mode: &'static str,
+    billing: BillingMode,
+    cap: Option<UsageCap>,
+}
+
+fn claude(name: &'static str, account: &'static str, cost: u32, mode: &'static str) -> RouteSpec {
+    RouteSpec {
+        name,
+        harness: HarnessKind::ClaudeCode,
+        provider: ProviderKind::Claude,
+        account: Some(account),
+        model: "model-1",
+        cost,
+        mode,
+        billing: BillingMode::Subscription,
+        cap: None,
+    }
+}
+
+fn codex(name: &'static str, cost: u32, mode: &'static str) -> RouteSpec {
+    RouteSpec {
+        name,
+        harness: HarnessKind::Codex,
+        provider: ProviderKind::Codex,
+        account: Some("acct-openai"),
+        model: "gpt-model",
+        cost,
+        mode,
+        billing: BillingMode::Subscription,
+        cap: None,
+    }
+}
+
+fn local(name: &'static str, cost: u32, mode: &'static str) -> RouteSpec {
+    RouteSpec {
+        name,
+        harness: HarnessKind::QwenCode,
+        provider: ProviderKind::Local,
+        account: None,
+        model: "qwen-small",
+        cost,
+        mode,
+        billing: BillingMode::Local,
+        cap: None,
+    }
+}
+
+fn enabled() -> Option<ResiliencePolicy> {
+    Some(ResiliencePolicy {
+        enabled: true,
+        ..Default::default()
+    })
+}
+
+struct Setup {
+    routes: Vec<RouteSpec>,
+    resilience: Option<ResiliencePolicy>,
+    pools: BTreeMap<PoolName, AccountPool>,
+    data_policy: DataPolicy,
+    billing: Vec<BillingMode>,
+    max_minutes: u32,
+    manual_clock: bool,
+}
+
+impl Setup {
+    fn new(routes: Vec<RouteSpec>, resilience: Option<ResiliencePolicy>) -> Self {
+        Self {
+            routes,
+            resilience,
+            pools: BTreeMap::new(),
+            data_policy: DataPolicy::Hybrid,
+            billing: vec![BillingMode::Subscription, BillingMode::Local],
+            max_minutes: 30,
+            manual_clock: false,
+        }
+    }
+}
+
+struct Harness {
+    dir: TempDir,
+    state: DaemonState,
+    head: CommitSha,
+    clock: Option<Arc<ManualClock>>,
+    machine: MachineConfig,
+    manifest: WorkspaceManifest,
+}
+
+fn route_id(name: &str) -> RouteId {
+    RouteId::new(format!("route-{name}")).unwrap()
+}
+
+fn profile_name(name: &str) -> ProfileName {
+    ProfileName::new(format!("prof-{name}")).unwrap()
+}
+
+async fn build_config(
+    dir: &Path,
+    repo: &Path,
+    setup: &Setup,
+) -> (MachineConfig, WorkspaceManifest) {
+    let project = ProjectId::new("demo").unwrap();
+    let team = TeamName::new("feature").unwrap();
+    let rt = RuntimeLabel::new("native-attended").unwrap();
+    let caps = BTreeSet::from([
+        ModelCapability::Read,
+        ModelCapability::Edit,
+        ModelCapability::Review,
+        ModelCapability::Coordinate,
+        ModelCapability::Message,
+    ]);
+    let mut bindings = BTreeMap::new();
+    let mut model_routes = BTreeMap::new();
+    let mut local_models = BTreeMap::new();
+    for spec in &setup.routes {
+        let harness = match spec.harness {
+            HarnessKind::Codex => "codex",
+            HarnessKind::QwenCode => "qwen-code",
+            _ => "claude-code",
+        };
+        let exe = install_fake(&dir.join("bin").join(spec.name), harness, spec.mode);
+        let (model_id, model_ref) = if spec.provider == ProviderKind::Local {
+            let mref = LocalModelRef::new(spec.model).unwrap();
+            local_models.insert(
+                mref.clone(),
+                LocalModelConfig {
+                    backend: InferenceBackend::Ollama,
+                    model: "qwen3.5:9b".into(),
+                    endpoint: start_fake_ollama("qwen3.5:9b").await,
+                    local_inference_only: true,
+                    max_concurrent: 2,
+                    max_context_tokens: 64_000,
+                    capabilities: caps.clone(),
+                    allowed_projects: vec![project.clone()],
+                    fallback: LocalFallback::Pause,
+                },
+            );
+            (None, Some(mref))
+        } else {
+            (Some(spec.model.to_owned()), None)
+        };
+        bindings.insert(
+            profile_name(spec.name),
+            ProfileBinding {
+                provider: spec.provider,
+                harness: spec.harness,
+                runtime: rt.clone(),
+                account_ref: spec.account.map(|a| AccountRef::new(a).unwrap()),
+                model_ref: model_ref.clone(),
+                default_route: Some(route_id(spec.name)),
+                executable: Some(exe),
+                usage_cap: spec.cap,
+            },
+        );
+        model_routes.insert(
+            route_id(spec.name),
+            RouteConfig {
+                profile: profile_name(spec.name),
+                model_id,
+                model_ref,
+                tier: QualityTier::Standard,
+                billing_mode: spec.billing,
+                relative_cost: Some(spec.cost),
+                verified: false,
+                capabilities: caps.clone(),
+                context_limit: Some(64_000),
+                api_price: None,
+                task_family_tiers: BTreeMap::new(),
+                allowed_projects: Vec::new(),
+            },
+        );
+    }
+    // A route whose billing mode the project does not allow exists in the
+    // machine config but is never authorized for the project or team.
+    let authorized: Vec<&RouteSpec> = setup
+        .routes
+        .iter()
+        .filter(|r| setup.billing.contains(&r.billing))
+        .collect();
+    let routes: Vec<RouteId> = authorized.iter().map(|r| route_id(r.name)).collect();
+    let profiles: Vec<ProfileName> = authorized.iter().map(|r| profile_name(r.name)).collect();
+    let mut runtimes = BTreeMap::new();
+    runtimes.insert(
+        rt,
+        RuntimeConfig {
+            kind: RuntimeKind::Native,
+            attended: true,
+            image: None,
+            engine: None,
+            launcher: None,
+            env_allowlist: vec!["PATH".into()],
+        },
+    );
+    let policy = ProjectPolicy {
+        allowed_profiles: profiles,
+        allowed_routes: routes.clone(),
+        max_agents: 4,
+        max_minutes: setup.max_minutes,
+        max_code_review_rounds: 2,
+        max_plan_review_rounds: 2,
+        max_plan_review_seconds: 300,
+        plan_approval: Default::default(),
+        max_restarts_per_worker: 1,
+        allowed_billing_modes: setup.billing.clone(),
+        max_estimated_api_usd_micros: 0,
+        allow_auto_model_escalation: false,
+        data_policy: setup.data_policy,
+        allow_push: false,
+        allow_deploy: false,
+        allow_cybersecurity: false,
+        repository: Some(repo.to_owned()),
+        resilience: setup.resilience.clone(),
+    };
+    let mut machine_projects = BTreeMap::new();
+    machine_projects.insert(project.clone(), policy.clone());
+    let mut manifest_policy = policy;
+    manifest_policy.repository = None;
+    let mut manifest_projects = BTreeMap::new();
+    manifest_projects.insert(project, manifest_policy);
+    let mut roles = BTreeMap::new();
+    roles.insert(
+        RoleName::new("developer").unwrap(),
+        RoleSpec {
+            role: RoleKind::Developer,
+            profile: None,
+            routing: RoleRouting::Auto,
+            route: None,
+            candidate_routes: routes.clone(),
+        },
+    );
+    let mut teams = BTreeMap::new();
+    teams.insert(
+        team,
+        TeamPreset {
+            description: Some("resilience e2e".into()),
+            roles,
+            routing: Some(TeamRouting {
+                strategy: RoutingStrategy::CostFirst,
+                allowed_routes: routes,
+                max_escalations_per_task: 1,
+                classifier: Default::default(),
+                min_tier_simple: QualityTier::Economy,
+                min_tier_moderate: QualityTier::Standard,
+                min_tier_complex: QualityTier::Standard,
+                min_tier_critical: QualityTier::Standard,
+            }),
+            plan_review: None,
+            security: None,
+            efficiency: None,
+        },
+    );
+    (
+        MachineConfig {
+            schema_version: SCHEMA_VERSION,
+            daemon: Default::default(),
+            bindings,
+            runtimes,
+            local_models,
+            model_routes,
+            projects: machine_projects,
+            account_pools: setup.pools.clone(),
+        },
+        WorkspaceManifest {
+            schema_version: SCHEMA_VERSION,
+            projects: manifest_projects,
+            teams,
+        },
+    )
+}
+
+async fn open_state(
+    state_dir: &Path,
+    machine: &MachineConfig,
+    manifest: &WorkspaceManifest,
+    clock: Option<Arc<ManualClock>>,
+) -> DaemonState {
+    let mut last = None;
+    for _ in 0..100 {
+        let mut opts = DaemonOptions::new(state_dir);
+        opts.machine = machine.clone();
+        opts.manifest = manifest.clone();
+        opts.clock = clock.clone().map(|c| c as Arc<dyn Clock>);
+        match DaemonState::open(opts).await {
+            Ok(state) => {
+                mark_routes_verified(&state).await;
+                return state;
+            }
+            // The previous daemon's lock is released once its last task ends.
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("daemon did not reopen: {last:?}");
+}
+
+async fn mark_routes_verified(state: &DaemonState) {
+    let now = state.clock.now();
+    let machine = state.config.read().await.machine.clone();
+    for rid in machine.model_routes.keys() {
+        let digest = binding_digest(&machine, rid).unwrap();
+        state
+            .set_route_status(
+                rid.clone(),
+                RouteStatus {
+                    binding: digest,
+                    verification: VerificationStatus::Verified {
+                        at: now,
+                        evidence: "fake-driver-verified".into(),
+                    },
+                    ready: true,
+                    quality: MeasuredQuality {
+                        samples: 3,
+                        success_permille: 1000,
+                        tool_reliability_permille: 1000,
+                        last_validated: now,
+                    },
+                    latency_ms: Some(50),
+                    pressure_permille: 0,
+                    quota: None,
+                },
+            )
+            .await;
+    }
+}
+
+impl Harness {
+    async fn start(setup: Setup) -> Self {
+        let dir = TempDir::new().unwrap();
+        let (repo, head) = init_repo(dir.path());
+        let (machine, manifest) = build_config(dir.path(), &repo, &setup).await;
+        let clock = setup
+            .manual_clock
+            .then(|| Arc::new(ManualClock::new(Timestamp::now_utc())));
+        let state = open_state(
+            &dir.path().join("state"),
+            &machine,
+            &manifest,
+            clock.clone(),
+        )
+        .await;
+        Self {
+            dir,
+            state,
+            head,
+            clock,
+            machine,
+            manifest,
+        }
+    }
+
+    fn set_mode(&self, route: &str, mode: &str) {
+        std::fs::write(self.dir.path().join("bin").join(route).join("mode"), mode).unwrap();
+    }
+
+    fn advance(&self, d: Duration) {
+        self.clock.as_ref().expect("manual clock").advance(d);
+    }
+
+    /// Insert a running run with independent tasks (or a chain) and dispatch.
+    async fn run_tasks(&self, titles: &[&str], chain: bool) -> (RunId, Vec<TaskId>) {
+        let now = self.state.clock.now();
+        let run_id = RunId::new();
+        self.state
+            .store
+            .insert_run(&Run {
+                id: run_id,
+                project: ProjectId::new("demo").unwrap(),
+                team: TeamName::new("feature").unwrap(),
+                mode: RunMode::Standard,
+                goal: Some("resilience".into()),
+                plan_id: None,
+                plan_review: PlanReviewMode::Off,
+                scope: None,
+                base_commit: Some(self.head.clone()),
+                state: RunState::Running,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        let mut tasks: Vec<Task> = Vec::new();
+        for title in titles {
+            let depends_on = match (chain, tasks.last()) {
+                (true, Some(prev)) => vec![prev.id],
+                _ => Vec::new(),
+            };
+            tasks.push(Task {
+                id: TaskId::new(),
+                run_id,
+                plan_task: None,
+                title: (*title).into(),
+                description: format!("{title} description"),
+                acceptance: Vec::new(),
+                complexity: ComplexityBand::Simple,
+                risk: RiskLevel::Low,
+                family: None,
+                required_capabilities: BTreeSet::new(),
+                depends_on,
+                state: TaskState::Queued,
+                assigned_worker: None,
+                route: None,
+                attempts: 0,
+                escalations: 0,
+                created_at: now,
+                updated_at: now,
+                generation: 0,
+            });
+        }
+        self.state.store.insert_tasks(&tasks).await.unwrap();
+        self.state.scheduler.dispatch_run(run_id).await.unwrap();
+        (run_id, tasks.iter().map(|t| t.id).collect())
+    }
+
+    async fn task(&self, id: TaskId) -> Task {
+        self.state.store.get_task(id).await.unwrap()
+    }
+
+    async fn recovery(&self, id: TaskId) -> Option<RecoveryRecord> {
+        self.state.store.get_recovery(id).await.unwrap()
+    }
+
+    async fn workers_on(&self, run: RunId, route: &str) -> Vec<Worker> {
+        let rid = route_id(route);
+        self.state
+            .store
+            .list_workers(run)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|w| w.route.as_ref() == Some(&rid))
+            .collect()
+    }
+
+    async fn wait_task(&self, id: TaskId, pred: impl Fn(&Task) -> bool) -> Task {
+        wait_for(Duration::from_secs(20), || async {
+            pred(&self.task(id).await)
+        })
+        .await;
+        self.task(id).await
+    }
+
+    async fn wait_recovery(
+        &self,
+        id: TaskId,
+        pred: impl Fn(&RecoveryState) -> bool,
+    ) -> RecoveryRecord {
+        wait_for(Duration::from_secs(20), || async {
+            self.recovery(id).await.is_some_and(|r| pred(&r.state))
+        })
+        .await;
+        self.recovery(id).await.unwrap()
+    }
+
+    async fn wait_run(&self, run: RunId, state: RunState) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let now = self.state.store.get_run(run).await.unwrap().state;
+            if now == state {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "run is {now:?}, expected {state:?}; events: {:#?}",
+                self.messages(run).await
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    async fn messages(&self, run: RunId) -> Vec<String> {
+        self.state
+            .store
+            .read_events(0, Some(run), 10_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::Diagnostic { message, .. } => Some(message),
+                EventKind::TaskStateChanged { reason, .. } => reason,
+                EventKind::RouteSelected { reason, .. } => Some(reason),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn stop(&self, run: RunId) {
+        let _ = self
+            .state
+            .scheduler
+            .stop_run(run, StopMode::StopWorkers)
+            .await;
+    }
+}
+
+async fn wait_for<F, Fut>(timeout: Duration, mut pred: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred().await {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for expected daemon state"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+/// Give background work a moment, then assert nothing else happened.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(600)).await;
+}
+
+fn is_capacity_wait(s: &RecoveryState) -> bool {
+    matches!(
+        s,
+        RecoveryState::Waiting {
+            reason: RecoveryWait::Capacity,
+            ..
+        }
+    )
+}
+
+// ---- RF: recovery and failover ---------------------------------------------
+
+#[tokio::test]
+async fn rf01_quota_mid_task_replaced_others_continue() {
+    let h = Harness::start(Setup::new(
+        vec![
+            claude("a", "acct-a", 1, "quota-if:EXHAUST"),
+            codex("b", 5, "ok"),
+        ],
+        enabled(),
+    ))
+    .await;
+    let (run, ids) = h
+        .run_tasks(&["EXHAUST the account", "plain unrelated work"], false)
+        .await;
+    h.wait_run(run, RunState::Completed).await;
+
+    let hit = h.task(ids[0]).await;
+    assert_eq!(hit.state, TaskState::Complete);
+    assert_eq!(hit.route, Some(route_id("b")));
+    let rec = h.recovery(ids[0]).await.expect("recovery record");
+    assert_eq!(rec.state, RecoveryState::Done);
+    assert_eq!(rec.from_route, route_id("a"));
+    assert_eq!(rec.to_route, Some(route_id("b")));
+    assert_eq!(rec.tier, SwitchTier::Provider);
+    assert!(rec.checkpoint.is_some(), "the handoff carries a checkpoint");
+
+    // The unrelated task kept its own route and was never recovered.
+    let other = h.task(ids[1]).await;
+    assert_eq!(other.state, TaskState::Complete);
+    assert_eq!(other.route, Some(route_id("a")));
+    assert!(h.recovery(ids[1]).await.is_none());
+
+    let counters = h.state.store.failover_counters(run).await.unwrap();
+    assert_eq!(counters.per_task.get(&ids[0]), Some(&1));
+    assert_eq!(counters.per_run, 1);
+    // The incident is persisted in the health registry.
+    let cooldowns = h.state.store.list_cooldowns().await.unwrap();
+    assert!(cooldowns.iter().any(|c| {
+        c.bucket.account == Some(AccountRef::new("acct-a").unwrap())
+            && c.last_incident.class == FailureClass::QuotaExhausted
+    }));
+}
+
+#[tokio::test]
+async fn rf04_all_cloud_exhausted_uses_authorized_local() {
+    let h = Harness::start(Setup::new(
+        vec![claude("a", "acct-a", 1, "quota"), local("l", 5, "ok")],
+        enabled(),
+    ))
+    .await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_run(run, RunState::Completed).await;
+    let rec = h.recovery(ids[0]).await.unwrap();
+    assert_eq!(rec.state, RecoveryState::Done);
+    assert_eq!(rec.to_route, Some(route_id("l")));
+    assert_eq!(h.task(ids[0]).await.route, Some(route_id("l")));
+    assert_eq!(h.workers_on(run, "l").await.len(), 1);
+}
+
+#[tokio::test]
+async fn rf05_all_unavailable_then_capacity_wakes_without_run_restart() {
+    let mut setup = Setup::new(
+        vec![claude("a", "acct-a", 1, "fail-once:quota-typed:120")],
+        enabled(),
+    );
+    setup.manual_clock = true;
+    let h = Harness::start(setup).await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+
+    let rec = h.wait_recovery(ids[0], is_capacity_wait).await;
+    let RecoveryState::Waiting { wake_at, .. } = rec.state else {
+        unreachable!()
+    };
+    let wake_at = wake_at.expect("a known reset gives a wake time");
+    assert!(wake_at > h.state.clock.now().add(Duration::from_secs(100)));
+    assert_eq!(
+        h.task(ids[0]).await.state,
+        TaskState::Waiting(WaitReason::Quota)
+    );
+    // Before the reset nothing is retried.
+    assert_eq!(h.state.scheduler.evaluate_waits().await.unwrap(), 0);
+    assert_eq!(h.workers_on(run, "a").await.len(), 1);
+
+    h.advance(Duration::from_secs(130));
+    assert_eq!(h.state.scheduler.evaluate_waits().await.unwrap(), 1);
+    h.wait_run(run, RunState::Completed).await;
+    let task = h.task(ids[0]).await;
+    assert_eq!(task.state, TaskState::Complete);
+    let rec = h.recovery(ids[0]).await.unwrap();
+    assert_eq!(rec.state, RecoveryState::Done);
+    assert_eq!(rec.tier, SwitchTier::SameRoute);
+    // Resuming on the recovered route is not a failover.
+    let counters = h.state.store.failover_counters(run).await.unwrap();
+    assert_eq!(counters.per_run, 0);
+    assert_eq!(h.workers_on(run, "a").await.len(), 2);
+}
+
+#[tokio::test]
+async fn rf06_local_only_and_unapproved_paid_never_selected() {
+    // A paid (API-billed) route outside the authorized billing modes.
+    let mut paid = codex("p", 5, "ok");
+    paid.billing = BillingMode::Api;
+    let mut setup = Setup::new(vec![claude("a", "acct-a", 1, "quota"), paid], enabled());
+    setup.billing = vec![BillingMode::Subscription];
+    let h = Harness::start(setup).await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_recovery(ids[0], is_capacity_wait).await;
+    settle().await;
+    assert!(h.workers_on(run, "p").await.is_empty());
+    assert_eq!(
+        h.task(ids[0]).await.state,
+        TaskState::Waiting(WaitReason::Quota)
+    );
+    h.stop(run).await;
+
+    // A local-only project never fails over to a cloud route.
+    let mut setup = Setup::new(vec![local("l", 1, "quota"), codex("c", 5, "ok")], enabled());
+    setup.data_policy = DataPolicy::LocalOnly;
+    setup.billing = vec![BillingMode::Local];
+    let h = Harness::start(setup).await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_recovery(ids[0], |s| !matches!(s, RecoveryState::Draining))
+        .await;
+    settle().await;
+    assert!(h.workers_on(run, "c").await.is_empty());
+    assert_ne!(h.task(ids[0]).await.state, TaskState::Complete);
+    h.stop(run).await;
+}
+
+#[tokio::test]
+async fn rf07_retry_after_honored_no_busy_loop() {
+    let mut setup = Setup::new(vec![claude("a", "acct-a", 1, "ratelimit:30")], enabled());
+    setup.manual_clock = true;
+    let h = Harness::start(setup).await;
+    let start = h.state.clock.now();
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    let rec = h.wait_recovery(ids[0], is_capacity_wait).await;
+    let RecoveryState::Waiting { wake_at, .. } = rec.state else {
+        unreachable!()
+    };
+    // The provider's 30 s is honoured (and the 60 s minimum cooldown).
+    assert!(wake_at.unwrap() >= start.add(Duration::from_secs(30)));
+
+    // A 10 s virtual window: at most 3 dispatch attempts, here exactly one.
+    for _ in 0..10 {
+        h.advance(Duration::from_secs(1));
+        h.state.scheduler.evaluate_waits().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    settle().await;
+    let attempts = h.state.store.list_workers(run).await.unwrap().len();
+    assert!(attempts <= 3, "{attempts} dispatches in 10 s");
+    assert_eq!(attempts, 1);
+
+    // Once the cooldown ends, exactly one retry on the same route.
+    h.advance(Duration::from_secs(60));
+    h.state.scheduler.evaluate_waits().await.unwrap();
+    h.wait_recovery(ids[0], is_capacity_wait).await;
+    settle().await;
+    assert_eq!(h.state.store.list_workers(run).await.unwrap().len(), 2);
+    let counters = h.state.store.failover_counters(run).await.unwrap();
+    assert_eq!(counters.retries.get(&ids[0]), Some(&1));
+    assert_eq!(counters.per_run, 0);
+    h.stop(run).await;
+}
+
+#[tokio::test]
+async fn rf08_refusal_and_ambiguous_denial_never_fail_over() {
+    let h = Harness::start(Setup::new(
+        vec![claude("a", "acct-a", 1, "refusal"), codex("b", 5, "ok")],
+        enabled(),
+    ))
+    .await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_task(ids[0], |t| t.state == TaskState::Failed).await;
+    settle().await;
+    assert!(h.recovery(ids[0]).await.is_none());
+    assert!(h.workers_on(run, "b").await.is_empty());
+    assert_eq!(h.state.store.list_workers(run).await.unwrap().len(), 1);
+
+    h.set_mode("a", "ambiguous");
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_task(ids[0], |t| {
+        t.state == TaskState::Waiting(WaitReason::Clarification)
+    })
+    .await;
+    settle().await;
+    assert!(h.recovery(ids[0]).await.is_none());
+    assert!(h.workers_on(run, "b").await.is_empty());
+    assert_eq!(h.state.store.list_workers(run).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn rf11_racing_handlers_one_attempt() {
+    let h = Harness::start(Setup::new(
+        vec![claude("a", "acct-a", 1, "hold"), codex("b", 5, "hold")],
+        enabled(),
+    ))
+    .await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    let running = h.wait_task(ids[0], |t| t.state == TaskState::Running).await;
+    let incident = IncidentReport::new(
+        FailureClass::QuotaExhausted,
+        Some(QuotaBucket {
+            provider: ProviderKind::Claude,
+            account: Some(AccountRef::new("acct-a").unwrap()),
+            model: None,
+            scope: BucketScope::Account,
+        }),
+        h.state.clock.now(),
+        None,
+        ResetSource::Unknown,
+        Confidence::Typed,
+        "usage limit reached",
+    );
+    let d1 = h.state.scheduler.recovery_driver();
+    let d2 = h.state.scheduler.recovery_driver();
+    let (r1, r2) = tokio::join!(
+        d1.run(&running, incident.clone()),
+        d2.run(&running, incident.clone())
+    );
+    let outcomes = [r1.unwrap(), r2.unwrap()];
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| matches!(o, RecoveryOutcome::Resumed { .. }))
+            .count(),
+        1,
+        "{outcomes:?}"
+    );
+    assert!(outcomes.contains(&RecoveryOutcome::Superseded));
+    // A late handler with the stale generation loses the store fence.
+    let late = h.state.scheduler.recovery_driver();
+    assert_eq!(
+        late.run(&running, incident).await.unwrap(),
+        RecoveryOutcome::Superseded
+    );
+    let counters = h.state.store.failover_counters(run).await.unwrap();
+    assert_eq!(counters.per_task.get(&ids[0]), Some(&1));
+    assert_eq!(h.workers_on(run, "b").await.len(), 1);
+    assert_eq!(h.state.store.list_workers(run).await.unwrap().len(), 2);
+    h.stop(run).await;
+}
+
+#[tokio::test]
+async fn rf13_deadline_before_reset_expires() {
+    let mut setup = Setup::new(
+        vec![claude("a", "acct-a", 1, "quota-typed:3600")],
+        enabled(),
+    );
+    setup.manual_clock = true;
+    setup.max_minutes = 1;
+    let h = Harness::start(setup).await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    let rec = h
+        .wait_recovery(ids[0], |s| matches!(s, RecoveryState::Waiting { .. }))
+        .await;
+    assert_eq!(
+        rec.state,
+        RecoveryState::Waiting {
+            wake_at: None,
+            reason: RecoveryWait::Deadline
+        }
+    );
+    // Expired, not failed: the operator may extend and resume.
+    let task = h.task(ids[0]).await;
+    assert!(!task.state.is_terminal(), "{:?}", task.state);
+    h.advance(Duration::from_secs(4000));
+    h.state.scheduler.evaluate_waits().await.unwrap();
+    settle().await;
+    assert_eq!(h.state.store.list_workers(run).await.unwrap().len(), 1);
+    assert_eq!(h.recovery(ids[0]).await.unwrap().state, rec.state);
+    h.stop(run).await;
+}
+
+#[tokio::test]
+async fn rf13_cancel_during_wake_not_resurrected() {
+    let mut setup = Setup::new(vec![claude("a", "acct-a", 1, "quota-typed:120")], enabled());
+    setup.manual_clock = true;
+    let h = Harness::start(setup).await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_recovery(ids[0], is_capacity_wait).await;
+    h.set_mode("a", "ok");
+    h.stop(run).await;
+    assert_eq!(h.task(ids[0]).await.state, TaskState::Canceled);
+    h.advance(Duration::from_secs(200));
+    h.state.scheduler.evaluate_waits().await.unwrap();
+    settle().await;
+    assert_eq!(h.task(ids[0]).await.state, TaskState::Canceled);
+    assert_eq!(h.state.store.list_workers(run).await.unwrap().len(), 1);
+    assert_eq!(h.recovery(ids[0]).await.unwrap().state, RecoveryState::Done);
+}
+
+#[tokio::test]
+async fn rf15_crash_between_submission_and_receipt_needs_reconciliation() {
+    let h = Harness::start(Setup::new(
+        vec![claude("a", "acct-a", 1, "quota"), codex("b", 5, "ok")],
+        enabled(),
+    ))
+    .await;
+    // An effect was submitted but its receipt was lost in a crash.
+    let run_id = RunId::new();
+    let task_id = TaskId::new();
+    let op = EffectIntent::derive_op(task_id, EffectKind::Submission, "digest-1");
+    let original = AttemptId::new();
+    let now = h.state.clock.now();
+    h.state
+        .store
+        .insert_run(&Run {
+            id: run_id,
+            project: ProjectId::new("demo").unwrap(),
+            team: TeamName::new("feature").unwrap(),
+            mode: RunMode::Standard,
+            goal: None,
+            plan_id: None,
+            plan_review: PlanReviewMode::Off,
+            scope: None,
+            base_commit: Some(h.head.clone()),
+            state: RunState::Running,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    h.state
+        .store
+        .insert_tasks(&[Task {
+            id: task_id,
+            run_id,
+            plan_task: None,
+            title: "submit the report".into(),
+            description: "submit".into(),
+            acceptance: Vec::new(),
+            complexity: ComplexityBand::Simple,
+            risk: RiskLevel::Low,
+            family: None,
+            required_capabilities: BTreeSet::new(),
+            depends_on: Vec::new(),
+            state: TaskState::Queued,
+            assigned_worker: None,
+            route: None,
+            attempts: 0,
+            escalations: 0,
+            created_at: now,
+            updated_at: now,
+            generation: 0,
+        }])
+        .await
+        .unwrap();
+    let intent = EffectIntent {
+        op,
+        task: task_id,
+        kind: EffectKind::Submission,
+        payload_digest: "digest-1".into(),
+        state: EffectState::Dispatched,
+        attempt: original,
+    };
+    h.state.store.record_effect_intent(&intent).await.unwrap();
+    h.state
+        .store
+        .set_effect_state(op, EffectState::Dispatched, EffectState::Unknown)
+        .await
+        .unwrap();
+    h.state.scheduler.dispatch_run(run_id).await.unwrap();
+
+    let rec = h
+        .wait_recovery(task_id, |s| matches!(s, RecoveryState::NeedsReview { .. }))
+        .await;
+    let RecoveryState::NeedsReview { reason } = rec.state else {
+        unreachable!()
+    };
+    assert!(reason.contains("unknown outcome"), "{reason}");
+    settle().await;
+    assert!(h.workers_on(run_id, "b").await.is_empty(), "no handoff");
+    assert_eq!(
+        h.task(task_id).await.state,
+        TaskState::Waiting(WaitReason::Clarification)
+    );
+    // A replacement's identical intent names the same operation.
+    let replay = EffectIntent {
+        attempt: AttemptId::new(),
+        state: EffectState::Intended,
+        ..intent
+    };
+    let stored = h.state.store.record_effect_intent(&replay).await.unwrap();
+    assert_eq!(stored.op, op);
+    assert_eq!(stored.attempt, original);
+    assert_eq!(stored.state, EffectState::Unknown);
+    h.stop(run_id).await;
+}
+
+// ---- restart -----------------------------------------------------------------
+
+#[tokio::test]
+async fn recovery_resumes_after_restart_in_each_state() {
+    for halt in ["draining", "checkpointed", "reserved", "restoring"] {
+        let h = Harness::start(Setup::new(
+            vec![claude("a", "acct-a", 1, "quota"), codex("b", 5, "ok")],
+            enabled(),
+        ))
+        .await;
+        h.state.scheduler.set_recovery_halt(Some(halt)).await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        h.wait_recovery(ids[0], |s| match halt {
+            "draining" => *s == RecoveryState::Draining,
+            "checkpointed" => *s == RecoveryState::Checkpointed,
+            "reserved" => *s == RecoveryState::Reserved,
+            _ => *s == RecoveryState::Restoring,
+        })
+        .await;
+        // The old worker's process ends on its own (quota fixture exits).
+        wait_for(Duration::from_secs(10), || async {
+            h.state
+                .store
+                .list_running_processes()
+                .await
+                .is_ok_and(|p| p.is_empty())
+        })
+        .await;
+        settle().await;
+
+        // "Kill" the daemon and start a new one on the same state.
+        let Harness {
+            dir,
+            state,
+            machine,
+            manifest,
+            ..
+        } = h;
+        drop(state);
+        let state = open_state(&dir.path().join("state"), &machine, &manifest, None).await;
+        state.reconcile_on_startup().await.unwrap();
+        assert_eq!(
+            state.store.get_run(run).await.unwrap().state,
+            RunState::Interrupted
+        );
+        state.scheduler.resume_run(run).await.unwrap();
+
+        if halt == "draining" {
+            // The restarted daemon cannot verify the old workspace: it is
+            // quarantined, never handed to a second writer.
+            wait_for(Duration::from_secs(20), || async {
+                state
+                    .store
+                    .get_recovery(ids[0])
+                    .await
+                    .is_ok_and(|r| matches!(r.unwrap().state, RecoveryState::NeedsReview { .. }))
+            })
+            .await;
+            settle().await;
+            let workers = state.store.list_workers(run).await.unwrap();
+            assert_eq!(workers.len(), 1, "{halt}: no replacement writer");
+            let counters = state.store.failover_counters(run).await.unwrap();
+            assert_eq!(counters.per_run, 0, "{halt}: no debit");
+        } else {
+            wait_for(Duration::from_secs(20), || async {
+                state
+                    .store
+                    .get_run(run)
+                    .await
+                    .is_ok_and(|r| r.state == RunState::Completed)
+            })
+            .await;
+            let rid = route_id("b");
+            let replacements: Vec<_> = state
+                .store
+                .list_workers(run)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|w| w.route.as_ref() == Some(&rid))
+                .collect();
+            assert_eq!(replacements.len(), 1, "{halt}: exactly one writer");
+            let counters = state.store.failover_counters(run).await.unwrap();
+            assert_eq!(counters.per_run, 1, "{halt}: one failover debit");
+            let usage = state.store.list_usage(run).await.unwrap();
+            // The Codex fixture reports no usage, so zero or one, never two.
+            assert!(usage.len() <= 1, "{halt}: at most one usage debit");
+            let rec = state.store.get_recovery(ids[0]).await.unwrap().unwrap();
+            assert_eq!(rec.state, RecoveryState::Done, "{halt}");
+            let attempt = state
+                .store
+                .attempt_for(ids[0], rec.generation)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(attempt.launched, "{halt}");
+            // Retention: the checkpoint is gone once the recovery is done.
+            let manifests = dir
+                .path()
+                .join("state/runtimes/checkpoints")
+                .join(run.to_string())
+                .join("manifests");
+            let left = std::fs::read_dir(&manifests)
+                .map(|d| d.count())
+                .unwrap_or(0);
+            assert_eq!(left, 0, "{halt}: manifest retained");
+        }
+        drop(state);
+    }
+}
+
+// ---- AP: account pools and caps ----------------------------------------------
+
+fn pool(members: &[&str]) -> BTreeMap<PoolName, AccountPool> {
+    BTreeMap::from([(
+        PoolName::new("claude-pool").unwrap(),
+        AccountPool {
+            provider: ProviderKind::Claude,
+            members: members.iter().map(|m| profile_name(m)).collect(),
+            switch_threshold: 0.98,
+            in_session: false,
+            terms_acknowledged: true,
+        },
+    )])
+}
+
+#[tokio::test]
+async fn ap01_no_pool_no_rotation() {
+    let h = Harness::start(Setup::new(
+        vec![
+            claude("a", "acct-a", 1, "quota"),
+            claude("b", "acct-b", 5, "ok"),
+        ],
+        enabled(),
+    ))
+    .await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_recovery(ids[0], is_capacity_wait).await;
+    settle().await;
+    assert!(
+        h.workers_on(run, "b").await.is_empty(),
+        "another account of the provider outside a pool is never used"
+    );
+    assert_eq!(
+        h.task(ids[0]).await.state,
+        TaskState::Waiting(WaitReason::Quota)
+    );
+    h.stop(run).await;
+}
+
+#[tokio::test]
+async fn ap03_pool_route_switch_counts_failover() {
+    let mut setup = Setup::new(
+        vec![
+            claude("a", "acct-a", 1, "quota"),
+            claude("b", "acct-b", 5, "ok"),
+        ],
+        enabled(),
+    );
+    setup.pools = pool(&["a", "b"]);
+    let h = Harness::start(setup).await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_run(run, RunState::Completed).await;
+    let rec = h.recovery(ids[0]).await.unwrap();
+    assert_eq!(rec.tier, SwitchTier::PoolRoute);
+    assert_eq!(rec.to_route, Some(route_id("b")));
+    let counters = h.state.store.failover_counters(run).await.unwrap();
+    assert_eq!(counters.per_task.get(&ids[0]), Some(&1));
+}
+
+#[tokio::test]
+async fn ap04_pool_exhausted_switches_provider() {
+    let mut setup = Setup::new(
+        vec![
+            claude("a", "acct-a", 1, "quota"),
+            claude("b", "acct-b", 2, "quota"),
+            codex("c", 5, "ok"),
+        ],
+        enabled(),
+    );
+    setup.pools = pool(&["a", "b"]);
+    let h = Harness::start(setup).await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    h.wait_run(run, RunState::Completed).await;
+    assert_eq!(h.workers_on(run, "b").await.len(), 1, "pool member first");
+    let rec = h.recovery(ids[0]).await.unwrap();
+    assert_eq!(rec.from_route, route_id("b"));
+    assert_eq!(rec.to_route, Some(route_id("c")));
+    assert_eq!(rec.tier, SwitchTier::Provider);
+    let counters = h.state.store.failover_counters(run).await.unwrap();
+    assert_eq!(counters.per_task.get(&ids[0]), Some(&2));
+}
+
+/// Account A is capped at 0.5 and reports 0.6 used at the end of its turn.
+async fn capped_run() -> (Harness, RunId, Vec<TaskId>) {
+    let mut a = claude("a", "acct-a", 1, "usage:0.6");
+    a.cap = Some(UsageCap {
+        max_fraction: 0.5,
+        allow_unknown_usage: true,
+    });
+    let h = Harness::start(Setup::new(vec![a, codex("b", 5, "ok")], enabled())).await;
+    let (run, ids) = h.run_tasks(&["first step", "second step"], true).await;
+    h.wait_run(run, RunState::Completed).await;
+    (h, run, ids)
+}
+
+#[tokio::test]
+async fn ap06_cap_reached_mid_run_stops_new_turns_and_fails_over() {
+    let (h, _run, ids) = capped_run().await;
+    // The turn in flight finished on A; new work went to B.
+    let first = h.task(ids[0]).await;
+    assert_eq!(first.state, TaskState::Complete);
+    assert_eq!(first.route, Some(route_id("a")));
+    let second = h.task(ids[1]).await;
+    assert_eq!(second.state, TaskState::Complete);
+    assert_eq!(second.route, Some(route_id("b")));
+    let cooldowns = h.state.store.list_cooldowns().await.unwrap();
+    let cap = cooldowns
+        .iter()
+        .find(|c| c.bucket.account == Some(AccountRef::new("acct-a").unwrap()))
+        .expect("cap cooldown");
+    assert_eq!(cap.state, rookery_core::resilience::BucketState::Exhausted);
+    assert!(cap.last_incident.evidence.contains("operator cap"));
+}
+
+#[tokio::test]
+async fn ap06_overshoot_reported_not_hidden() {
+    let (h, run, _ids) = capped_run().await;
+    let messages = h.messages(run).await;
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("operator cap reached") && m.contains("overshoot 0.100")),
+        "{messages:#?}"
+    );
+}
+
+// ---- pauses ------------------------------------------------------------------
+
+#[tokio::test]
+async fn resume_run_does_not_clear_other_runs_pauses() {
+    // Resilience off: quota pauses without fallback, now persisted.
+    let h = Harness::start(Setup::new(vec![claude("a", "acct-a", 1, "quota")], None)).await;
+    let (run1, ids1) = h.run_tasks(&["first run"], false).await;
+    h.wait_task(ids1[0], |t| {
+        t.state == TaskState::Waiting(WaitReason::Quota)
+    })
+    .await;
+    let (run2, ids2) = h.run_tasks(&["second run"], false).await;
+    h.wait_task(ids2[0], |t| {
+        t.state == TaskState::Waiting(WaitReason::Quota)
+    })
+    .await;
+    assert!(h.state.store.list_cooldowns().await.unwrap().len() == 1);
+
+    h.state.scheduler.pause_run(run1).await.unwrap();
+    h.state.scheduler.resume_run(run1).await.unwrap();
+    settle().await;
+    // The bucket is still paused globally; run 2 is untouched and run 1
+    // re-evaluated back into its quota wait.
+    let blocked = h.state.scheduler.health().blocking(
+        ProviderKind::Claude,
+        Some(&AccountRef::new("acct-a").unwrap()),
+        Some("model-1"),
+    );
+    assert!(blocked.is_some());
+    assert_eq!(
+        h.task(ids2[0]).await.state,
+        TaskState::Waiting(WaitReason::Quota)
+    );
+    assert_eq!(
+        h.task(ids1[0]).await.state,
+        TaskState::Waiting(WaitReason::Quota)
+    );
+    assert_eq!(h.state.store.list_workers(run1).await.unwrap().len(), 1);
+    // Run 2 never started a turn on the paused bucket.
+    assert!(h.state.store.list_workers(run2).await.unwrap().is_empty());
+}

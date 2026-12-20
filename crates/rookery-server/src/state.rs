@@ -238,6 +238,8 @@ impl DaemonState {
         let bind_addr = Arc::new(RwLock::new(opts.machine.daemon.bind.to_string()));
         let worker_bind_addr = Arc::new(RwLock::new(opts.worker_api_url));
 
+        let health =
+            Arc::new(crate::health::Registry::load(Arc::clone(&store), Arc::clone(&clock)).await?);
         let scheduler = Arc::new(crate::scheduler::Scheduler::new(
             Arc::clone(&store),
             Arc::clone(&runtime),
@@ -249,6 +251,8 @@ impl DaemonState {
             Arc::clone(&plans),
             Arc::clone(&worker_bind_addr),
             opts.mcp_command.clone(),
+            health,
+            runtime_root.join("checkpoints"),
         ));
 
         Ok(Self {

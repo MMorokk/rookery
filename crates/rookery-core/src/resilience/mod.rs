@@ -234,6 +234,33 @@ pub enum RecoveryState {
     Done,
 }
 
+impl RecoveryState {
+    /// `Done` is the only terminal state.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Done)
+    }
+
+    /// Whether the recovery driver may move from `self` to `next` (spec 7.5):
+    /// forward through draining, checkpointed, reserved and restoring; any
+    /// live state may quarantine or finish; a wait may re-enter selection; a
+    /// quarantine only finishes or re-enters selection after operator review.
+    pub fn can_advance_to(&self, next: &Self) -> bool {
+        use RecoveryState::*;
+        match (self, next) {
+            (Done, _) => false,
+            (NeedsReview { .. }, Done | Checkpointed) => true,
+            (NeedsReview { .. }, _) => false,
+            (_, NeedsReview { .. } | Done) => true,
+            (Draining, Checkpointed) => true,
+            (Checkpointed, Reserved | Waiting { .. }) => true,
+            (Waiting { .. }, Waiting { .. }) => self != next,
+            (Waiting { .. }, Checkpointed | Reserved) => true,
+            (Reserved, Restoring) => true,
+            _ => false,
+        }
+    }
+}
+
 /// How far a switch reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -423,6 +450,33 @@ impl EffectIntent {
 #[cfg(test)]
 mod record_tests {
     use super::*;
+
+    #[test]
+    fn recovery_transitions_are_forward_only() {
+        use RecoveryState::*;
+        let wait = Waiting {
+            wake_at: None,
+            reason: RecoveryWait::Capacity,
+        };
+        let review = NeedsReview { reason: "x".into() };
+        assert!(Draining.can_advance_to(&Checkpointed));
+        assert!(Checkpointed.can_advance_to(&Reserved));
+        assert!(Checkpointed.can_advance_to(&wait));
+        assert!(wait.can_advance_to(&Reserved));
+        assert!(Reserved.can_advance_to(&Restoring));
+        assert!(Restoring.can_advance_to(&Done));
+        assert!(Restoring.can_advance_to(&review));
+        assert!(review.can_advance_to(&Done));
+        assert!(review.can_advance_to(&Checkpointed));
+        assert!(!review.can_advance_to(&review.clone()));
+        assert!(!Draining.can_advance_to(&Reserved));
+        assert!(!Restoring.can_advance_to(&Reserved));
+        assert!(!Reserved.can_advance_to(&Checkpointed));
+        assert!(!wait.can_advance_to(&wait.clone()));
+        assert!(!Done.can_advance_to(&Draining));
+        assert!(!Done.can_advance_to(&review));
+        assert!(Done.is_terminal() && !wait.is_terminal());
+    }
 
     #[test]
     fn derived_op_ignores_attempt_and_is_stable() {

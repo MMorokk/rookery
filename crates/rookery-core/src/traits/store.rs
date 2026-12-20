@@ -43,9 +43,9 @@ use crate::domain::task::{Task, TaskState};
 use crate::domain::worker::{Worker, WorkerState};
 use crate::error::{ErrorCode, InvalidTransition};
 use crate::ids::{
-    ApprovalId, FindingId, MessageId, OperationId, PlanId, ProcessId, ProfileName, ProjectId,
-    QuestionId, ReservationId, RevisionNumber, RouteId, RunId, ScopeId, TaskId, WorkerId,
-    WorkspaceId,
+    ApprovalId, AttemptId, FindingId, MessageId, OperationId, PlanId, ProcessId, ProfileName,
+    ProjectId, QuestionId, ReservationId, RevisionNumber, RouteId, RunId, ScopeId, TaskId,
+    WorkerId, WorkspaceId,
 };
 use crate::resilience::{
     AttemptRecord, CooldownRecord, EffectIntent, EffectState, FailoverCounters, FailoverDelta,
@@ -551,6 +551,29 @@ pub trait RuntimeRecordStore: Send + Sync {
     }
     /// `Dispatched` and `Unknown` effects of a task.
     async fn list_unresolved_effects(&self, _task: TaskId) -> StoreResult<Vec<EffectIntent>> {
+        unsupported()
+    }
+    /// Replace the task's recovery record with `rec` (state, route, tier,
+    /// checkpoint, timestamp). A CAS: `Conflict` unless the stored record has
+    /// `rec.generation` and state `from`, and `from` may advance to
+    /// `rec.state` ([`RecoveryState::can_advance_to`]).
+    async fn put_recovery_step(
+        &self,
+        _rec: &RecoveryRecord,
+        _from: &RecoveryState,
+    ) -> StoreResult<()> {
+        unsupported()
+    }
+    /// The dispatch intent committed for `(task, generation)`, if any.
+    async fn attempt_for(
+        &self,
+        _task: TaskId,
+        _generation: u64,
+    ) -> StoreResult<Option<AttemptRecord>> {
+        unsupported()
+    }
+    /// Mark an attempt's worker as launched (idempotent).
+    async fn mark_attempt_launched(&self, _attempt: AttemptId) -> StoreResult<()> {
         unsupported()
     }
 }

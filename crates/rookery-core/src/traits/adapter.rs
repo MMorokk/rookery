@@ -403,6 +403,10 @@ pub struct UsageReport {
     pub cost: Option<Money>,
     /// Model actually used.
     pub model: Option<String>,
+    /// Share of the account's provider quota window used, in basis points
+    /// (0..=10000), when the harness reports it (spec 7.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_used_bp: Option<u32>,
 }
 
 /// How a turn ended.

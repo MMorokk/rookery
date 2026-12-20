@@ -214,12 +214,23 @@ pub(crate) fn started(id: &Value, model: &Value) -> Result<E> {
         account_label: None,
     })
 }
+/// Reported share of the quota window used (`quota_used_fraction` in
+/// `[0, 1]`), in basis points. Out-of-range or non-finite values are unknown.
+/// Live gate unverified: current harnesses do not report it; the field shape
+/// is the one the fake drivers emit.
+fn quota_used_bp(u: &Value) -> Option<u32> {
+    u["quota_used_fraction"]
+        .as_f64()
+        .filter(|f| f.is_finite() && (0.0..=1.0).contains(f))
+        .map(|f| (f * 10_000.0).round() as u32)
+}
 fn complete(u: &Value, outcome: TurnOutcome) -> E {
     E::TurnCompleted {
         outcome,
         usage: u.is_object().then(|| UsageReport {
             input_tokens: u["input_tokens"].as_u64().or_else(|| u["input"].as_u64()),
             output_tokens: u["output_tokens"].as_u64().or_else(|| u["output"].as_u64()),
+            quota_used_bp: quota_used_bp(u),
             ..Default::default()
         }),
     }
@@ -403,5 +414,20 @@ mod tests {
             .0,
             F::ContentRefusal
         )
+    }
+
+    #[test]
+    fn usage_reports_carry_the_quota_fraction_in_basis_points() {
+        let usage = |u: Value| match complete(&u, TurnOutcome::Completed) {
+            E::TurnCompleted { usage, .. } => usage.unwrap().quota_used_bp,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            usage(json!({"input_tokens": 2, "quota_used_fraction": 0.6})),
+            Some(6000)
+        );
+        assert_eq!(usage(json!({"input_tokens": 2})), None);
+        assert_eq!(usage(json!({"quota_used_fraction": 1.5})), None);
+        assert_eq!(usage(json!({"quota_used_fraction": -0.1})), None);
     }
 }
