@@ -9,17 +9,84 @@ the **Global Constraints** that bind every task. Read that file first.
 
 ## Current state
 
-The core, store, adapters, runtime, daemon, CLI and both dashboard clients are integrated on the local `rookery` branch. Nothing has
-been pushed. Use this branch for the next wave. The task worktrees are
-historical snapshots and do not include all integration fixes.
+Tasks 1–11 are integrated on the local `rookery` branch, at commit `abe8359`
+(`Connect daemon scheduling, planning and worker APIs to the CLI and
+dashboards`). This includes the core, store, adapters, runtime, the
+daemon/worker/operator APIs, CLI, Ratatui terminal client, React dashboard,
+acceptance fixture, CI and Linux release packaging. Nothing has been pushed.
+`main` holds only the pre-integration history; all new work starts from the
+`rookery` branch in the root checkout.
 
-| Work | Commit on task branch | Integration notes |
-| --- | --- | --- |
-| SQLite store | 43b1243 | Embedded migrations, WAL recovery, durable messages, reservations, approvals and online backup. See ADR 0014. |
-| Routing | bea6c2c | See docs/contracts/routing.md. Integration commit 4007149 adds dispatch-time accounting. |
-| Planning and authorization | 87b741a | Revalidate exact revision approvals and scope at dispatch and after restart. |
-| Runtime | 19f2894 | Linux procfs and process groups. See docs/contracts/runtime.md and ADR 0011. |
-| Adapters | e4ace51 | Five fake harnesses. See docs/contracts/adapters.md for protocol and verification limits. |
+Task 11 also made two additive `rookery-core` changes: a durable task-result
+submission event carrying the submitted commit, and a `Debate::questions()`
+accessor that keeps operator clarification IDs aligned with debate state.
+
+| Task | Work | Delivered by | Notes |
+| --- | --- | --- | --- |
+| 1 | Foundation | `39c34e9..7f431f3` | Historical summary below. |
+| 2 | SQLite store | `43b1243` | Embedded migrations, WAL recovery, durable messages, reservations, approvals and online backup. See ADR 0014. |
+| 3 | Routing | `bea6c2c` | See docs/contracts/routing.md. Integration commit `4007149` adds dispatch-time accounting. |
+| 4 | Planning and authorization | `87b741a` | Revalidates exact revision approvals and scope at dispatch and after restart. See docs/contracts/planning-and-scope.md. |
+| 5 | Runtime | `19f2894` | Linux procfs and process groups. See docs/contracts/runtime.md and ADR 0011. |
+| 6 | Adapters | `e4ace51`, `ef25e4a` | Five fake harnesses. See docs/contracts/adapters.md for protocol and verification limits. |
+| 7 | Daemon, APIs, MCP, scheduler | `abe8359` | No standalone task commit; integrated directly. See ADR 0015. |
+| 8 | CLI | `abe8359` | No standalone task commit; integrated directly. |
+| 9 | Terminal dashboard | `695d6db`, `a607ee2` | `a607ee2` connects it to the loopback operator API. |
+| 10 | Web dashboard | `e67bac4` | See docs/contracts/dashboard-embedding.md. |
+| 11 | Integration, packaging, verification | `242a8cb`, `1b10d8c`, `abe8359` | See docs/verification-report.md. |
+
+### Task worktrees
+
+`.worktrees/task2` … `.worktrees/task11` are historical snapshots. They lack
+integration fixes; don't build on them. Before pruning:
+
+- `task7` and `task8` hold **uncommitted** server and CLI drafts. The
+  integrated versions in `abe8359` differ from them, so compare before
+  discarding anything.
+- The `task-7` branch has two commits not on `rookery` (`9966eba`, `fbf5215`).
+  They have the same titles as the integrated `87b741a` and `e67bac4`, but the
+  content differs.
+
+### Verification actually completed (2026-12-20)
+
+- `nix-shell --run 'cargo fmt --all --check'` passed.
+- `nix-shell --run 'cargo clippy --workspace --all-targets -- -D warnings'` passed.
+- `nix-shell --run 'cargo test --workspace --locked'` passed, 195 tests. Two
+  opt-in live tests are ignored by default.
+- Dashboard build and Vitest passed, 19 tests. Embedded dashboard API tests
+  passed, 7 tests.
+- Disposable CLI/daemon and browser smoke checks passed, including one-time
+  browser bootstrap, authenticated status, and rejection of bootstrap-code
+  replay.
+- The stdio MCP handshake test passed.
+- The opt-in installed-version probe passed for Claude Code, Codex,
+  Antigravity, Qwen Code, and OpenCode.
+- The opt-in Qwen Code turn against local Ollama (`qwen3.5:4b`) passed with
+  `LOCAL_OK`. It did not test tool use or block public egress.
+
+The full commands, evidence and caveats are in `docs/verification-report.md`.
+
+### Not verified
+
+Do not treat the repository as production-release verified. These were not
+run: GitHub CI and release jobs, a production release build, live
+multi-provider collaboration, two accounts for one provider, OCI/VM
+isolation, cross-runtime networking, independent review of a deliberately
+defective commit, and guest cancellation. Dependency installation reports
+reviewed commands to the operator; it does not run them automatically.
+
+## What's next
+
+Start new work from the root `rookery` checkout. See
+[getting started](../README.md) for the disposable fixture and
+[verification results](verification-report.md) for coverage and remaining
+work. Keep Cargo commands serialized and run all three workspace checks before
+committing. Never push from an agent.
+
+Live-test rules (spec section 8):
+- Real accounts only for tiny, authorized checks.
+- Never change login state.
+- Mark any gate that wasn't actually run as unverified. Never claim it passed.
 
 ## Integration invariants
 
@@ -40,7 +107,7 @@ historical snapshots and do not include all integration fixes.
 ## Environment
 
 - Everything runs through the nix dev shell: `nix-shell --run '<cmd>'` from
-  the repo or worktree root (`shell.nix`, `allowUnfree = true`).
+  the repo root (`shell.nix`, `allowUnfree = true`).
 - Provides cargo/rustc 1.99, clippy, rustfmt, sqlite, node 24, python 3.14,
   git, tmux, and the agent CLIs: codex 0.174.0, agy 1.5.21 (Antigravity),
   qwen 0.28.7, opencode 2.5.0, ollama 0.40.21.
@@ -51,44 +118,9 @@ historical snapshots and do not include all integration fixes.
 - Ollama runs at `localhost:11434`. **`qwen3.5:4b` emits correct tool
   calls** (verified). Use it for local live gates; fall back to `qwen3.5:9b`
   if 4b is too weak.
-- 13 GB RAM. With several agents building in parallel, use
-  `CARGO_BUILD_JOBS=2` and one cargo command at a time per agent.
-
-## Finished: Task 1, foundation (commits `39c34e9..7f431f3`)
-
-- **Gate:** `cargo fmt --all --check` OK; `cargo clippy --workspace
-  --all-targets -- -D warnings` clean; `cargo test --workspace --locked`
-  104 passed.
-- **Reviews:** one full Opus review plus two fix rounds; final re-review
-  approved with 0 open findings.
-
-Contents:
-- Cargo workspace with seven crates: `rookery-cli` (binary `rookery`),
-  `rookery-core`, `rookery-store`, `rookery-adapters`, `rookery-runtime`,
-  `rookery-server`, `rookery-tui`. At this checkpoint the non-core crates were placeholders.
-- `rookery-core`:
-  - Typed IDs and domain types.
-  - State machines with typed transition errors.
-  - Traits `Store`, `ProviderAdapter`, `RuntimeManager` and `Clock`
-    (async-trait, object-safe).
-  - Versioned TOML config: workspace manifest plus trusted machine config,
-    with a validator and fail-closed `authorize`.
-  - `PolicyEngine`, shared with `authorize` via `config/access.rs`.
-  - Operator and worker API DTOs.
-  - Redaction helper with canary tests.
-  - Error types and exit codes.
-  - Canonical plan digests.
-  - Constants `APP_NAME = "rookery"` and `ENV_PREFIX = "ROOKERY_"`.
-- Example configs and presets: `config/*.example.toml`,
-  `config/dependencies.lock.toml` (tool pins), and presets in `swarms/`.
-- Docs: `AGENTS.md`, ADRs `docs/decisions/0001`–`0008`, and
-  `docs/contracts/{core-contracts,operator-api,worker-api}.md`.
-- `.github/workflows/ci.yml`, never run on GitHub.
-
-**Contract map:** `docs/handover/task-1-report.md` is the implementer's
-report. Its contract map and appended fix reports describe the public API
-later tasks build on. Read the code too; the fix rounds changed some
-signatures.
+- 13 GB RAM. AGENTS.md caps `CARGO_BUILD_JOBS` at 6. Use 3 for a single
+  agent (as in the verification run) and 2 when several agents build in
+  parallel, with one cargo command at a time per agent.
 
 ## Decisions already made (keep them)
 
@@ -98,7 +130,7 @@ signatures.
   are *harnesses* on the local provider (ADR 0004).
 - Adapters do **not** supervise processes. They build a `CommandSpec`, and
   `RuntimeManager` spawns it and hands back a stdio handle (ADR 0008).
-- Rules Task 2 (store) must implement:
+- Store rules:
   - Message dedup keyed on (run, sender, idempotency key); the same key with
     different content returns `Conflict`.
   - A requeued message gets a fresh, higher sequence number.
@@ -108,66 +140,62 @@ signatures.
   operator and system kinds can't be forged by a worker.
 - A route counts as local only if `route_is_local` says so, and that is the
   same predicate the policy engine uses. The router must use it.
-- Tasks 2–6 and 7–10 may run in parallel worktrees. Each task owns its crate.
-  Edits to `rookery-core` after Task 1 must be additive only.
+- Edits to `rookery-core` must be additive only (see AGENTS.md).
 
-## Findings from the original Task 1 review
+## Open findings from the Task 1 review
 
-- Binding's `allowed_projects` for a profile's default local model is never
-  checked. Fix when wiring the policy in Task 7.
-- `PolicyEngine::check_provider` is still public; callers should use
-  `check_route`.
-- Redaction over-masks and under-masks in places.
-- The integrated operator API now constructs a restricted team for single-profile requests.
-- Two possible sources of truth for profiles.
-- `Ack::default()` contradicts its doc comment.
-- Omitted manifest fields take defaults instead of the machine's values.
-- CI's rustup channel 1.99 is untested on GitHub runners.
+These come from the original Task 1 review. Check each against current code
+before taking it on.
+
+| Finding | Status (2026-12-20) |
+| --- | --- |
+| Binding's `allowed_projects` for a profile's default local model is never checked | Not rechecked |
+| `PolicyEngine::check_provider` is still public; callers should use `check_route` | Open: still `pub` at `crates/rookery-core/src/policy.rs:156` |
+| Redaction over-masks and under-masks in places | Not rechecked |
+| Two possible sources of truth for profiles | Not rechecked |
+| `Ack::default()` contradicts its "Always true" doc comment | Open: `Ack` still derives `Default` (so `ok: false`) at `crates/rookery-core/src/api/mod.rs:55` |
+| Omitted manifest fields take defaults instead of the machine's values | Not rechecked |
+| CI's rustup channel 1.99 is untested on GitHub runners | Open: CI has not run |
+| Single-profile run authorization | Resolved: the operator API builds a restricted synthesized team for single-profile requests |
 
 Full text of the deferred findings is in `docs/handover/ledger.md` and
 `docs/handover/task-1-rereview-1.md`.
 
-## What's next
+## History: Task 1, foundation (commits `39c34e9..7f431f3`)
 
-The daemon and CLI are integrated in the root checkout. Use the root branch for new work. See [getting started](../README.md) for the disposable fixture, and [verification results](verification-report.md) for coverage and remaining work. Keep Cargo commands serialized and run all three workspace checks before committing.
+At that checkpoint the gate passed with 104 tests, after one full Opus review,
+two fix rounds and a final re-review with 0 open findings. It delivered:
 
-Live-test rules (spec section 8):
-- Real accounts only for tiny, authorized checks.
-- Never change login state.
-- Mark any gate that wasn't actually run as unverified. Never claim it passed.
+- Cargo workspace with seven crates: `rookery-cli` (binary `rookery`),
+  `rookery-core`, `rookery-store`, `rookery-adapters`, `rookery-runtime`,
+  `rookery-server`, `rookery-tui`. The non-core crates were placeholders then.
+- `rookery-core`: typed IDs and domain types; state machines with typed
+  transition errors; traits `Store`, `ProviderAdapter`, `RuntimeManager` and
+  `Clock` (async-trait, object-safe); versioned TOML config (workspace
+  manifest plus trusted machine config) with a validator and fail-closed
+  `authorize`; `PolicyEngine`, shared with `authorize` via
+  `config/access.rs`; operator and worker API DTOs; redaction helper with
+  canary tests; error types and exit codes; canonical plan digests; constants
+  `APP_NAME = "rookery"` and `ENV_PREFIX = "ROOKERY_"`.
+- Example configs and presets: `config/*.example.toml`,
+  `config/dependencies.lock.toml` (tool pins), and presets in `swarms/`.
+- Docs: `AGENTS.md`, ADRs `docs/decisions/0001`–`0008`, and
+  `docs/contracts/{core-contracts,operator-api,worker-api}.md`.
+- `.github/workflows/ci.yml`, never run on GitHub.
+
+`docs/handover/task-1-report.md` is the implementer's report; its contract map
+describes the public API later tasks built on. The fix rounds and later
+integration changed some signatures, so read the code too.
 
 ## Files
 
 - `docs/development-plan.md`: the spec.
 - `docs/swarm-tasks.md`: the task breakdown and Global Constraints.
+- `docs/verification-report.md`: integrated verification evidence.
+- `docs/contracts/`, `docs/decisions/`: accepted interfaces and ADRs.
 - `docs/handover/ledger.md`: the full decision and review log.
 - `docs/handover/task-1-report.md`: the Task 1 report and contract map.
-- `docs/handover/task-1-rereview-1.md`: the last detailed review.
+- `docs/handover/task-1-rereview-1.md`: the last detailed Task 1 review.
 - `.superpowers/sdd/swarm-tasks/`: gitignored scratch. Per-task briefs
   (`task-N-brief.md`) with the Global Constraints prepended, plus review
   diffs.
-
-## Session handover (2026-12-20)
-
-### Integrated state
-
-The working tree was clean after commit `abe8359` (`Connect daemon scheduling, planning and worker APIs to the CLI and dashboards`). No changes were pushed. The commit integrates Tasks 1–11, including the daemon/worker/operator APIs, CLI, Ratatui terminal client, React dashboard, acceptance fixture, CI and Linux release packaging. Task 11 also adds two additive `rookery-core` changes: a durable task-result submission event carrying the submitted commit and a `Debate::questions()` accessor used to keep operator clarification IDs aligned with debate state.
-
-### Verification actually completed
-
-- `nix-shell --run 'cargo fmt --all --check'` passed.
-- `nix-shell --run 'cargo clippy --workspace --all-targets -- -D warnings'` passed.
-- `nix-shell --run 'cargo test --workspace --locked'` passed, 195 tests. Two opt-in live tests are ignored by default.
-- Dashboard build and Vitest passed, 19 tests. Embedded dashboard API tests passed, 7 tests.
-- Disposable CLI/daemon and browser smoke checks passed, including one-time browser bootstrap, authenticated status, and rejection of bootstrap-code replay.
-- The stdio MCP handshake test passed.
-- The opt-in installed-version probe passed for Claude Code, Codex, Antigravity, Qwen Code, and OpenCode.
-- The opt-in Qwen Code turn against local Ollama (`qwen3.5:4b`) passed with `LOCAL_OK`. It did not test tool use or block public egress.
-
-The full commands, evidence and caveats are in `docs/verification-report.md`.
-
-### Follow-up work
-
-Do not treat the repository as production-release verified. GitHub CI/release jobs and a production release build were not run. Live multi-provider collaboration, two accounts for one provider, OCI/VM isolation, cross-runtime networking, independent review of a deliberately defective commit, and guest cancellation remain unverified. Dependency installation reports reviewed commands for the operator and does not run them automatically.
-
-The old “Findings from the original Task 1 review” section below is historical. Check each item against current code before taking it on. In particular, single-profile run authorization has since been wired through a restricted synthesized team. Start any follow-up from the root `rookery` checkout and re-run the required checks before committing. Never push from the agent.
