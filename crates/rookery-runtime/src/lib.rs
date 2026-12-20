@@ -1,6 +1,8 @@
 //! Runtime-bound worker processes and isolated Git checkouts.
 //!
 //! See docs/contracts/runtime.md for the trusted launcher interface.
+#[cfg(unix)]
+mod checkpoint;
 mod git;
 mod launch;
 mod process;
@@ -8,7 +10,8 @@ mod process;
 use async_trait::async_trait;
 use rookery_core::{
     config::{RuntimeConfig, RuntimeKind},
-    ids::{CommitSha, ProcessId, RuntimeLabel, WorkspaceId},
+    ids::{CommitSha, ProcessId, RuntimeLabel, TaskId, WorkspaceId},
+    resilience::checkpoint::CheckpointManifest,
     timestamp::Timestamp,
     traits::runtime::*,
 };
@@ -245,6 +248,33 @@ impl RuntimeManager for Manager {
         let slot = self.slot(w).await?;
         self.idle(&slot).await?;
         git::checkpoint(&slot).await
+    }
+    async fn capture_checkpoint(
+        &self,
+        w: &Workspace,
+        task: TaskId,
+        generation: u64,
+    ) -> Result<CheckpointManifest> {
+        let slot = self.slot(w).await?;
+        self.idle(&slot).await?;
+        #[cfg(unix)]
+        return checkpoint::capture(&slot, &self.root, task, generation).await;
+        #[cfg(not(unix))]
+        {
+            let _ = (task, generation);
+            Err(RuntimeError::new(Unsupported, "checkpoint unsupported"))
+        }
+    }
+    async fn restore_checkpoint(&self, w: &Workspace, m: &CheckpointManifest) -> Result<()> {
+        let slot = self.slot(w).await?;
+        self.idle(&slot).await?;
+        #[cfg(unix)]
+        return checkpoint::restore(&slot, m).await;
+        #[cfg(not(unix))]
+        {
+            let _ = m;
+            Err(RuntimeError::new(Unsupported, "checkpoint unsupported"))
+        }
     }
     async fn cleanup(&self, w: &Workspace, mode: CleanupMode) -> Result<CleanupReport> {
         let mut slot = self.slot(w).await?;

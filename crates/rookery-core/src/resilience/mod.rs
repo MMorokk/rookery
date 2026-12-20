@@ -3,6 +3,8 @@
 //! Adapters classify a failure into an [`IncidentReport`]; the daemon decides
 //! what to do with it. Reports carry only redacted, bounded evidence.
 
+pub mod checkpoint;
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 

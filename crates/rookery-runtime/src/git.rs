@@ -39,10 +39,10 @@ async fn output(cmd: &mut Command) -> Result<Vec<u8>> {
     }
     Ok(out.stdout)
 }
-async fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(super) async fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     output(command(dir).args(args)).await
 }
-async fn head(dir: &Path) -> Result<CommitSha> {
+pub(super) async fn head(dir: &Path) -> Result<CommitSha> {
     let out = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
     CommitSha::new(String::from_utf8_lossy(&out).trim()).map_err(|_| isolation())
 }
@@ -68,7 +68,7 @@ async fn metadata(root: &Path, kind: CheckoutIsolation) -> Result<Vec<u8>> {
     }
     fs::read(file).await.map_err(io)
 }
-async fn verify(slot: &Slot) -> Result<CommitSha> {
+pub(super) async fn verify(slot: &Slot) -> Result<CommitSha> {
     let root = &slot.workspace.root;
     if metadata(root, slot.isolation).await? != slot.metadata {
         return Err(isolation());
@@ -185,7 +185,7 @@ pub(super) async fn provision(base: &Path, r: WorkspaceRequest, kind: RuntimeKin
         broker: Default::default(),
     })
 }
-async fn status(dir: &Path) -> Result<Vec<u8>> {
+pub(super) async fn status(dir: &Path) -> Result<Vec<u8>> {
     git(
         dir,
         &[
@@ -285,6 +285,7 @@ pub(super) async fn checkpoint(slot: &Slot) -> Result<Checkpoint> {
             "diff",
             "--no-ext-diff",
             "--no-textconv",
+            "--binary",
             "--full-index",
             "HEAD",
             "--",
@@ -292,7 +293,7 @@ pub(super) async fn checkpoint(slot: &Slot) -> Result<Checkpoint> {
         .await?;
         fs::remove_file(index).await.map_err(io)?;
         let text = std::str::from_utf8(&patch).map_err(|_| dirty())?;
-        if text.contains("Binary files ") || redact(text) != text {
+        if redact(text) != text {
             return Err(dirty());
         }
         if !patch.is_empty() {
@@ -365,4 +366,14 @@ pub(super) async fn cleanup(slot: &Slot, mode: CleanupMode) -> Result<CleanupRep
         removed: true,
         preserved_patch,
     })
+}
+
+/// Apply a verified patch file (binary-capable); `index` also stages it.
+pub(super) async fn apply(dir: &Path, patch: &Path, index: bool) -> Result<()> {
+    let mut cmd = command(dir);
+    cmd.args(["apply", "--binary", "--whitespace=nowarn"]);
+    if index {
+        cmd.arg("--index");
+    }
+    output(cmd.arg("--").arg(patch)).await.map(drop)
 }

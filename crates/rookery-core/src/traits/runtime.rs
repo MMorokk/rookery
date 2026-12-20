@@ -17,7 +17,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::config::RuntimeKind;
 use crate::error::ErrorCode;
-use crate::ids::{CommitSha, ProcessId, RunId, RuntimeLabel, WorkerId, WorkspaceId};
+use crate::ids::{CommitSha, ProcessId, RunId, RuntimeLabel, TaskId, WorkerId, WorkspaceId};
+use crate::resilience::checkpoint::CheckpointManifest;
 use crate::timestamp::Timestamp;
 
 /// Runtime error category.
@@ -41,6 +42,8 @@ pub enum RuntimeErrorKind {
     Unsupported,
     /// I/O failure.
     Io,
+    /// A checkpoint artifact or manifest failed verification.
+    CorruptCheckpoint,
 }
 
 /// Runtime error (messages are redacted before construction).
@@ -297,6 +300,33 @@ pub trait RuntimeManager: Send + Sync {
     async fn reconcile(&self, identity: &ProcessIdentity) -> Result<ProcessLiveness, RuntimeError>;
     /// Preserve the workspace state (commit or patch).
     async fn checkpoint(&self, workspace: &Workspace) -> Result<Checkpoint, RuntimeError>;
+    /// Capture a verifiable manifest of the workspace (staged, unstaged and
+    /// untracked state) from the workspace alone. Default: unsupported.
+    async fn capture_checkpoint(
+        &self,
+        workspace: &Workspace,
+        task: TaskId,
+        generation: u64,
+    ) -> Result<CheckpointManifest, RuntimeError> {
+        let _ = (workspace, task, generation);
+        Err(RuntimeError::new(
+            RuntimeErrorKind::Unsupported,
+            "checkpoint capture unsupported",
+        ))
+    }
+    /// Restore a manifest into a fresh workspace, verifying every artifact
+    /// before changing it and the resulting tree and index afterwards.
+    async fn restore_checkpoint(
+        &self,
+        workspace: &Workspace,
+        manifest: &CheckpointManifest,
+    ) -> Result<(), RuntimeError> {
+        let _ = (workspace, manifest);
+        Err(RuntimeError::new(
+            RuntimeErrorKind::Unsupported,
+            "checkpoint restore unsupported",
+        ))
+    }
     /// Remove a workspace safely.
     async fn cleanup(
         &self,

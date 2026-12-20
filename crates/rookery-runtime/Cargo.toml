@@ -14,6 +14,8 @@ workspace = true
 [dependencies]
 rookery-core.workspace = true
 async-trait.workspace = true
+hex.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["net", "process", "io-util", "time", "sync", "rt", "fs"] }
 
 [target.'cfg(unix)'.dependencies]
