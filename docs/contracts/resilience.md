@@ -181,6 +181,11 @@ non-finite is treated as unknown.
   so existing run JSON and digests are unchanged). It is bumped only by
   `RuntimeRecordStore::bump_coordinator_generation(run, expected)`, a CAS:
   a stale `expected` is `Conflict`, so only one lead replacement wins.
+- `Run.lead_ack: Option<LeadAck { worker, generation }>` (omitted while
+  unset) is the durable acknowledgement, written by
+  `RuntimeRecordStore::record_lead_ack(run, worker, generation)`. That call
+  is a CAS on the current generation, so a restart keeps the acknowledged
+  lead.
 - `RecoveryRecord.role` / `role_kind` (optional, omitted when absent) name
   the role a recovery relaunches. A coordinator recovery relaunches a lead.
 - `recovery::Driver::replace_lead(&run)`: `run.coordinator_generation` is the
@@ -198,35 +203,64 @@ non-finite is treated as unknown.
     handoff note is included, and its pending messages are readdressed.
 - The replacement must call `ack_lead` with exactly
   `(plan_id, current revision, coordinator_generation)` before any other
-  coordination call. The recovery is `Done` only after that ack (not on its
-  first event, unlike ruling R20 for other workers).
-  - If no ack arrives within the ack timeout, the replacement lead is itself
-    replaced.
+  coordination call. The ack is persisted first. The recovery is `Done`
+  only after that ack (not on its first event, unlike ruling R20 for other
+  workers).
+  - `LEAD_ACK_TIMEOUT` is 120 s (ruling R24), separate from R20's 30 s
+    first-event timeout. If no ack arrives in time, the replacement lead is
+    itself replaced.
+  - If the launch fails after the lead role was claimed, the lead gate,
+    the plan registry and the debate return to their previous lead, and
+    the recovery is quarantined. A never-started worker holds no role.
   - Until the ack, coordination pauses. Tasks already running continue.
+- Coordination calls are checked against the persisted ack:
+  - The calls covered: `request_worker`, `submit_plan`, `respond_finding`,
+    `request_clarification`, `send_message` and `publish_knowledge` from a
+    coordinator.
+  - A fenced lead, or a replacement that has not acknowledged yet, gets
+    `Conflict`.
+  - The check holds a fence (read side) until the call's writes are done.
+    The bump takes the write side, so a call that passed the check finishes
+    before the bump, and none passes after it.
 - An exhausted lead (a recovery-class failure while resilience is enabled or
   the profile is pooled) is replaced automatically.
-  - At most `max_failovers_per_task` replacements per run. At the cap, the
-    outcome is `NeedsReview` and coordination stays paused.
+  - At most `max_failovers_per_task` automatic replacements per run. At the
+    cap, the outcome is `NeedsReview` and coordination stays paused until
+    an operator calls `Driver::replace_lead`, which is not capped. The
+    operator CLI and API surface for it comes in Task 12.
   - A content refusal is never failed over.
 - `recovery::Driver::replace_reviewer(target, version)`, where
   `target ∈ {Plan(plan_id), Change(task_id)}` and
   `version ∈ {Revision(n), Commit(sha)}`:
   - The version must be the current revision, or the author's last submitted
     commit, else `Conflict`.
-  - The old reviewer is fenced and stopped. A partial review never counts:
-    `Debate::interrupt_review` moves the plan back to `ReviewPending` on the
-    same revision, without approving and without counting the round. A
-    replaced code reviewer's `submit_review` is `Conflict` ("stale reviewer").
+  - The old reviewer is fenced first and only then stopped:
+    - Its verdict is refused from the fence on, even while it drains.
+    - A partial review never counts: `Debate::interrupt_review` (persisted
+      before the drain) moves the plan back to `ReviewPending` on the same
+      revision, without approving and without counting the round. If the
+      review already ended, nothing is replaced (`Superseded`).
+    - A replaced code reviewer's `submit_review` is `Conflict` ("stale
+      reviewer").
+  - The code-review gate is a compare-and-set on (reviewer, SHA, epoch).
+    Each replacement opens a new epoch. A replacement whose epoch was
+    superseded never launches, so concurrent replacements leave exactly one
+    live reviewer.
   - The replacement is chosen with `planning::independent_reviewer`:
-    - never the author's route, profile or model, nor a plan revision's
-      authoring lead;
+    - never the route, profile or model of any worker that ever held the
+      task (every generation and failed-over attempt, and the recovery's
+      from/to routes), nor a plan revision's authoring lead;
     - never the replaced reviewer's route, nor a route whose bucket is
       cooling down;
     - it must be verified and Review-capable.
   - It reviews the same revision or SHA. A code reviewer's workspace is
     checked out at that SHA.
-  - Each replacement counts one failover: `record_failover`, an atomic check
-    against the caps.
+  - Each replacement counts one failover against the reviewed target
+    (ruling R25): `record_review_failover(run, "plan:<id>" | "change:<task>@<sha>", ...)`.
+    This is an atomic check against `max_failovers_per_task` per target and
+    `max_failovers_per_run`. It is reported in
+    `FailoverCounters.per_review_target` and included in `per_run`, never in
+    an author's `per_task`.
   - With no independent qualified reviewer, the outcome is
     `Waiting { Review }`, and the diagnostic says
     "no independent qualified reviewer". The approval or merge gate stays
@@ -236,8 +270,17 @@ non-finite is treated as unknown.
   lead's explicit ack never holds the pass.
 - `Scheduler::dispatch_code_reviewer(task, sha)` starts the first independent
   code reviewer of a `PendingReview` task.
-- Lead gates, review gates and the plan registry are held in memory. After a
-  daemon restart, a lead handover that was in progress becomes `NeedsReview`
-  (fail closed).
+- After a daemon restart:
+  - The acknowledged lead keeps coordinating (`Run.lead_ack`).
+  - A handover still in progress resumes from its recovery state. The lead
+    gate is rebuilt when the replacement claims the role.
+  - A handover whose replacement had already launched (its credential is
+    lost) gets a fresh handover at the next generation instead of a
+    quarantine.
+  - A bumped generation with neither an ack nor a lead recovery (a crash
+    between the two) also starts a fresh handover at startup.
+  - These recoveries proceed once the operator resumes the run.
+  - Review gates and the plan registry stay in memory: a code review in
+    progress must be dispatched again after a restart.
 - Live gate unverified: real provider CLIs following the `ack_lead`
   instruction.

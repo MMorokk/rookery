@@ -1438,6 +1438,7 @@ async fn create_run(
         created_at: now,
         updated_at: now,
         coordinator_generation: 0,
+        lead_ack: None,
     };
 
     state.store.insert_run(&run).await?;
@@ -1844,6 +1845,7 @@ async fn create_plan(
             created_at: now,
             updated_at: now,
             coordinator_generation: 0,
+            lead_ack: None,
         };
         state.store.insert_run(&run).await?;
         let planning = state

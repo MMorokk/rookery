@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::domain::plan::PlanReviewMode;
 use crate::domain::security::ScopeRef;
 use crate::domain::state::StateMachine;
-use crate::ids::{CommitSha, PlanId, ProjectId, RunId, TeamName};
+use crate::ids::{CommitSha, PlanId, ProjectId, RunId, TeamName, WorkerId};
 use crate::timestamp::Timestamp;
 
 /// Run mode (spec 6.12).
@@ -112,6 +112,20 @@ pub struct Run {
     /// before.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub coordinator_generation: u64,
+    /// The lead that acknowledged the current plan state with `ack_lead`
+    /// and the coordinator generation it acknowledged (spec 7.3). Durable,
+    /// so a restart keeps the acknowledged lead. Omitted while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_ack: Option<LeadAck>,
+}
+
+/// A durable lead acknowledgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadAck {
+    /// The acknowledged lead.
+    pub worker: WorkerId,
+    /// The coordinator generation it holds.
+    pub generation: u64,
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -159,9 +173,11 @@ mod tests {
             created_at: t,
             updated_at: t,
             coordinator_generation: 0,
+            lead_ack: None,
         };
         let old = serde_json::to_value(&run).unwrap();
         assert!(old.get("coordinator_generation").is_none());
+        assert!(old.get("lead_ack").is_none());
         let back: Run = serde_json::from_value(old).unwrap();
         assert_eq!(back, run);
         run.coordinator_generation = 2;

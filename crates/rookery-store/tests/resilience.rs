@@ -636,6 +636,7 @@ fn run(id: RunId) -> rookery_core::domain::run::Run {
         created_at: at(0),
         updated_at: at(0),
         coordinator_generation: 0,
+        lead_ack: None,
     }
 }
 
@@ -678,27 +679,78 @@ async fn coordinator_generation_cas_only_one_winner() {
 }
 
 #[tokio::test]
-async fn record_failover_counts_atomically_up_to_the_caps() {
+async fn review_failovers_count_per_target_and_toward_the_run_cap() {
     let dir = tempfile::tempdir().unwrap();
     let db = SqliteStore::open(dir.path()).await.unwrap();
     let run_id = RunId::new();
-    let (a, b) = (task(run_id), task(run_id));
-    db.insert_tasks(&[a.clone(), b.clone()]).await.unwrap();
-    let c = db.record_failover(a.id, 2, 3).await.unwrap();
-    assert_eq!((c.per_task.get(&a.id), c.per_run), (Some(&1), 1));
-    db.record_failover(a.id, 2, 3).await.unwrap();
-    // Per-task cap.
+    let a = task(run_id);
+    db.insert_tasks(std::slice::from_ref(&a)).await.unwrap();
+    let c = db
+        .record_review_failover(run_id, "plan:p1", 2, 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        (c.per_review_target.get("plan:p1"), c.per_run),
+        (Some(&1), 1)
+    );
+    // Reviewer replacements never count against an author's task.
+    assert!(c.per_task.is_empty());
+    db.record_review_failover(run_id, "plan:p1", 2, 3)
+        .await
+        .unwrap();
+    // Per-target cap.
     assert!(matches!(
-        db.record_failover(a.id, 2, 3).await,
+        db.record_review_failover(run_id, "plan:p1", 2, 3).await,
         Err(StoreError::CapacityExceeded(_))
     ));
-    db.record_failover(b.id, 2, 3).await.unwrap();
+    db.record_review_failover(run_id, "change:t@abc", 2, 3)
+        .await
+        .unwrap();
     // Per-run cap: nothing counted on refusal.
     assert!(matches!(
-        db.record_failover(b.id, 2, 3).await,
+        db.record_review_failover(run_id, "change:t@def", 2, 3)
+            .await,
         Err(StoreError::CapacityExceeded(_))
     ));
     let c = db.failover_counters(run_id).await.unwrap();
     assert_eq!(c.per_run, 3);
-    assert_eq!(c.per_task.get(&b.id), Some(&1));
+    assert_eq!(c.per_review_target.get("change:t@abc"), Some(&1));
+    assert!(!c.per_review_target.contains_key("change:t@def"));
+}
+
+#[tokio::test]
+async fn lead_ack_is_durable_and_fenced_by_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = run(RunId::new());
+    let (w1, w2) = (
+        rookery_core::ids::WorkerId::new(),
+        rookery_core::ids::WorkerId::new(),
+    );
+    {
+        let db = SqliteStore::open(dir.path()).await.unwrap();
+        db.insert_run(&r).await.unwrap();
+        // A stale generation is refused.
+        assert!(matches!(
+            db.record_lead_ack(r.id, w1, 1).await,
+            Err(StoreError::Conflict(_))
+        ));
+        db.bump_coordinator_generation(r.id, 0).await.unwrap();
+        db.record_lead_ack(r.id, w1, 1).await.unwrap();
+        db.bump_coordinator_generation(r.id, 1).await.unwrap();
+        assert!(matches!(
+            db.record_lead_ack(r.id, w2, 1).await,
+            Err(StoreError::Conflict(_))
+        ));
+    }
+    // Survives a reopen; the ack names the generation it was given at.
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let stored = db.get_run(r.id).await.unwrap();
+    assert_eq!(stored.coordinator_generation, 2);
+    assert_eq!(
+        stored.lead_ack,
+        Some(rookery_core::domain::run::LeadAck {
+            worker: w1,
+            generation: 1
+        })
+    );
 }

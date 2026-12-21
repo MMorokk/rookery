@@ -1330,6 +1330,7 @@ async fn e2e_local_inference_saturation_queues_without_cloud_fallback() {
             created_at: now,
             updated_at: now,
             coordinator_generation: 0,
+            lead_ack: None,
         })
         .await
         .unwrap();
@@ -1427,6 +1428,7 @@ async fn e2e_dynamic_spawning_and_pause_stop_patch_retention() {
             created_at: now,
             updated_at: now,
             coordinator_generation: 0,
+            lead_ack: None,
         })
         .await
         .unwrap();
@@ -1599,6 +1601,7 @@ async fn e2e_restart_reconciliation_marks_interrupted_and_requeues_messages() {
                 created_at: now,
                 updated_at: now,
                 coordinator_generation: 0,
+                lead_ack: None,
             })
             .await
             .unwrap();
@@ -1826,6 +1829,7 @@ async fn e2e_dag_cycle_rejected_and_dependency_order_enforced() {
             created_at: now,
             updated_at: now,
             coordinator_generation: 0,
+            lead_ack: None,
         })
         .await
         .unwrap();
@@ -2003,6 +2007,7 @@ async fn e2e_plan_gate_blocks_writers_until_approved_and_daemon_stop_checkpoints
             created_at: now,
             updated_at: now,
             coordinator_generation: 0,
+            lead_ack: None,
         })
         .await
         .unwrap();

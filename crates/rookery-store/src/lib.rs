@@ -1523,13 +1523,22 @@ impl RuntimeRecordStore for SqliteStore {
     async fn bump_coordinator_generation(&self, run: RunId, expected: u64) -> StoreResult<Run> {
         self.bump_coordinator_generation_impl(run, expected).await
     }
-    async fn record_failover(
+    async fn record_lead_ack(
         &self,
-        task: TaskId,
-        max_per_task: u32,
+        run: RunId,
+        worker: WorkerId,
+        generation: u64,
+    ) -> StoreResult<Run> {
+        self.record_lead_ack_impl(run, worker, generation).await
+    }
+    async fn record_review_failover(
+        &self,
+        run: RunId,
+        target: &str,
+        max_per_target: u32,
         max_per_run: u32,
     ) -> StoreResult<FailoverCounters> {
-        self.record_failover_impl(task, max_per_task, max_per_run)
+        self.record_review_failover_impl(run, target, max_per_target, max_per_run)
             .await
     }
     async fn upsert_workspace(&self, workspace: &Workspace) -> StoreResult<()> {

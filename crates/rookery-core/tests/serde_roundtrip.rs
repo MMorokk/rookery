@@ -43,6 +43,7 @@ fn records_round_trip() {
         created_at: t(),
         updated_at: t(),
         coordinator_generation: 0,
+        lead_ack: None,
     };
     round_trip(&run);
 
@@ -193,6 +194,7 @@ fn api_dtos_round_trip() {
             created_at: t(),
             updated_at: t(),
             coordinator_generation: 0,
+            lead_ack: None,
         },
     };
     round_trip(&resp);

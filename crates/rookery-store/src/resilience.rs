@@ -3,6 +3,7 @@
 //! usage idempotency and effect intents. Every write goes through `put`, so
 //! the `encode()` redaction guard covers every persisted string.
 use super::*;
+use rookery_core::domain::run::LeadAck;
 use rookery_core::ids::AttemptId;
 use rookery_core::resilience::{
     AttemptRecord, CooldownRecord, EffectIntent, EffectState, FailoverCounters, FailoverDelta,
@@ -16,6 +17,34 @@ struct FailoverRow {
     task: TaskId,
     failovers: u32,
     retries: u32,
+}
+
+/// Reviewer replacements of one reviewed target (ruling R25).
+#[derive(Serialize, Deserialize)]
+struct ReviewFailoverRow {
+    target: String,
+    failovers: u32,
+}
+
+/// A run's failover counters: per task, per review target, and their sum.
+async fn counters(db: &mut Db, run: RunId) -> StoreResult<FailoverCounters> {
+    let mut out = FailoverCounters::default();
+    for row in list::<FailoverRow>(db, "failover", Some(run.to_string())).await? {
+        if row.failovers > 0 {
+            out.per_task.insert(row.task, row.failovers);
+            out.per_run += row.failovers;
+        }
+        if row.retries > 0 {
+            out.retries.insert(row.task, row.retries);
+        }
+    }
+    for row in list::<ReviewFailoverRow>(db, "review_failover", Some(run.to_string())).await? {
+        if row.failovers > 0 {
+            out.per_review_target.insert(row.target, row.failovers);
+            out.per_run += row.failovers;
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -150,17 +179,7 @@ impl SqliteStore {
     pub(crate) async fn failover_counters_impl(&self, run: RunId) -> StoreResult<FailoverCounters> {
         let mut guard = self.db.lock().await;
         let db: &mut Db = &mut guard;
-        let mut out = FailoverCounters::default();
-        for row in list::<FailoverRow>(db, "failover", Some(run.to_string())).await? {
-            if row.failovers > 0 {
-                out.per_task.insert(row.task, row.failovers);
-                out.per_run += row.failovers;
-            }
-            if row.retries > 0 {
-                out.retries.insert(row.task, row.retries);
-            }
-        }
-        Ok(out)
+        counters(db, run).await
     }
 
     pub(crate) async fn record_usage_once_impl(
@@ -309,43 +328,46 @@ impl SqliteStore {
         .await
     }
 
-    pub(crate) async fn record_failover_impl(
+    pub(crate) async fn record_lead_ack_impl(
         &self,
-        task: TaskId,
-        max_per_task: u32,
+        run: RunId,
+        worker: WorkerId,
+        generation: u64,
+    ) -> StoreResult<Run> {
+        self.write(async |db| {
+            let mut row: Run = get(db, "run", run).await?;
+            ensure(row.coordinator_generation == generation)?;
+            row.lead_ack = Some(LeadAck { worker, generation });
+            put(db, "run", run, &row.project, &row, true).await?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub(crate) async fn record_review_failover_impl(
+        &self,
+        run: RunId,
+        target: &str,
+        max_per_target: u32,
         max_per_run: u32,
     ) -> StoreResult<FailoverCounters> {
         self.write(async |db| {
-            let t: Task = get(db, "task", task).await?;
-            let rows = list::<FailoverRow>(db, "failover", Some(t.run_id.to_string())).await?;
-            let per_run: u32 = rows.iter().map(|r| r.failovers).sum();
-            let mut row = rows
-                .into_iter()
-                .find(|r| r.task == task)
-                .unwrap_or(FailoverRow {
-                    task,
+            let before = counters(db, run).await?;
+            let mut row = find::<ReviewFailoverRow>(db, "review_failover", target)
+                .await?
+                .unwrap_or(ReviewFailoverRow {
+                    target: target.to_owned(),
                     failovers: 0,
-                    retries: 0,
                 });
-            if row.failovers >= max_per_task || per_run >= max_per_run {
+            if row.failovers >= max_per_target || before.per_run >= max_per_run {
                 return Err(StoreError::CapacityExceeded(format!(
-                    "failover cap reached (task {}/{max_per_task}, run {per_run}/{max_per_run})",
-                    row.failovers
+                    "failover cap reached (review target {}/{max_per_target}, run {}/{max_per_run})",
+                    row.failovers, before.per_run
                 )));
             }
             row.failovers += 1;
-            put(db, "failover", task, t.run_id, &row, true).await?;
-            let mut out = FailoverCounters::default();
-            for r in list::<FailoverRow>(db, "failover", Some(t.run_id.to_string())).await? {
-                if r.failovers > 0 {
-                    out.per_task.insert(r.task, r.failovers);
-                    out.per_run += r.failovers;
-                }
-                if r.retries > 0 {
-                    out.retries.insert(r.task, r.retries);
-                }
-            }
-            Ok(out)
+            put(db, "review_failover", target, run, &row, true).await?;
+            counters(db, run).await
         })
         .await
     }

@@ -859,6 +859,7 @@ async fn operator_api_profiles_scopes_routing_plans_and_sse_resume() {
             created_at: now,
             updated_at: now,
             coordinator_generation: 0,
+            lead_ack: None,
         })
         .await
         .unwrap();
@@ -1239,6 +1240,7 @@ async fn worker_api_and_mcp_boundaries_and_messaging() {
                 created_at: now,
                 updated_at: now,
                 coordinator_generation: 0,
+                lead_ack: None,
             })
             .await
             .unwrap();

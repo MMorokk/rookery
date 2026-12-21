@@ -362,6 +362,10 @@ pub struct FailoverCounters {
     /// Transient retries per task.
     #[serde(default)]
     pub retries: BTreeMap<TaskId, u32>,
+    /// Reviewer replacements per reviewed target (`plan:<id>` or
+    /// `change:<task>@<sha>`), also counted in `per_run`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_review_target: BTreeMap<String, u32>,
 }
 
 /// Counter increments committed with a dispatch intent.

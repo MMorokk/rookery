@@ -457,6 +457,8 @@ pub struct DryRunReport {
 }
 
 /// `POST /v1/runs` response.
+// A one-shot response: boxing `Run` would change the public API for no gain.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CreateRunResponse {

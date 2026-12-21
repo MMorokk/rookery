@@ -592,15 +592,26 @@ pub trait RuntimeRecordStore: Send + Sync {
     async fn bump_coordinator_generation(&self, _run: RunId, _expected: u64) -> StoreResult<Run> {
         unsupported()
     }
-    /// Count one failover for `task` without a dispatch intent (a replaced
-    /// reviewer, whose replacement is not a new assignment of the task).
-    /// Atomic with the cap check: `CapacityExceeded` and nothing counted when
-    /// the task already has `max_per_task` or its run `max_per_run`
-    /// failovers. Returns the counters after the increment.
-    async fn record_failover(
+    /// Persist that `worker` acknowledged the plan state at coordinator
+    /// `generation`. `Conflict` unless the run is still at that generation.
+    async fn record_lead_ack(
         &self,
-        _task: TaskId,
-        _max_per_task: u32,
+        _run: RunId,
+        _worker: WorkerId,
+        _generation: u64,
+    ) -> StoreResult<Run> {
+        unsupported()
+    }
+    /// Count one reviewer replacement against the reviewed `target`
+    /// (`plan:<id>` or `change:<task>@<sha>`; ruling R25), without a dispatch
+    /// intent. Atomic with the cap check: `CapacityExceeded` and nothing
+    /// counted when the target already has `max_per_target` or the run
+    /// `max_per_run` failovers. Returns the counters after the increment.
+    async fn record_review_failover(
+        &self,
+        _run: RunId,
+        _target: &str,
+        _max_per_target: u32,
         _max_per_run: u32,
     ) -> StoreResult<FailoverCounters> {
         unsupported()

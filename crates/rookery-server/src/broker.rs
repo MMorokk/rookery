@@ -104,6 +104,8 @@ impl WorkerBroker {
         caller: &WorkerScope,
         req: SendMessageRequest,
     ) -> Result<SendMessageResponse, ServerError> {
+        // A fenced or not yet acknowledged lead does not message peers.
+        let _fence = self.state.scheduler.check_coordinator(caller).await?;
         if req.body.len() > MAX_MESSAGE_BODY_BYTES {
             return Err(ServerError::bad_request(format!(
                 "message body exceeds {} byte limit",
@@ -398,7 +400,8 @@ impl WorkerBroker {
                 "only the coordinator/lead role may request additional workers",
             ));
         }
-        self.state.scheduler.check_coordinator(caller).await?;
+        let _fence = self.state.scheduler.check_coordinator(caller).await?;
+        self.state.scheduler.pause_at("coordinator-checked").await;
         self.state
             .scheduler
             .handle_worker_request(caller, req)
@@ -413,6 +416,8 @@ impl WorkerBroker {
         key: String,
         req: PublishKnowledgeRequest,
     ) -> Result<KnowledgeResponse, ServerError> {
+        // Nor does it publish shared knowledge.
+        let _fence = self.state.scheduler.check_coordinator(caller).await?;
         if key.trim().is_empty() || key.len() > 256 {
             return Err(ServerError::bad_request(
                 "knowledge key must be 1..=256 characters",
@@ -548,8 +553,8 @@ impl WorkerBroker {
             ));
         }
         // Once a reviewer was replaced, only the current one may review.
-        if let Some((current, _)) = self.state.scheduler.review_gates.lock().await.get(&task_id) {
-            if *current != Some(caller.worker_id) {
+        if let Some(gate) = self.state.scheduler.review_gates.lock().await.get(&task_id) {
+            if gate.worker != Some(caller.worker_id) {
                 return Err(ServerError::conflict(
                     "stale reviewer: this review was handed to another reviewer",
                 ));
@@ -757,7 +762,8 @@ impl WorkerBroker {
                 "only the assigned lead may submit plan revisions",
             ));
         }
-        self.state.scheduler.check_coordinator(caller).await?;
+        let _fence = self.state.scheduler.check_coordinator(caller).await?;
+        self.state.scheduler.pause_at("coordinator-checked").await;
         let plan_id = Self::require_plan_id(caller)?;
         let mut plan = self.state.store.get_plan(plan_id).await?;
         if req.based_on != plan.current_revision {
@@ -1006,7 +1012,8 @@ impl WorkerBroker {
                 "only the assigned lead may respond to plan review findings",
             ));
         }
-        self.state.scheduler.check_coordinator(caller).await?;
+        let _fence = self.state.scheduler.check_coordinator(caller).await?;
+        self.state.scheduler.pause_at("coordinator-checked").await;
         let plan_id = Self::require_plan_id(caller)?;
         let response = redact(req.response.trim()).into_owned();
         if response.is_empty() {
@@ -1045,7 +1052,8 @@ impl WorkerBroker {
                 "only the assigned lead may request clarifications",
             ));
         }
-        self.state.scheduler.check_coordinator(caller).await?;
+        let _fence = self.state.scheduler.check_coordinator(caller).await?;
+        self.state.scheduler.pause_at("coordinator-checked").await;
         if req.questions.is_empty() {
             return Err(ServerError::bad_request(
                 "at least one clarification question is required",
