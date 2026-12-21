@@ -2762,6 +2762,58 @@ mod lead_and_reviewer {
     }
 
     #[tokio::test]
+    async fn rf02_lead_capacity_wait_wakes_while_planning() {
+        // The only route runs out while the lead plans: the lead's recovery
+        // waits for capacity and must wake although the run is still Planning.
+        let mut setup = lead_setup(vec![claude("a", "acct-a", 1, "fail-once:quota-typed:120")]);
+        setup.manual_clock = true;
+        let h = Harness::start(setup).await;
+        let broker = WorkerBroker::new(h.state.clone());
+        let (run, plan) = start_planning(&h, PlanReviewMode::Off).await;
+        wait_for(Duration::from_secs(20), || async {
+            lead_task_recovery(&h, run)
+                .await
+                .is_some_and(|r| is_capacity_wait(&r.state))
+        })
+        .await;
+        let first = workers_of(&h, run, RoleKind::Coordinator).await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            h.state.store.get_run(run).await.unwrap().state,
+            RunState::Planning
+        );
+
+        h.advance(Duration::from_secs(130));
+        assert_eq!(h.state.scheduler.evaluate_waits().await.unwrap(), 1);
+        let new = wait_live(&h, run, RoleKind::Coordinator, &[first[0].id]).await;
+        let gen = h
+            .state
+            .store
+            .get_run(run)
+            .await
+            .unwrap()
+            .coordinator_generation;
+        assert_eq!(gen, 1);
+        broker
+            .ack_lead(
+                &scope(&new, Some(plan)),
+                AckLeadRequest {
+                    plan_id: Some(plan),
+                    revision: RevisionNumber(0),
+                    coordinator_generation: gen,
+                },
+            )
+            .await
+            .unwrap();
+        wait_for(Duration::from_secs(20), || async {
+            lead_task_recovery(&h, run)
+                .await
+                .is_some_and(|r| r.state == RecoveryState::Done)
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn rf02_stale_lead_token_rejected() {
         let h = Harness::start(lead_setup(vec![
             claude("a", "acct-a", 1, "ok"),

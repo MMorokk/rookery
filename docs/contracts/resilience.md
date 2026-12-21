@@ -231,6 +231,9 @@ non-finite is treated as unknown.
     `Waiting { Review }`, and the diagnostic says
     "no independent qualified reviewer". The approval or merge gate stays
     closed, while evidence collection and unrelated tasks continue.
+- A lead recovery waiting for capacity wakes while the run is still
+  `Planning`. The wake pass starts its resume in the background, so the
+  lead's explicit ack never holds the pass.
 - `Scheduler::dispatch_code_reviewer(task, sha)` starts the first independent
   code reviewer of a `PendingReview` task.
 - Lead gates, review gates and the plan registry are held in memory. After a

@@ -4264,7 +4264,11 @@ impl Scheduler {
                 let _ = driver.resume(t.id).await;
                 continue;
             }
-            if run.state != RunState::Running || reason != RecoveryWait::Capacity {
+            // A lead's recovery also wakes while its run is still planning.
+            let active = run.state == RunState::Running
+                || (run.state == RunState::Planning
+                    && rec.role_kind == Some(RoleKind::Coordinator));
+            if !active || reason != RecoveryWait::Capacity {
                 continue;
             }
             let policy = self.effective_policy_for_run(run).await?;
@@ -4281,6 +4285,16 @@ impl Scheduler {
                         continue;
                     }
                 }
+            }
+            if rec.role_kind == Some(RoleKind::Coordinator) {
+                // A replacement lead acknowledges explicitly (up to the ack
+                // timeout): never hold the wake pass for it. Counted as started.
+                let id = t.id;
+                tokio::spawn(async move {
+                    let _ = driver.resume(id).await;
+                });
+                resumed += 1;
+                continue;
             }
             if let Ok(RecoveryOutcome::Resumed { .. }) = driver.resume(t.id).await {
                 resumed += 1;
