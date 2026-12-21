@@ -560,6 +560,7 @@ impl WorkerBroker {
                 ));
             }
         }
+        self.state.scheduler.pause_at("review-checked").await;
         if task.assigned_worker == Some(caller.worker_id) {
             return Err(ServerError::forbidden(
                 "a worker cannot review its own implementation",
@@ -620,6 +621,17 @@ impl WorkerBroker {
             findings: req.findings,
             reviewed_at: now,
         };
+        // Checked again at the write, under the gate lock held across it: a
+        // replacement that took the gate since the check above wins.
+        let mut gates = self.state.scheduler.review_gates.lock().await;
+        if gates
+            .get(&task_id)
+            .is_some_and(|g| g.worker != Some(caller.worker_id) || g.commit != req.commit)
+        {
+            return Err(ServerError::conflict(
+                "stale reviewer: this review was handed to another reviewer",
+            ));
+        }
         self.state.store.insert_code_review(&review).await?;
 
         let target = match req.verdict {
@@ -632,6 +644,9 @@ impl WorkerBroker {
             .store
             .transition_task(task_id, TaskState::PendingReview, target, now)
             .await?;
+        // The review is complete: the next commit is reviewed afresh.
+        gates.remove(&task_id);
+        drop(gates);
         self.state
             .events
             .emit(

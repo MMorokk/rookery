@@ -21,6 +21,7 @@ use rookery_core::{
         worker::{AckLeadRequest, RequestWorkerRequest, RequestWorkerResponse},
     },
     config::{EffectivePolicy, ResiliencePolicy, ResolvedRole, RouteSelection, RuntimeKind},
+    domain::plan::PlanState,
     domain::{
         approval::{Approval, ApprovalState, ApprovalSubject},
         budget::{Provenance, Reservation, ReservationState, UsageRecord},
@@ -38,6 +39,7 @@ use rookery_core::{
         ApprovalId, AttemptId, CommitSha, ProcessId, ProviderRequestId, ReservationId, RoleName,
         RouteId, RunId, ScopeId, TaskId, WorkerId,
     },
+    planning::{Debate, DebateParts},
     policy::{PolicyDecision, PolicyEngine},
     redact::redact,
     resilience::{
@@ -165,6 +167,9 @@ pub(crate) struct ReviewGate {
     pub(crate) worker: Option<WorkerId>,
     pub(crate) commit: CommitSha,
     pub(crate) epoch: u64,
+    /// A replacement holds the current epoch and has not launched yet: a
+    /// concurrent replacement or initial dispatch defers to it.
+    pub(crate) replacing: bool,
 }
 
 /// The current lead of a run and whether it acknowledged the plan state it
@@ -232,10 +237,10 @@ pub struct Scheduler {
     pub(crate) lead_gates: Mutex<HashMap<RunId, LeadGate>>,
     /// Assigned code reviewer and exact SHA per task under review.
     pub(crate) review_gates: Mutex<HashMap<TaskId, ReviewGate>>,
-    /// Coordination fence: coordinator calls hold the read side across their
-    /// check and writes; a lead replacement bumps the generation under the
-    /// write side.
-    pub(crate) coord_fence: Arc<RwLock<()>>,
+    /// Coordination fences, one per run: coordinator calls hold the read
+    /// side across their check and writes; a lead replacement bumps the
+    /// generation under the write side.
+    coord_fences: Mutex<HashMap<RunId, Arc<RwLock<()>>>>,
     ack_timeout: Mutex<Duration>,
     /// Recent output of each live worker, the source of a handoff note.
     journals: Mutex<HashMap<WorkerId, String>>,
@@ -296,7 +301,7 @@ impl Scheduler {
             acks: Mutex::new(HashMap::new()),
             lead_gates: Mutex::new(HashMap::new()),
             review_gates: Mutex::new(HashMap::new()),
-            coord_fence: Arc::new(RwLock::new(())),
+            coord_fences: Mutex::new(HashMap::new()),
             ack_timeout: Mutex::new(Duration::from_secs(30)),
             journals: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-seams")]
@@ -3132,16 +3137,21 @@ impl Scheduler {
             )));
         }
 
+        // A run whose plan is not approved yet goes back to planning, never
+        // to execution: plan review restarts and a lead's finished turn
+        // cannot end it.
+        let target = if self.restore_planning(&run).await? {
+            RunState::Planning
+        } else {
+            RunState::Running
+        };
         // Re-evaluate only this run's tasks: quota and local-compute waits go
         // back to the queue (where the health registry still applies). Global
         // bucket health is not cleared, and a task owned by a recovery stays
         // with its driver: a deadline or review wait needs `recovery resume`.
         let tasks = self.store.list_tasks(run_id).await?;
         // Transition first: a lost CAS must not release the pause.
-        let updated = self
-            .store
-            .transition_run(run_id, prev, RunState::Running, now)
-            .await?;
+        let updated = self.store.transition_run(run_id, prev, target, now).await?;
         let _ = self.health.release_run(run_id).await;
         for t in tasks {
             let owned = matches!(
@@ -3168,15 +3178,151 @@ impl Scheduler {
                 Actor::Operator,
                 EventKind::RunStateChanged {
                     from: prev,
-                    to: RunState::Running,
+                    to: target,
                     reason: Some("resumed by operator".into()),
                 },
             )
             .await?;
 
+        self.resume_lead_recoveries(run_id).await;
+        if target == RunState::Planning {
+            let reviewing = match run.plan_id {
+                Some(plan_id) => self
+                    .store
+                    .get_plan(plan_id)
+                    .await
+                    .is_ok_and(|p| p.state == PlanState::ReviewPending),
+                None => false,
+            };
+            if reviewing {
+                let sched = Arc::clone(self);
+                tokio::spawn(async move {
+                    if let Err(e) = sched.dispatch_planner(run_id, true).await {
+                        let _ = sched
+                            .events
+                            .emit(
+                                Some(run_id),
+                                Actor::Daemon,
+                                EventKind::Diagnostic {
+                                    level: "warn".into(),
+                                    message: redact(&format!(
+                                        "plan review could not restart: {}",
+                                        e.message
+                                    ))
+                                    .into_owned(),
+                                },
+                            )
+                            .await;
+                    }
+                });
+            }
+        }
         self.notify_run(run_id);
         self.wake_notify.notify_one();
         Ok(updated)
+    }
+
+    /// Whether `run` is still planning: its plan has no approval yet. After a
+    /// restart the in-memory plan registry is rebuilt from the store (see
+    /// `Debate::restore`), so the lead and plan review carry on.
+    async fn restore_planning(&self, run: &Run) -> Result<bool, ServerError> {
+        let Some(plan_id) = run.plan_id else {
+            return Ok(false);
+        };
+        let plan = self.store.get_plan(plan_id).await?;
+        if !matches!(
+            plan.state,
+            PlanState::Draft
+                | PlanState::ReviewPending
+                | PlanState::Reviewing
+                | PlanState::WaitingClarification
+                | PlanState::Revised
+                | PlanState::Ready
+        ) {
+            return Ok(false);
+        }
+        if self.plans.lock().await.debates.contains_key(&plan_id) {
+            return Ok(true);
+        }
+        let policy = self.effective_policy_for_run(run).await?;
+        let lead = match run.lead_ack {
+            Some(ack) => Some(ack.worker),
+            None => self
+                .store
+                .list_workers(run.id)
+                .await?
+                .into_iter()
+                .filter(|w| w.role_kind == RoleKind::Coordinator)
+                .max_by_key(|w| w.created_at)
+                .map(|w| w.id),
+        }
+        .unwrap_or_else(WorkerId::new);
+        let now = self.clock.now();
+        let debate = Debate::restore(
+            &policy,
+            DebateParts {
+                plan: plan.clone(),
+                lead,
+                revisions: self.store.list_revisions(plan_id).await?,
+                findings: self.store.list_findings(plan_id, None).await?,
+                questions: self.store.list_questions(plan_id, false).await?,
+                decisions: self.store.list_decisions(None, Some(plan_id)).await?,
+            },
+            now,
+        );
+        let restored = debate.plan().clone();
+        if restored.state != plan.state {
+            self.store.update_plan(&restored, plan.state).await?;
+            let _ = self
+                .events
+                .emit(
+                    Some(run.id),
+                    Actor::Daemon,
+                    EventKind::PlanStateChanged {
+                        plan_id,
+                        from: plan.state,
+                        to: restored.state,
+                    },
+                )
+                .await;
+        }
+        // Whether the run executes on approval is not durable: after a
+        // restart an approval never starts execution on its own.
+        let mut reg = self.plans.lock().await;
+        reg.debates.entry(plan_id).or_insert(debate);
+        reg.leads.entry(plan_id).or_insert(lead);
+        reg.planning_runs.entry(plan_id).or_insert((run.id, false));
+        Ok(true)
+    }
+
+    /// Resume the lead recoveries of `run` a restart left in a transient
+    /// state, also when their carrier task already ended.
+    async fn resume_lead_recoveries(self: &Arc<Self>, run: RunId) {
+        let Ok(tasks) = self.store.list_tasks(run).await else {
+            return;
+        };
+        for t in tasks {
+            let Ok(Some(rec)) = self.store.get_recovery(t.id).await else {
+                continue;
+            };
+            let transient = matches!(
+                rec.state,
+                RecoveryState::Draining
+                    | RecoveryState::Checkpointed
+                    | RecoveryState::Reserved
+                    | RecoveryState::Restoring
+            );
+            if transient
+                && rec.generation == t.generation
+                && rec.role_kind == Some(RoleKind::Coordinator)
+            {
+                let driver = Driver::new(Arc::clone(self));
+                let id = t.id;
+                tokio::spawn(async move {
+                    let _ = driver.resume(id).await;
+                });
+            }
+        }
     }
 
     /// A pause entry was released (run ended, startup prune): reopened buckets
@@ -4565,6 +4711,17 @@ impl Scheduler {
     /// the call's writes are done. A lead replacement bumps the generation
     /// only under the write side, so a call that passed the check finishes
     /// before the bump and none passes after it.
+    /// The coordination fence of `run` (see `coord_fences`).
+    pub(crate) async fn coord_fence(&self, run: RunId) -> Arc<RwLock<()>> {
+        Arc::clone(
+            self.coord_fences
+                .lock()
+                .await
+                .entry(run)
+                .or_insert_with(|| Arc::new(RwLock::new(()))),
+        )
+    }
+
     pub(crate) async fn check_coordinator(
         &self,
         caller: &WorkerScope,
@@ -4572,7 +4729,7 @@ impl Scheduler {
         if caller.role_kind != RoleKind::Coordinator {
             return Ok(None);
         }
-        let fence = Arc::clone(&self.coord_fence).read_owned().await;
+        let fence = self.coord_fence(caller.run_id).await.read_owned().await;
         let run = self.store.get_run(caller.run_id).await?;
         if run.coordinator_generation == 0 {
             return Ok(Some(fence));
@@ -4612,7 +4769,7 @@ impl Scheduler {
                 "only a replacement lead acknowledges a lead handover",
             ));
         }
-        let _fence = Arc::clone(&self.coord_fence).read_owned().await;
+        let _fence = self.coord_fence(caller.run_id).await.read_owned().await;
         let run = self.store.get_run(caller.run_id).await?;
         let current = match run.plan_id {
             Some(plan_id) => (
@@ -4797,12 +4954,13 @@ impl Scheduler {
         let author = self.store.get_worker(author_id).await?;
         // Every route that ever held the task (earlier generations, failed
         // over attempts) authored part of the change: none may review it.
+        // Reviewers of the task (earlier commits or epochs) authored nothing.
         let mut holder_routes: BTreeSet<RouteId> = self
             .store
             .list_workers(run.id)
             .await?
             .into_iter()
-            .filter(|w| w.task_id == Some(task_id))
+            .filter(|w| w.task_id == Some(task_id) && w.role_kind != RoleKind::Reviewer)
             .filter_map(|w| w.route)
             .collect();
         if let Some(rec) = self.store.get_recovery(task_id).await? {
@@ -4841,6 +4999,16 @@ impl Scheduler {
                 .as_ref()
                 .and_then(|r| router.catalog().get(r).cloned())
                 .ok_or_else(|| ServerError::conflict("the author's route is unknown"))?;
+            // Fail closed: independence from a holder whose route is no
+            // longer known cannot be checked.
+            if let Some(unknown) = holder_routes
+                .iter()
+                .find(|r| router.catalog().get(*r).is_none())
+            {
+                return Ok(PlannerDispatch::Blocked(format!(
+                    "route {unknown} that worked on the change is unknown: reviewer independence cannot be verified"
+                )));
+            }
             let holders: Vec<_> = holder_routes
                 .iter()
                 .filter_map(|r| router.catalog().get(r).cloned())
@@ -4990,16 +5158,34 @@ impl Scheduler {
         if !gate_open(gates.get(&task), commit, epoch) {
             return false;
         }
-        let epoch = gates.get(&task).map_or(0, |g| g.epoch);
+        // A new commit opens a new review epoch.
+        let epoch = gates.get(&task).map_or(0, |g| {
+            if g.commit == *commit {
+                g.epoch
+            } else {
+                g.epoch + 1
+            }
+        });
         gates.insert(
             task,
             ReviewGate {
                 worker: Some(worker),
                 commit: commit.clone(),
                 epoch,
+                replacing: false,
             },
         );
         true
+    }
+
+    /// The replacement holding `epoch` of `task`'s review gate finished
+    /// (launched, blocked or gave up): another may follow.
+    pub(crate) async fn end_review_replacement(&self, task: TaskId, epoch: u64) {
+        if let Some(g) = self.review_gates.lock().await.get_mut(&task) {
+            if g.epoch == epoch {
+                g.replacing = false;
+            }
+        }
     }
 
     /// Release a claimed review gate whose reviewer never started.
@@ -5012,11 +5198,13 @@ impl Scheduler {
     }
 }
 
-/// See [`Scheduler::review_gate_open`].
+/// See [`Scheduler::review_gate_open`]. A review of a new commit is a new
+/// review: the gate of an earlier commit never holds it.
 fn gate_open(gate: Option<&ReviewGate>, commit: &CommitSha, epoch: Option<u64>) -> bool {
     match (gate, epoch) {
         (None, None) => true,
-        (Some(g), None) => g.worker.is_none() && g.commit == *commit,
+        (Some(g), None) if g.commit != *commit => true,
+        (Some(g), None) => g.worker.is_none() && !g.replacing,
         (Some(g), Some(e)) => g.epoch == e && g.worker.is_none() && g.commit == *commit,
         (None, Some(_)) => false,
     }

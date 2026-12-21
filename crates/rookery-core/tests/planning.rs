@@ -336,3 +336,77 @@ fn interrupted_review_never_approves_and_keeps_findings() {
     assert_eq!(input.revision.revision, RevisionNumber::FIRST);
     assert_eq!(input.findings.len(), 1);
 }
+
+fn parts(d: &Debate, lead: WorkerId, revisions: Vec<PlanRevision>) -> DebateParts {
+    DebateParts {
+        plan: d.plan().clone(),
+        lead,
+        revisions,
+        findings: d.findings().to_vec(),
+        questions: d.questions().to_vec(),
+        decisions: d.decisions().to_vec(),
+    }
+}
+
+#[test]
+fn restored_debate_re_earns_an_unrecorded_review() {
+    // A review in progress at the restart: nothing of it counts.
+    let (mut d, lead, b, p) = fixture(PlanReviewMode::On, false);
+    d.propose(lead, &draft(0).to_string(), b.clone(), &p, false, now())
+        .unwrap();
+    let revisions = vec![d.latest().unwrap().clone()];
+    let cut = WorkerId::new();
+    d.begin(Some(cut), &p, 0, now()).unwrap();
+    let mut r = Debate::restore(&p, parts(&d, lead, revisions.clone()), now());
+    assert_eq!(r.plan().state, PlanState::ReviewPending);
+    assert_eq!(r.reviewer(), None);
+    assert_eq!(r.lead(), lead);
+    assert!(r.approve(&b, &grant(&r), &p, now()).is_err());
+    assert!(r
+        .finish(
+            cut,
+            Some(r#"{"revision":1,"verdict":"approve"}"#),
+            None,
+            now()
+        )
+        .is_err());
+    let next = WorkerId::new();
+    let input = r.begin(Some(next), &p, 0, now()).unwrap();
+    assert_eq!(input.revision.revision, RevisionNumber::FIRST);
+
+    // An approving verdict is not durable: a required review is re-earned.
+    d.finish(
+        cut,
+        Some(r#"{"revision":1,"verdict":"approve"}"#),
+        None,
+        now(),
+    )
+    .unwrap();
+    assert_eq!(d.plan().state, PlanState::Ready);
+    let r = Debate::restore(&p, parts(&d, lead, revisions), now());
+    assert_eq!(r.plan().state, PlanState::ReviewPending);
+
+    // Without a required review a ready plan stays ready and approvable.
+    let (mut d, lead, b, p) = fixture(PlanReviewMode::Off, false);
+    d.propose(lead, &draft(0).to_string(), b.clone(), &p, false, now())
+        .unwrap();
+    let revisions = vec![d.latest().unwrap().clone()];
+    let mut r = Debate::restore(&p, parts(&d, lead, revisions), now());
+    assert_eq!(r.plan().state, PlanState::Ready);
+    r.approve(&b, &grant(&r), &p, now()).unwrap();
+    // Only the restored lead proposes.
+    let (d, lead, b, p) = fixture(PlanReviewMode::Off, false);
+    let mut r = Debate::restore(&p, parts(&d, lead, Vec::new()), now());
+    assert!(r
+        .propose(
+            WorkerId::new(),
+            &draft(0).to_string(),
+            b.clone(),
+            &p,
+            false,
+            now()
+        )
+        .is_err());
+    r.propose(lead, &draft(0).to_string(), b, &p, false, now())
+        .unwrap();
+}

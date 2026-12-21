@@ -219,9 +219,10 @@ non-finite is treated as unknown.
     coordinator.
   - A fenced lead, or a replacement that has not acknowledged yet, gets
     `Conflict`.
-  - The check holds a fence (read side) until the call's writes are done.
-    The bump takes the write side, so a call that passed the check finishes
-    before the bump, and none passes after it.
+  - The check holds the run's fence (read side) until the call's writes
+    are done. The bump takes the write side, so a call that passed the
+    check finishes before the bump, and none passes after it. Each run has
+    its own fence: one run's coordination never delays another's handover.
 - An exhausted lead (a recovery-class failure while resilience is enabled or
   the profile is pooled) is replaced automatically.
   - At most `max_failovers_per_task` automatic replacements per run. At the
@@ -241,15 +242,23 @@ non-finite is treated as unknown.
       revision, without approving and without counting the round. If the
       review already ended, nothing is replaced (`Superseded`).
     - A replaced code reviewer's `submit_review` is `Conflict` ("stale
-      reviewer").
+      reviewer"). The gate is checked again at the write, under the gate
+      lock held across the review write and the task transition.
   - The code-review gate is a compare-and-set on (reviewer, SHA, epoch).
     Each replacement opens a new epoch. A replacement whose epoch was
-    superseded never launches, so concurrent replacements leave exactly one
-    live reviewer.
+    superseded never launches. While a replacement holds its epoch, a
+    concurrent replacement is `Superseded` (it never routes), so concurrent
+    replacements leave exactly one live reviewer, on a route other than the
+    replaced reviewer's.
+  - A completed review clears the gate, and a new commit opens a new epoch:
+    after a `Revise`, the next submitted commit gets its own reviewer.
   - The replacement is chosen with `planning::independent_reviewer`:
-    - never the route, profile or model of any worker that ever held the
-      task (every generation and failed-over attempt, and the recovery's
-      from/to routes), nor a plan revision's authoring lead;
+    - never the route, profile or model of any non-reviewer worker that
+      ever held the task (every generation and failed-over attempt, and the
+      recovery's from/to routes), nor a plan revision's authoring lead.
+      Earlier reviewers of the task authored nothing and are not holders.
+      If a holder's route is no longer in the catalog, no reviewer is
+      dispatched (fail closed: independence cannot be checked);
     - never the replaced reviewer's route, nor a route whose bucket is
       cooling down;
     - it must be verified and Review-capable.
@@ -274,13 +283,29 @@ non-finite is treated as unknown.
   - The acknowledged lead keeps coordinating (`Run.lead_ack`).
   - A handover still in progress resumes from its recovery state. The lead
     gate is rebuilt when the replacement claims the role.
-  - A handover whose replacement had already launched (its credential is
-    lost) gets a fresh handover at the next generation instead of a
-    quarantine.
+  - A handover whose replacement had already launched:
+    - If that generation was acknowledged before the crash, the record is
+      stepped to `Done`; nothing is handed over again.
+    - Otherwise the replacement the record launched (the task's assigned
+      worker) is drained and must be confirmed gone, its holds are
+      released, and the record is closed (`Done`) before a fresh handover
+      at the next generation, so a later restart never replays it.
+    - After `LEAD_RESTART_HANDOVERS` (3) lead generations in a row without
+      an acknowledgement, the record is quarantined (`NeedsReview`) with the
+      operator hint (`Driver::replace_lead` or stop the run).
+  - A handover whose lead task ended before its replacement launched is
+    closed and starts again on a fresh lead task.
   - A bumped generation with neither an ack nor a lead recovery (a crash
     between the two) also starts a fresh handover at startup.
   - These recoveries proceed once the operator resumes the run.
-  - Review gates and the plan registry stay in memory: a code review in
-    progress must be dispatched again after a restart.
+  - `resume_run` returns a run whose plan is not approved yet (`Draft` to
+    `Ready`) to `Planning`, never `Running`. The plan registry is rebuilt
+    from the store (`Debate::restore`): a review in progress is interrupted
+    (nothing of it counts), an approving verdict is not durable so a
+    required review is earned again, and a plan in `ReviewPending` gets a
+    plan reviewer. After a restart an approval does not start execution by
+    itself (whether the run executes on approval is not durable).
+  - Code-review gates stay in memory: a code review in progress must be
+    dispatched again after a restart.
 - Live gate unverified: real provider CLIs following the `ack_lead`
   instruction.

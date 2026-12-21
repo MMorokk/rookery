@@ -2349,7 +2349,7 @@ mod lead_and_reviewer {
             review::{Decision, DecisionSubject, ReviewVerdict},
         },
         error::ErrorCode,
-        ids::{ApprovalId, DecisionId, PlanId, RevisionNumber, TaskKey, WorkerId},
+        ids::{ApprovalId, DecisionId, PlanId, ReservationId, RevisionNumber, TaskKey, WorkerId},
         planning::Debate,
         traits::store::{ApprovalStore, PlanStore},
     };
@@ -3438,13 +3438,11 @@ mod lead_and_reviewer {
     async fn rf02_restart_mid_handover_resumes_the_handover() {
         for (halt, generation) in [("reserved", 1), ("launched", 2)] {
             let h = Harness::start(lead_setup(vec![
-                // Replacement leads hold their turn (their prompt carries the
-                // handover), so a lead task never completes under the test.
-                claude("a", "acct-a", 1, "hold-if:Lead handover"),
-                codex("b", 5, "hold-if:Lead handover"),
+                claude("a", "acct-a", 1, "ok"),
+                codex("b", 5, "ok"),
             ]))
             .await;
-            let (run, plan) = start_planning(&h, PlanReviewMode::Off).await;
+            let (run, plan) = start_planning(&h, PlanReviewMode::On).await;
             let old = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
             wait_idle(&h, old.id).await;
             h.state.scheduler.set_recovery_halt(Some(halt)).await;
@@ -3499,8 +3497,365 @@ mod lead_and_reviewer {
                     .is_some_and(|r| r.state == RecoveryState::Done)
             })
             .await;
+            // The run is still planning: the lead's finished turn never ends
+            // it, and its plan goes through review.
+            wait_idle_in(&state, new.id).await;
+            assert_eq!(
+                state.store.get_run(run).await.unwrap().state,
+                RunState::Planning,
+                "{halt}"
+            );
+            WorkerBroker::new(state.clone())
+                .submit_plan(
+                    &scope(&new, Some(plan)),
+                    SubmitPlanRequest {
+                        content: content(&["one"]),
+                        based_on: RevisionNumber(0),
+                    },
+                )
+                .await
+                .unwrap();
+            let reviewer = live_of(&state, run, RoleKind::PlanReviewer, &[]).await;
+            assert_ne!(reviewer.route, new.route, "{halt}");
             let _ = state.scheduler.stop_run(run, StopMode::StopWorkers).await;
         }
+    }
+
+    async fn wait_idle_in(state: &DaemonState, id: WorkerId) {
+        wait_for(Duration::from_secs(20), || async {
+            state
+                .store
+                .get_worker(id)
+                .await
+                .is_ok_and(|w| w.state == rookery_core::domain::worker::WorkerState::Idle)
+        })
+        .await;
+    }
+
+    async fn live_of(state: &DaemonState, run: RunId, kind: RoleKind, not: &[WorkerId]) -> Worker {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let found = state
+                .store
+                .list_workers(run)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|w| {
+                    w.role_kind == kind
+                        && !w.state.is_terminal()
+                        && !not.contains(&w.id)
+                        && w.process.is_some()
+                });
+            if let Some(w) = found {
+                return w;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let events: Vec<_> = state
+                    .store
+                    .read_events(0, Some(run), 10_000)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| format!("{:?}", e.kind))
+                    .collect();
+                panic!("no live {kind:?}; events: {events:#?}");
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    async fn coordinators(state: &DaemonState, run: RunId) -> Vec<WorkerId> {
+        state
+            .store
+            .list_workers(run)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|w| w.role_kind == RoleKind::Coordinator)
+            .map(|w| w.id)
+            .collect()
+    }
+
+    async fn generation(state: &DaemonState, run: RunId) -> u64 {
+        state
+            .store
+            .get_run(run)
+            .await
+            .unwrap()
+            .coordinator_generation
+    }
+
+    async fn ack(state: &DaemonState, lead: &Worker, plan: PlanId, generation: u64) {
+        WorkerBroker::new(state.clone())
+            .ack_lead(
+                &scope(lead, Some(plan)),
+                AckLeadRequest {
+                    plan_id: Some(plan),
+                    revision: RevisionNumber(0),
+                    coordinator_generation: generation,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Replace the current lead, halting once the replacement launched.
+    async fn replace_halted_at_launch(state: &DaemonState, run: RunId) -> Worker {
+        let before = coordinators(state, run).await;
+        state.scheduler.set_recovery_halt(Some("launched")).await;
+        let snapshot = state.store.get_run(run).await.unwrap();
+        let outcome = state
+            .scheduler
+            .recovery_driver()
+            .replace_lead(&snapshot)
+            .await
+            .unwrap();
+        assert_eq!(outcome, RecoveryOutcome::Halted);
+        state.scheduler.set_recovery_halt(None).await;
+        live_of(state, run, RoleKind::Coordinator, &before).await
+    }
+
+    /// Restart the daemon on the same state, keeping the harness.
+    async fn restart(h: Harness, run: RunId) -> Harness {
+        let _ = h.state.scheduler.stop_run(run, StopMode::Checkpoint).await;
+        wait_for(Duration::from_secs(10), || async {
+            h.state
+                .store
+                .list_running_processes()
+                .await
+                .is_ok_and(|p| p.is_empty())
+        })
+        .await;
+        settle().await;
+        let Harness {
+            dir,
+            state,
+            head,
+            clock,
+            machine,
+            manifest,
+        } = h;
+        drop(state);
+        let state = open_state(
+            &dir.path().join("state"),
+            &machine,
+            &manifest,
+            clock.clone(),
+        )
+        .await;
+        state.reconcile_on_startup().await.unwrap();
+        Harness {
+            dir,
+            state,
+            head,
+            clock,
+            machine,
+            manifest,
+        }
+    }
+
+    async fn held_for(state: &DaemonState, run: RunId, task: TaskId) -> Vec<ReservationId> {
+        state
+            .store
+            .list_reservations(run, Some(ReservationState::Held))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.task_id == Some(task))
+            .map(|r| r.id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn rf02_restart_fences_the_launched_replacement_not_the_acked_lead() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "ok"),
+            codex("b", 5, "ok"),
+        ]))
+        .await;
+        let (run, plan) = start_planning(&h, PlanReviewMode::Off).await;
+        let w0 = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, w0.id).await;
+        // W1 acknowledges generation 1.
+        let snapshot = h.state.store.get_run(run).await.unwrap();
+        let driver = h.state.scheduler.recovery_driver();
+        let replacing = tokio::spawn(async move { driver.replace_lead(&snapshot).await });
+        let w1 = wait_live(&h, run, RoleKind::Coordinator, &[w0.id]).await;
+        ack(&h.state, &w1, plan, 1).await;
+        assert!(matches!(
+            replacing.await.unwrap().unwrap(),
+            RecoveryOutcome::Resumed { .. }
+        ));
+        wait_idle(&h, w1.id).await;
+        // W1 fails: W2 launches on generation 2 and the daemon dies before
+        // W2 acknowledges.
+        let w2 = replace_halted_at_launch(&h.state, run).await;
+        let t = w2.task_id.expect("the replacement's task");
+        let stale = h.state.store.get_recovery(t).await.unwrap().unwrap();
+        assert_eq!(stale.state, RecoveryState::Restoring);
+        let holds = held_for(&h.state, run, t).await;
+        let all = coordinators(&h.state, run).await;
+
+        let h = restart(h, run).await;
+        let state = h.state.clone();
+        state.scheduler.resume_run(run).await.unwrap();
+        let w3 = live_lead(&state, run, &all).await;
+        assert_eq!(generation(&state, run).await, 3);
+        // The launched replacement W2 was fenced, its holds settled, and its
+        // record closed: the handover moved past it.
+        assert!(state
+            .store
+            .get_worker(w2.id)
+            .await
+            .unwrap()
+            .state
+            .is_terminal());
+        let still: Vec<_> = held_for(&state, run, t)
+            .await
+            .into_iter()
+            .filter(|r| holds.contains(r))
+            .collect();
+        assert!(still.is_empty(), "stale holds: {still:?}");
+        let old = state.store.get_recovery(t).await.unwrap().unwrap();
+        assert!(
+            old.generation != stale.generation || old.state == RecoveryState::Done,
+            "{old:?}"
+        );
+        ack(&state, &w3, plan, 3).await;
+        wait_for(Duration::from_secs(20), || async {
+            lead_record(&state, run)
+                .await
+                .is_some_and(|r| r.state == RecoveryState::Done)
+        })
+        .await;
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf02_restart_after_the_ack_finishes_without_a_new_handover() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "ok"),
+            codex("b", 5, "ok"),
+        ]))
+        .await;
+        let (run, plan) = start_planning(&h, PlanReviewMode::Off).await;
+        let w0 = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, w0.id).await;
+        // The ack is durable, then the daemon dies before the record is Done.
+        let w1 = replace_halted_at_launch(&h.state, run).await;
+        ack(&h.state, &w1, plan, 1).await;
+        let all = coordinators(&h.state, run).await;
+
+        let h = restart(h, run).await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        wait_for(Duration::from_secs(20), || async {
+            lead_record(&h.state, run)
+                .await
+                .is_some_and(|r| r.state == RecoveryState::Done)
+        })
+        .await;
+        settle().await;
+        assert_eq!(generation(&h.state, run).await, 1);
+        assert_eq!(coordinators(&h.state, run).await, all, "no new handover");
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf02_restart_handovers_are_capped() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "ok"),
+            codex("b", 5, "ok"),
+        ]))
+        .await;
+        let (run, _) = start_planning(&h, PlanReviewMode::Off).await;
+        let w0 = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, w0.id).await;
+        replace_halted_at_launch(&h.state, run).await;
+        let mut h = h;
+        // Every handover after a restart dies before its acknowledgement.
+        for expected in [2, 3] {
+            let all = coordinators(&h.state, run).await;
+            h = restart(h, run).await;
+            h.state.scheduler.set_recovery_halt(Some("launched")).await;
+            h.state.scheduler.resume_run(run).await.unwrap();
+            live_lead(&h.state, run, &all).await;
+            assert_eq!(generation(&h.state, run).await, expected);
+        }
+        let all = coordinators(&h.state, run).await;
+        h = restart(h, run).await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        wait_for(Duration::from_secs(20), || async {
+            lead_records(&h.state, run).await.iter().any(|r| {
+                matches!(&r.state, RecoveryState::NeedsReview { reason } if reason.contains("Driver::replace_lead"))
+            })
+        })
+        .await;
+        settle().await;
+        assert_eq!(generation(&h.state, run).await, 3, "no fourth handover");
+        assert_eq!(coordinators(&h.state, run).await, all);
+        h.stop(run).await;
+    }
+
+    async fn lead_records(state: &DaemonState, run: RunId) -> Vec<RecoveryRecord> {
+        let mut out = Vec::new();
+        for t in state.store.list_tasks(run).await.unwrap() {
+            if let Ok(Some(rec)) = state.store.get_recovery(t.id).await {
+                if rec.role_kind == Some(RoleKind::Coordinator) {
+                    out.push(rec);
+                }
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn rf02_two_restarts_hand_over_once() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "ok"),
+            codex("b", 5, "ok"),
+        ]))
+        .await;
+        let (run, plan) = start_planning(&h, PlanReviewMode::Off).await;
+        let w0 = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, w0.id).await;
+        let snapshot = h.state.store.get_run(run).await.unwrap();
+        let driver = h.state.scheduler.recovery_driver();
+        let replacing = tokio::spawn(async move { driver.replace_lead(&snapshot).await });
+        let w1 = wait_live(&h, run, RoleKind::Coordinator, &[w0.id]).await;
+        ack(&h.state, &w1, plan, 1).await;
+        replacing.await.unwrap().unwrap();
+        wait_idle(&h, w1.id).await;
+        let w2 = replace_halted_at_launch(&h.state, run).await;
+        let t = w2.task_id.unwrap();
+        let all = coordinators(&h.state, run).await;
+
+        let h = restart(h, run).await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        let w3 = live_lead(&h.state, run, &all).await;
+        assert_eq!(generation(&h.state, run).await, 3);
+        ack(&h.state, &w3, plan, 3).await;
+        wait_for(Duration::from_secs(20), || async {
+            let rec = h.state.store.get_recovery(w3.task_id.unwrap()).await;
+            rec.is_ok_and(|r| r.is_some_and(|r| r.state == RecoveryState::Done))
+        })
+        .await;
+        wait_idle_in(&h.state, w3.id).await;
+        let closed = h.state.store.get_recovery(t).await.unwrap().unwrap();
+        assert!(
+            closed.state == RecoveryState::Done || w3.task_id == Some(t),
+            "{closed:?}"
+        );
+        let all = coordinators(&h.state, run).await;
+
+        // The second restart replays nothing: one handover, one bump.
+        let h = restart(h, run).await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        settle().await;
+        settle().await;
+        assert_eq!(generation(&h.state, run).await, 3);
+        assert_eq!(coordinators(&h.state, run).await, all, "no second handover");
+        h.stop(run).await;
     }
 
     #[tokio::test]
@@ -3681,6 +4036,243 @@ mod lead_and_reviewer {
         h.stop(run).await;
     }
 
+    /// Commit `body` as money.py in the author's workspace and submit it.
+    async fn submit_body(h: &Harness, author: &Worker, task: TaskId, body: &str) -> CommitSha {
+        let ws = h
+            .state
+            .store
+            .get_workspace(author.workspace.unwrap())
+            .await
+            .unwrap();
+        std::fs::write(ws.root.join("money.py"), body).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&ws.root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["add", "money.py"]);
+        git(&["commit", "-m", "revise"]);
+        let sha = CommitSha::new(git(&["rev-parse", "HEAD"]).trim()).unwrap();
+        WorkerBroker::new(h.state.clone())
+            .submit_result(
+                &scope(author, None),
+                task,
+                SubmitResultRequest {
+                    commit: sha.clone(),
+                    evidence: "unit tests pass".into(),
+                },
+            )
+            .await
+            .unwrap();
+        sha
+    }
+
+    fn verdict(commit: &CommitSha, verdict: ReviewVerdict) -> SubmitReviewRequest {
+        SubmitReviewRequest {
+            commit: commit.clone(),
+            findings: Vec::new(),
+            verdict,
+        }
+    }
+
+    #[tokio::test]
+    async fn rf03_a_new_commit_gets_a_new_review() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "hold-if:HOLD"),
+            codex("b", 2, "ok"),
+        ]))
+        .await;
+        let broker = WorkerBroker::new(h.state.clone());
+        let (run, ids) = h.run_tasks(&["HOLD implement the change"], false).await;
+        let author = wait_live(&h, run, RoleKind::Developer, &[]).await;
+        let first = submit_change(&h, &author, ids[0]).await;
+        let reviewer = h
+            .state
+            .scheduler
+            .dispatch_code_reviewer(ids[0], first.clone())
+            .await
+            .unwrap()
+            .expect("a reviewer for the first commit");
+        let reviewer = h.state.store.get_worker(reviewer).await.unwrap();
+        broker
+            .submit_review(
+                &scope(&reviewer, None),
+                ids[0],
+                verdict(&first, ReviewVerdict::Revise),
+            )
+            .await
+            .unwrap();
+        // The author revises: the new commit is reviewed again, and the
+        // earlier reviewer's route is not an author of the change.
+        let second = submit_body(
+            &h,
+            &author,
+            ids[0],
+            "def format_cents(v):\n    return '%d.%02d' % divmod(v, 100)\n",
+        )
+        .await;
+        let again = h
+            .state
+            .scheduler
+            .dispatch_code_reviewer(ids[0], second.clone())
+            .await
+            .unwrap()
+            .expect("a reviewer for the new commit");
+        let again = h.state.store.get_worker(again).await.unwrap();
+        assert_eq!(again.route, Some(route_id("b")));
+        broker
+            .submit_review(
+                &scope(&again, None),
+                ids[0],
+                verdict(&second, ReviewVerdict::Approve),
+            )
+            .await
+            .unwrap();
+        assert_eq!(h.task(ids[0]).await.state, TaskState::Complete);
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf03_a_replaced_reviewer_cannot_finish_a_checked_submit() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "hold-if:HOLD"),
+            codex("b", 2, "hold"),
+            with_model(claude("c", "acct-c", 3, "hold"), "model-2"),
+        ]))
+        .await;
+        let (run, ids) = h.run_tasks(&["HOLD implement the change"], false).await;
+        let author = wait_live(&h, run, RoleKind::Developer, &[]).await;
+        let sha = submit_change(&h, &author, ids[0]).await;
+        let first = h
+            .state
+            .scheduler
+            .dispatch_code_reviewer(ids[0], sha.clone())
+            .await
+            .unwrap()
+            .expect("a reviewer");
+        let first = h.state.store.get_worker(first).await.unwrap();
+        let (entered, release) = h.state.scheduler.arm_pause("review-checked").await;
+        let submitting = {
+            let broker = WorkerBroker::new(h.state.clone());
+            let s = scope(&first, None);
+            let req = verdict(&sha, ReviewVerdict::Approve);
+            let task = ids[0];
+            tokio::spawn(async move { broker.submit_review(&s, task, req).await })
+        };
+        entered.notified().await;
+        // The reviewer is replaced while its verdict is in flight.
+        let outcome = h
+            .state
+            .scheduler
+            .recovery_driver()
+            .replace_reviewer(ReviewTarget::Change(ids[0]), ReviewVersion::Commit(sha))
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, RecoveryOutcome::Resumed { .. }),
+            "{outcome:?}"
+        );
+        release.notify_one();
+        let late = submitting.await.unwrap();
+        assert!(is_conflict(&late), "{late:?}");
+        assert_eq!(h.task(ids[0]).await.state, TaskState::PendingReview);
+        assert!(h
+            .state
+            .store
+            .list_code_reviews(ids[0])
+            .await
+            .unwrap()
+            .is_empty());
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf03_an_unknown_holder_route_refuses_review() {
+        // The author started on a, failed over to b; a then leaves the
+        // catalog: its independence can no longer be checked.
+        let mut setup = lead_setup(vec![
+            claude("a", "acct-a", 1, "fail-once:quota-typed:1"),
+            codex("b", 2, "hold-if:HOLD"),
+            with_model(claude("c", "acct-c", 3, "hold"), "model-2"),
+        ]);
+        setup.manual_clock = true;
+        let h = Harness::start(setup).await;
+        let (run, ids) = h.run_tasks(&["HOLD implement the change"], false).await;
+        let author = wait_live(&h, run, RoleKind::Developer, &[]).await;
+        let author = if author.route == Some(route_id("a")) {
+            wait_live(&h, run, RoleKind::Developer, &[author.id]).await
+        } else {
+            author
+        };
+        h.wait_recovery(ids[0], |s| *s == RecoveryState::Done).await;
+        let sha = submit_change(&h, &author, ids[0]).await;
+        h.state
+            .config
+            .write()
+            .await
+            .machine
+            .model_routes
+            .remove(&route_id("a"));
+        let reviewer = h
+            .state
+            .scheduler
+            .dispatch_code_reviewer(ids[0], sha)
+            .await
+            .unwrap();
+        assert_eq!(reviewer, None, "fail closed on an unknown holder");
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf02_the_lead_fence_is_per_run() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "ok"),
+            codex("b", 5, "ok"),
+        ]))
+        .await;
+        let (x, plan_x) = start_planning(&h, PlanReviewMode::Off).await;
+        let lead_x = wait_live(&h, x, RoleKind::Coordinator, &[]).await;
+        let (y, _) = start_planning(&h, PlanReviewMode::Off).await;
+        let lead_y = wait_live(&h, y, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, lead_x.id).await;
+        wait_idle(&h, lead_y.id).await;
+        let (entered, release) = h.state.scheduler.arm_pause("coordinator-checked").await;
+        let submitting = {
+            let broker = WorkerBroker::new(h.state.clone());
+            let s = scope(&lead_x, Some(plan_x));
+            tokio::spawn(async move {
+                broker
+                    .submit_plan(
+                        &s,
+                        SubmitPlanRequest {
+                            content: content(&["one"]),
+                            based_on: RevisionNumber(0),
+                        },
+                    )
+                    .await
+            })
+        };
+        entered.notified().await;
+        // Run x's in-flight coordination does not hold up run y's handover.
+        let snapshot = h.state.store.get_run(y).await.unwrap();
+        let driver = h.state.scheduler.recovery_driver();
+        let replacing = tokio::spawn(async move { driver.replace_lead(&snapshot).await });
+        wait_for(Duration::from_secs(5), || async {
+            generation(&h.state, y).await == 1
+        })
+        .await;
+        release.notify_one();
+        submitting.await.unwrap().unwrap();
+        replacing.abort();
+        h.stop(x).await;
+        h.stop(y).await;
+    }
+
     #[tokio::test]
     async fn rf03_failed_over_author_route_never_reviews() {
         // The author started on a, failed over to b; a must never review.
@@ -3745,8 +4337,9 @@ mod lead_and_reviewer {
                     .await
             })
         };
+        let first_route = h.state.store.get_worker(first).await.unwrap().route;
         let (x, y) = (replace(), replace());
-        let _ = (x.await.unwrap(), y.await.unwrap());
+        let outcomes = [x.await.unwrap(), y.await.unwrap()];
         settle().await;
         let live: Vec<_> = workers_of(&h, run, RoleKind::Reviewer)
             .await
@@ -3754,6 +4347,15 @@ mod lead_and_reviewer {
             .filter(|w| !w.state.is_terminal() && w.id != first)
             .collect();
         assert_eq!(live.len(), 1, "{live:?}");
+        // The loser never routes on its own: the survivor excludes the
+        // replaced reviewer's route.
+        assert_ne!(live[0].route, first_route, "{outcomes:?}");
+        assert!(
+            outcomes
+                .iter()
+                .any(|o| matches!(o, Ok(RecoveryOutcome::Superseded))),
+            "{outcomes:?}"
+        );
         h.stop(run).await;
     }
 

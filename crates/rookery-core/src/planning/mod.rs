@@ -91,6 +91,24 @@ pub struct ReviewInput<'a> {
     pub questions: &'a [ClarificationQuestion],
 }
 
+/// Durable planning records a [`Debate`] is rebuilt from after a daemon
+/// restart (see [`Debate::restore`]).
+#[derive(Clone, Debug)]
+pub struct DebateParts {
+    /// The stored plan.
+    pub plan: Plan,
+    /// The lead that holds the plan now.
+    pub lead: WorkerId,
+    /// Stored revisions, oldest first.
+    pub revisions: Vec<PlanRevision>,
+    /// Stored findings with their responses.
+    pub findings: Vec<ReviewFinding>,
+    /// Stored clarifications with their answers.
+    pub questions: Vec<ClarificationQuestion>,
+    /// Stored operator decisions.
+    pub decisions: Vec<Decision>,
+}
+
 /// A checkpoint of trusted planning state. Only the daemon can create approvals.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Debate {
@@ -153,6 +171,53 @@ impl Debate {
                 .min(policy.limits.max_plan_review_rounds),
             reserved: 0,
         }
+    }
+    /// Rebuild planning state from its durable records after a restart.
+    /// What was only in memory fails closed: a review in progress is
+    /// interrupted (nothing of it counts), an approving verdict is not
+    /// durable so a required review is earned again, no independent risk
+    /// assessment is kept, and the spent review budget starts from the
+    /// recorded rounds only.
+    pub fn restore(policy: &EffectivePolicy, parts: DebateParts, now: Timestamp) -> Self {
+        let DebateParts {
+            plan,
+            lead,
+            revisions,
+            findings,
+            questions,
+            decisions,
+        } = parts;
+        let mut debate = Self::new(
+            policy,
+            lead,
+            policy.plan_review.mode == PlanReviewMode::On,
+            policy.limits.max_estimated_api_usd_micros,
+            now,
+        );
+        debate.mandatory |= revisions.iter().any(|r| {
+            r.basis.scope.is_some()
+                && r.content
+                    .tasks
+                    .iter()
+                    .any(|t| t.risk >= RiskLevel::High || t.complexity == ComplexityBand::Critical)
+        });
+        debate.required = match revisions.last() {
+            Some(latest) => needs_review(&policy.plan_review, latest, false, debate.mandatory),
+            None => debate.mandatory,
+        };
+        debate.plan = plan;
+        debate.revisions = revisions;
+        debate.findings = findings;
+        debate.questions = questions;
+        debate.decisions = decisions;
+        let interrupted = debate.plan.state == PlanState::Reviewing;
+        if interrupted {
+            debate.plan.review_rounds = debate.plan.review_rounds.saturating_sub(1);
+        }
+        if interrupted || (debate.plan.state == PlanState::Ready && debate.required) {
+            let _ = debate.change(PlanState::ReviewPending, now);
+        }
+        debate
     }
     /// Current plan state.
     pub fn plan(&self) -> &Plan {
