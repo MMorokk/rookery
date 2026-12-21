@@ -155,6 +155,8 @@ impl Driver {
             tier: SwitchTier::Provider,
             checkpoint: None,
             handoff_note: note,
+            role: None,
+            role_kind: None,
             updated_at: s.clock.now(),
         };
         self.begin(task, rec, true).await
@@ -191,6 +193,8 @@ impl Driver {
             tier: SwitchTier::Provider,
             checkpoint: None,
             handoff_note: None,
+            role: None,
+            role_kind: None,
             updated_at: self.sched.clock.now(),
         };
         // The incident came from the bucket's own cooldown: recording it again

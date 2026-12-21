@@ -586,6 +586,25 @@ pub trait RuntimeRecordStore: Send + Sync {
     async fn mark_attempt_launched(&self, _attempt: AttemptId) -> StoreResult<()> {
         unsupported()
     }
+    /// CAS on [`Run::coordinator_generation`] (spec 7.3, 7.5): `Conflict`
+    /// unless it equals `expected`; otherwise bumps it by one and returns the
+    /// updated run. Only one lead replacement wins a race.
+    async fn bump_coordinator_generation(&self, _run: RunId, _expected: u64) -> StoreResult<Run> {
+        unsupported()
+    }
+    /// Count one failover for `task` without a dispatch intent (a replaced
+    /// reviewer, whose replacement is not a new assignment of the task).
+    /// Atomic with the cap check: `CapacityExceeded` and nothing counted when
+    /// the task already has `max_per_task` or its run `max_per_run`
+    /// failovers. Returns the counters after the increment.
+    async fn record_failover(
+        &self,
+        _task: TaskId,
+        _max_per_task: u32,
+        _max_per_run: u32,
+    ) -> StoreResult<FailoverCounters> {
+        unsupported()
+    }
 }
 
 /// Maintenance.

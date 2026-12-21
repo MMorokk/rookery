@@ -293,4 +293,60 @@ impl SqliteStore {
         })
         .await
     }
+
+    pub(crate) async fn bump_coordinator_generation_impl(
+        &self,
+        run: RunId,
+        expected: u64,
+    ) -> StoreResult<Run> {
+        self.write(async |db| {
+            let mut row: Run = get(db, "run", run).await?;
+            ensure(row.coordinator_generation == expected)?;
+            row.coordinator_generation = expected.checked_add(1).ok_or_else(conflict)?;
+            put(db, "run", run, &row.project, &row, true).await?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub(crate) async fn record_failover_impl(
+        &self,
+        task: TaskId,
+        max_per_task: u32,
+        max_per_run: u32,
+    ) -> StoreResult<FailoverCounters> {
+        self.write(async |db| {
+            let t: Task = get(db, "task", task).await?;
+            let rows = list::<FailoverRow>(db, "failover", Some(t.run_id.to_string())).await?;
+            let per_run: u32 = rows.iter().map(|r| r.failovers).sum();
+            let mut row = rows
+                .into_iter()
+                .find(|r| r.task == task)
+                .unwrap_or(FailoverRow {
+                    task,
+                    failovers: 0,
+                    retries: 0,
+                });
+            if row.failovers >= max_per_task || per_run >= max_per_run {
+                return Err(StoreError::CapacityExceeded(format!(
+                    "failover cap reached (task {}/{max_per_task}, run {per_run}/{max_per_run})",
+                    row.failovers
+                )));
+            }
+            row.failovers += 1;
+            put(db, "failover", task, t.run_id, &row, true).await?;
+            let mut out = FailoverCounters::default();
+            for r in list::<FailoverRow>(db, "failover", Some(t.run_id.to_string())).await? {
+                if r.failovers > 0 {
+                    out.per_task.insert(r.task, r.failovers);
+                    out.per_run += r.failovers;
+                }
+                if r.retries > 0 {
+                    out.retries.insert(r.task, r.retries);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
 }

@@ -87,6 +87,8 @@ fn recovery(t: &Task) -> RecoveryRecord {
         tier: SwitchTier::PoolRoute,
         checkpoint: None,
         handoff_note: None,
+        role: None,
+        role_kind: None,
         updated_at: at(20),
     }
 }
@@ -616,4 +618,87 @@ async fn attempts_are_found_by_generation_and_marked_launched() {
         db.mark_attempt_launched(AttemptId::new()).await,
         Err(StoreError::NotFound { .. })
     ));
+}
+
+fn run(id: RunId) -> rookery_core::domain::run::Run {
+    use rookery_core::domain::{plan::PlanReviewMode, run::*};
+    Run {
+        id,
+        project: "demo".parse().unwrap(),
+        team: "feature".parse().unwrap(),
+        mode: RunMode::Standard,
+        goal: None,
+        plan_id: None,
+        plan_review: PlanReviewMode::Off,
+        scope: None,
+        base_commit: None,
+        state: RunState::Running,
+        created_at: at(0),
+        updated_at: at(0),
+        coordinator_generation: 0,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coordinator_generation_cas_only_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(SqliteStore::open(dir.path()).await.unwrap());
+    let r = run(RunId::new());
+    db.insert_run(&r).await.unwrap();
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let spawn = || {
+        let (db, gate) = (db.clone(), gate.clone());
+        tokio::spawn(async move {
+            gate.wait().await;
+            db.bump_coordinator_generation(r.id, 0).await
+        })
+    };
+    let (a, b) = (spawn(), spawn());
+    let results = [a.await.unwrap(), b.await.unwrap()];
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert!(results
+        .iter()
+        .any(|r| matches!(r, Err(StoreError::Conflict(_)))));
+    assert_eq!(db.get_run(r.id).await.unwrap().coordinator_generation, 1);
+    // A state transition keeps the generation.
+    let moved = db
+        .transition_run(
+            r.id,
+            rookery_core::domain::run::RunState::Running,
+            rookery_core::domain::run::RunState::Paused,
+            at(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.coordinator_generation, 1);
+    assert!(matches!(
+        db.bump_coordinator_generation(r.id, 0).await,
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn record_failover_counts_atomically_up_to_the_caps() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let run_id = RunId::new();
+    let (a, b) = (task(run_id), task(run_id));
+    db.insert_tasks(&[a.clone(), b.clone()]).await.unwrap();
+    let c = db.record_failover(a.id, 2, 3).await.unwrap();
+    assert_eq!((c.per_task.get(&a.id), c.per_run), (Some(&1), 1));
+    db.record_failover(a.id, 2, 3).await.unwrap();
+    // Per-task cap.
+    assert!(matches!(
+        db.record_failover(a.id, 2, 3).await,
+        Err(StoreError::CapacityExceeded(_))
+    ));
+    db.record_failover(b.id, 2, 3).await.unwrap();
+    // Per-run cap: nothing counted on refusal.
+    assert!(matches!(
+        db.record_failover(b.id, 2, 3).await,
+        Err(StoreError::CapacityExceeded(_))
+    ));
+    let c = db.failover_counters(run_id).await.unwrap();
+    assert_eq!(c.per_run, 3);
+    assert_eq!(c.per_task.get(&b.id), Some(&1));
 }

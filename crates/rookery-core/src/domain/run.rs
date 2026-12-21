@@ -106,6 +106,16 @@ pub struct Run {
     pub created_at: Timestamp,
     /// Last update.
     pub updated_at: Timestamp,
+    /// Coordinator generation (spec 7.3, 7.5): bumped by each lead
+    /// replacement, fencing the previous lead's coordination calls. Omitted
+    /// while zero, so runs that never replaced their lead serialize as
+    /// before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub coordinator_generation: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 #[cfg(test)]
@@ -130,5 +140,32 @@ mod tests {
         );
         assert!(!Completed.can_transition_to(&Running));
         assert!(Completed.is_terminal());
+    }
+
+    #[test]
+    fn coordinator_generation_is_omitted_while_zero() {
+        let t = Timestamp::from_unix_millis(1000).unwrap();
+        let mut run = Run {
+            id: RunId::new(),
+            project: ProjectId::new("demo").unwrap(),
+            team: TeamName::new("feature").unwrap(),
+            mode: RunMode::Standard,
+            goal: None,
+            plan_id: None,
+            plan_review: PlanReviewMode::Off,
+            scope: None,
+            base_commit: None,
+            state: Running,
+            created_at: t,
+            updated_at: t,
+            coordinator_generation: 0,
+        };
+        let old = serde_json::to_value(&run).unwrap();
+        assert!(old.get("coordinator_generation").is_none());
+        let back: Run = serde_json::from_value(old).unwrap();
+        assert_eq!(back, run);
+        run.coordinator_generation = 2;
+        let new = serde_json::to_value(&run).unwrap();
+        assert_eq!(new["coordinator_generation"], 2);
     }
 }

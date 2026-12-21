@@ -13,7 +13,8 @@ use time::macros::format_description;
 use time::PrimitiveDateTime;
 
 use crate::domain::provider::ProviderKind;
-use crate::ids::{AccountRef, AttemptId, OperationId, RouteId, RunId, TaskId};
+use crate::domain::worker::RoleKind;
+use crate::ids::{AccountRef, AttemptId, OperationId, RoleName, RouteId, RunId, TaskId};
 use crate::redact::redact;
 use crate::timestamp::Timestamp;
 use crate::traits::adapter::FailureClass;
@@ -309,6 +310,14 @@ pub struct RecoveryRecord {
     /// 7.9). Never evidence of success, approval or permission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_note: Option<String>,
+    /// Role the recovered worker held, when it was not the run's default
+    /// task role (a lead): the replacement is launched in the same role.
+    /// Absent for ordinary task workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<RoleName>,
+    /// Kind of [`RecoveryRecord::role`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_kind: Option<RoleKind>,
     /// Last change.
     pub updated_at: Timestamp,
 }

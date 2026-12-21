@@ -42,6 +42,7 @@ fn records_round_trip() {
         state: RunState::Running,
         created_at: t(),
         updated_at: t(),
+        coordinator_generation: 0,
     };
     round_trip(&run);
 
@@ -191,6 +192,7 @@ fn api_dtos_round_trip() {
             state: RunState::Pending,
             created_at: t(),
             updated_at: t(),
+            coordinator_generation: 0,
         },
     };
     round_trip(&resp);

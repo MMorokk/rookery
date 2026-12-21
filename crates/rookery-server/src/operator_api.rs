@@ -1437,6 +1437,7 @@ async fn create_run(
         state: RunState::Pending,
         created_at: now,
         updated_at: now,
+        coordinator_generation: 0,
     };
 
     state.store.insert_run(&run).await?;
@@ -1842,6 +1843,7 @@ async fn create_plan(
             state: RunState::Pending,
             created_at: now,
             updated_at: now,
+            coordinator_generation: 0,
         };
         state.store.insert_run(&run).await?;
         let planning = state

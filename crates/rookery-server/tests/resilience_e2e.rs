@@ -620,6 +620,7 @@ impl Harness {
                 state: RunState::Running,
                 created_at: now,
                 updated_at: now,
+                coordinator_generation: 0,
             })
             .await
             .unwrap();
@@ -1092,6 +1093,7 @@ async fn rf15_crash_between_submission_and_receipt_needs_reconciliation() {
             state: RunState::Running,
             created_at: now,
             updated_at: now,
+            coordinator_generation: 0,
         })
         .await
         .unwrap();

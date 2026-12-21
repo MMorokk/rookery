@@ -858,6 +858,7 @@ async fn operator_api_profiles_scopes_routing_plans_and_sse_resume() {
             state: RunState::Planning,
             created_at: now,
             updated_at: now,
+            coordinator_generation: 0,
         })
         .await
         .unwrap();
@@ -1237,6 +1238,7 @@ async fn worker_api_and_mcp_boundaries_and_messaging() {
                 state: RunState::Running,
                 created_at: now,
                 updated_at: now,
+                coordinator_generation: 0,
             })
             .await
             .unwrap();

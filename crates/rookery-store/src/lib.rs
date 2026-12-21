@@ -1520,6 +1520,18 @@ impl RuntimeRecordStore for SqliteStore {
     ) -> StoreResult<()> {
         self.mark_attempt_launched_impl(attempt).await
     }
+    async fn bump_coordinator_generation(&self, run: RunId, expected: u64) -> StoreResult<Run> {
+        self.bump_coordinator_generation_impl(run, expected).await
+    }
+    async fn record_failover(
+        &self,
+        task: TaskId,
+        max_per_task: u32,
+        max_per_run: u32,
+    ) -> StoreResult<FailoverCounters> {
+        self.record_failover_impl(task, max_per_task, max_per_run)
+            .await
+    }
     async fn upsert_workspace(&self, workspace: &Workspace) -> StoreResult<()> {
         self.write(async |db| {
             put(

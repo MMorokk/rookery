@@ -264,3 +264,75 @@ fn independent_risk_assessment_required_for_daemon_approval() {
         .unwrap();
     assert!(d.check_writer(&b, &a, &p).is_err());
 }
+
+// ---- Lead and reviewer replacement (spec 7.3, resilience Task 8) ----------
+
+#[test]
+fn replaced_lead_keeps_history_and_fences_the_old_lead() {
+    let (mut d, lead, b, p) = fixture(PlanReviewMode::Off, false);
+    d.propose(lead, &draft(0).to_string(), b.clone(), &p, false, now())
+        .unwrap();
+    let revisions = d.latest().unwrap().clone();
+    let next = WorkerId::new();
+    assert!(
+        d.replace_lead(lead).is_err(),
+        "same worker is no replacement"
+    );
+    d.replace_lead(next).unwrap();
+    assert_eq!(d.lead(), next);
+    // Plan history survives the transition.
+    assert_eq!(d.latest().unwrap(), &revisions);
+    // The old lead can no longer propose; the replacement can.
+    assert!(d
+        .propose(lead, &draft(1).to_string(), b.clone(), &p, false, now())
+        .is_err());
+    d.propose(next, &draft(1).to_string(), b, &p, false, now())
+        .unwrap();
+    assert_eq!(d.plan().current_revision, RevisionNumber(2));
+}
+
+#[test]
+fn interrupted_review_never_approves_and_keeps_findings() {
+    let (mut d, lead, b, p) = fixture(PlanReviewMode::On, false);
+    d.propose(lead, &draft(0).to_string(), b.clone(), &p, false, now())
+        .unwrap();
+    // A first full review leaves a finding.
+    let first = WorkerId::new();
+    d.begin(Some(first), &p, 0, now()).unwrap();
+    let revise = json!({"revision":1,"verdict":"revise","findings":[{"severity":"non_blocking","section_or_task":"docs","evidence":"vague","suggested_change":"be precise"}]});
+    d.finish(first, Some(&revise.to_string()), None, now())
+        .unwrap();
+    assert_eq!(d.findings().len(), 1);
+    d.request_review(now()).unwrap();
+    let rounds_before = d.plan().review_rounds;
+    let cut = WorkerId::new();
+    d.begin(Some(cut), &p, 0, now()).unwrap();
+    // Only the assigned reviewer's review can be interrupted.
+    assert!(d.interrupt_review(WorkerId::new(), now()).is_err());
+    d.interrupt_review(cut, now()).unwrap();
+    assert_eq!(d.plan().state, PlanState::ReviewPending);
+    assert_eq!(d.reviewer(), None);
+    assert_eq!(d.plan().review_rounds, rounds_before, "round returned");
+    assert_eq!(d.findings().len(), 1, "prior findings persist");
+    // The interrupted reviewer can neither act nor approve.
+    assert!(!d.reviewer_allowed(
+        cut,
+        d.plan().id,
+        RevisionNumber::FIRST,
+        ReviewerAction::SubmitReview
+    ));
+    assert!(d
+        .finish(
+            cut,
+            Some(r#"{"revision":1,"verdict":"approve"}"#),
+            None,
+            now()
+        )
+        .is_err());
+    assert!(d.approve(&b, &grant(&d), &p, now()).is_err());
+    // A replacement reviewer reviews the same revision.
+    let replacement = WorkerId::new();
+    let input = d.begin(Some(replacement), &p, 0, now()).unwrap();
+    assert_eq!(input.revision.revision, RevisionNumber::FIRST);
+    assert_eq!(input.findings.len(), 1);
+}

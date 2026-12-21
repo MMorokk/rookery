@@ -174,6 +174,42 @@ impl Debate {
     pub fn questions(&self) -> &[ClarificationQuestion] {
         &self.questions
     }
+    /// The assigned lead.
+    pub fn lead(&self) -> WorkerId {
+        self.lead
+    }
+    /// The reviewer assigned to the review in progress, if any.
+    pub fn reviewer(&self) -> Option<WorkerId> {
+        self.reviewer
+    }
+    /// Hand the lead role to a replacement (spec 7.3). The daemon calls this
+    /// only after fencing the previous lead. Revisions, findings, questions,
+    /// decisions and approvals are kept; the previous lead can no longer
+    /// propose, respond or ask.
+    pub fn replace_lead(&mut self, lead: WorkerId) -> Result<()> {
+        if lead == self.lead || self.reviewer == Some(lead) {
+            return Err("replacement lead must be a distinct, non-reviewing worker");
+        }
+        self.lead = lead;
+        Ok(())
+    }
+    /// Interrupt the review in progress because its reviewer lost capacity
+    /// (spec 7.3). Nothing of the partial review counts: no finding is
+    /// recorded and approval is never granted. The round is returned (the
+    /// reviewer gave no verdict), the reserved cost stays spent, and the plan
+    /// goes back to `ReviewPending` for an independent replacement on the
+    /// same revision.
+    pub fn interrupt_review(&mut self, worker: WorkerId, now: Timestamp) -> Result<()> {
+        if self.reviewer != Some(worker) || self.plan.state != PlanState::Reviewing {
+            return Err("unassigned reviewer");
+        }
+        self.reviewer = None;
+        self.spent = self.spent.saturating_add(self.reserved);
+        self.reserved = 0;
+        self.reviewed = None;
+        self.plan.review_rounds = self.plan.review_rounds.saturating_sub(1);
+        self.change(PlanState::ReviewPending, now)
+    }
     /// Group only real blockers, without repeating answered questions after restart.
     pub fn blockers(&self) -> Vec<&ClarificationQuestion> {
         self.questions

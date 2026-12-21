@@ -245,6 +245,7 @@ fn sample_run(id: RunId, state: RunState) -> Run {
         state,
         created_at: ts(),
         updated_at: ts(),
+        coordinator_generation: 0,
     }
 }
 
