@@ -76,7 +76,7 @@ impl LeadEvent {
     /// The body is never read: its text cannot make a message urgent.
     pub fn from_message(kind: MessageKind, sender: &Actor) -> Self {
         match (kind, sender) {
-            (MessageKind::Operator, _) => Self::RequirementChanged,
+            // Only the operator changes requirements; a peer cannot claim to.
             (_, Actor::Operator) => Self::RequirementChanged,
             (MessageKind::Question, _) => Self::Decision,
             (MessageKind::Answer, _) => Self::SynthesisRequested,
@@ -328,6 +328,10 @@ mod tests {
         // A worker cannot pose as the daemon or the operator.
         assert_eq!(
             LeadEvent::from_message(MessageKind::System, &w),
+            LeadEvent::Progress
+        );
+        assert_eq!(
+            LeadEvent::from_message(MessageKind::Operator, &w),
             LeadEvent::Progress
         );
         assert_eq!(

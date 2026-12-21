@@ -522,3 +522,71 @@ non-finite is treated as unknown.
   known budget with unknown liabilities or mandatory work leaves optional
   work nothing; a shortfall makes `may_spend` false. For a subscription
   account `remaining` must be measured against `effective_cap()`.
+
+## Efficiency governor and criteria ledger (spec 8.1, 8.2; EC-01, EC-02, EC-09, EC-11, EC-12, EC-15, EC-16)
+
+Opt-in: everything below applies only when the team preset has an
+`[teams.<name>.efficiency]` section. Without one the governor is inactive and
+the daemon behaves as before this release (the recorded quality baseline).
+
+**Criteria ledger** (`rookery_core::domain::criteria`). `Task.criteria:
+Vec<Criterion>` sits beside `acceptance`; it is `#[serde(default)]` and
+skipped when empty, so records without a ledger serialize as before.
+`Criterion { id: CriterionId, text, status, evidence, revision }`,
+`CriterionStatus { Pending, Passed, Failed, Blocked, Unverified }`.
+
+- Plan tasks get `ac-1..ac-n` from the plan's `acceptance_checks` (with an
+  efficiency policy). IDs never change; an operator correction
+  (`criteria::correct`) rewrites the wording and resets the status.
+- Only the daemon writes the ledger (`update_task` persists it). A summary,
+  a peer message or a worker's evidence text never changes a criterion.
+- `submit_result` of a new commit resets results established at another
+  revision to `Pending` (`criteria::invalidate`).
+- An independent `submit_review` approval of the exact commit marks the
+  pending criteria `Passed` with the review as evidence and the commit as
+  revision. A result a daemon check established at that commit stands; if any
+  criterion is then not `Passed` the task returns to `Running` instead of
+  completing.
+- A task whose turn ends while a criterion is not `Passed` does not complete:
+  it moves to `Waiting(Clarification)` with a reason listing each unmet
+  criterion's ID and wording. With an efficiency policy a `High`/`Critical`
+  risk task also needs an approving independent review.
+- Worker and reviewer prompts carry `criteria::render`: the authoritative
+  wording from the record.
+- `CheckEvidence::verdict` passes a check only with a known zero exit status,
+  an unclipped log, no failure line and every required test run: a success
+  banner on a clipped log is `Unverified` (or `Failed` when a failure line is
+  visible), a skipped required test is `Blocked`.
+
+**Governor** (`rookery_server::efficiency::Governor`, one per run).
+
+- `ceiling() = min(EfficiencyPolicy::effective_ceiling(), limits.max_agents)`:
+  a manifest choosing Quality (8) never exceeds the slot limit.
+- `may_start_turn(TurnLoad)` counts workers `Starting`/`Busy` by role (lead,
+  workers, reviewers, local helpers). The scheduler queues new task workers,
+  `request_worker` (answers `Queued`) and code reviewers (`Blocked`; the task
+  stays `PendingReview`, so a required review waits, never drops) at the
+  ceiling, and starts deferred message turns of idle workers as turns end.
+  The lead is counted but never queued behind workers.
+- `should_wake_lead(LeadEvent)`: with `event_driven`, only a decision
+  (question, daemon system message), a blocker, a changed requirement
+  (operator sender) or a requested synthesis (answer) starts a lead turn.
+  Classification uses the authenticated kind and sender, never the body; a
+  peer claiming `operator`/`system` counts as progress. Routine messages stay
+  `Pending` and are delivered batched (one turn input, bounded to 512 KiB) with
+  the next waking message.
+- `repeated_call(worker, digest)` blocks after
+  `max_repeated_calls_without_progress` consecutive identical calls without new
+  evidence; a delivered message or a different call starts over, and an
+  explicit rerun (`authorize_rerun`) always runs. The scheduler emits a
+  `blocker:` diagnostic and cancels the turn. Calls whose arguments the adapter
+  does not report (every current harness relays an empty summary) cannot be
+  proven identical and are never blocked: live gate unverified.
+
+**Quality harness** (`rookery_server::efficiency::quality`).
+`load_fixtures(dir)`, `run_suite(fixtures, Optimizations)`, `compare(baseline,
+candidate) -> GateDecision { Block, Provisional, Enable }` and
+`record_baseline(fixtures_dir, report_path)` (writes the section between
+`<!-- quality-baseline:start -->` and `<!-- quality-baseline:end -->` of
+`docs/verification-report.md`). Task 12 wraps `record_baseline` in
+`rookery recovery simulate --fixture quality-baseline` (ruling R7).

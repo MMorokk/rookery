@@ -21,6 +21,7 @@ use rookery_core::{
         Ack,
     },
     domain::{
+        criteria::{self, CriterionStatus},
         event::EventKind,
         message::{
             KnowledgeEntry, MessageKind, MessageState, NewMessage, MAX_KNOWLEDGE_VALUE_BYTES,
@@ -498,11 +499,19 @@ impl WorkerBroker {
             .await?;
         let now = self.state.clock.now();
         let prev = task.state;
-        let updated = self
+        let mut updated = self
             .state
             .store
             .transition_task(task_id, prev, TaskState::PendingReview, now)
             .await?;
+        // A new source revision: results established at another revision
+        // no longer apply (spec 8.2).
+        if !criteria::invalidate(&mut updated.criteria, req.commit.as_str()).is_empty() {
+            self.state
+                .store
+                .update_task(&updated, TaskState::PendingReview)
+                .await?;
+        }
         self.state
             .events
             .emit(
@@ -626,11 +635,38 @@ impl WorkerBroker {
         Self::check_review_gate(gates.get(&task_id), caller.worker_id, Some(&req.commit))?;
         self.state.store.insert_code_review(&review).await?;
 
-        let target = match req.verdict {
+        let mut target = match req.verdict {
             ReviewVerdict::Approve => TaskState::Complete,
             ReviewVerdict::Revise => TaskState::Running,
             ReviewVerdict::Reject => TaskState::Failed,
         };
+        // The criteria ledger (spec 8.2): an independent approval of this
+        // exact commit verifies the criteria still pending, with the review
+        // as evidence. A result a daemon check established at this commit
+        // (failed, blocked, unverified) stands, and the task goes back for
+        // revision instead of completing.
+        if req.verdict == ReviewVerdict::Approve && !task.criteria.is_empty() {
+            let mut ledger = task.clone();
+            let evidence = format!(
+                "independent review by worker {} approved commit {}",
+                caller.worker_id, req.commit
+            );
+            for c in ledger.criteria.iter_mut() {
+                if c.status == CriterionStatus::Pending {
+                    c.status = CriterionStatus::Passed;
+                    c.evidence.push(evidence.clone());
+                    c.revision = Some(req.commit.to_string());
+                }
+            }
+            if !criteria::all_passed(&ledger.criteria) {
+                target = TaskState::Running;
+            }
+            ledger.updated_at = now;
+            self.state
+                .store
+                .update_task(&ledger, TaskState::PendingReview)
+                .await?;
+        }
         let updated = self
             .state
             .store

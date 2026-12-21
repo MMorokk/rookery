@@ -21,10 +21,10 @@ use rookery_core::domain::Currency;
 use rookery_core::{
     api::operator::StopMode,
     config::{
-        AccountPool, InferenceBackend, LocalFallback, LocalModelConfig, MachineConfig,
-        PlanReviewConfig, ProfileBinding, ProjectPolicy, ResiliencePolicy, RoleRouting, RoleSpec,
-        RouteConfig, RoutingStrategy, RuntimeConfig, RuntimeKind, TeamPreset, TeamRouting,
-        UsageCap, WorkspaceManifest, SCHEMA_VERSION,
+        AccountPool, EfficiencyPolicy, EfficiencyProfile, InferenceBackend, LocalFallback,
+        LocalModelConfig, MachineConfig, PlanReviewConfig, ProfileBinding, ProjectPolicy,
+        ResiliencePolicy, RoleRouting, RoleSpec, RouteConfig, RoutingStrategy, RuntimeConfig,
+        RuntimeKind, TeamPreset, TeamRouting, UsageCap, WorkspaceManifest, SCHEMA_VERSION,
     },
     domain::{
         budget::ReservationState,
@@ -215,6 +215,10 @@ for raw in sys.stdin:
             continue
         time.sleep(0.5)
         sys.exit(0)
+    if m.startswith("slow-ok:"):
+        # A successful turn that takes this many seconds.
+        time.sleep(float(m.split(":")[1]))
+        m = "ok"
     if m == "delay-quota":
         time.sleep(1.5)
         m = "quota"
@@ -320,6 +324,7 @@ struct RouteSpec {
     mode: &'static str,
     billing: BillingMode,
     cap: Option<UsageCap>,
+    tier: QualityTier,
 }
 
 fn claude(name: &'static str, account: &'static str, cost: u32, mode: &'static str) -> RouteSpec {
@@ -333,6 +338,7 @@ fn claude(name: &'static str, account: &'static str, cost: u32, mode: &'static s
         mode,
         billing: BillingMode::Subscription,
         cap: None,
+        tier: QualityTier::Standard,
     }
 }
 
@@ -347,6 +353,7 @@ fn codex(name: &'static str, cost: u32, mode: &'static str) -> RouteSpec {
         mode,
         billing: BillingMode::Subscription,
         cap: None,
+        tier: QualityTier::Standard,
     }
 }
 
@@ -361,6 +368,7 @@ fn local(name: &'static str, cost: u32, mode: &'static str) -> RouteSpec {
         mode,
         billing: BillingMode::Local,
         cap: None,
+        tier: QualityTier::Standard,
     }
 }
 
@@ -385,6 +393,10 @@ struct Setup {
     plan_review: PlanReviewMode,
     /// The project's metered spend limit (0: metered spend disabled).
     max_api_usd_micros: u64,
+    /// The team's efficiency policy (Task 11; default none: the baseline).
+    efficiency: Option<EfficiencyPolicy>,
+    /// The project's slot limit.
+    max_agents: u32,
 }
 
 impl Setup {
@@ -400,6 +412,8 @@ impl Setup {
             lead_roles: false,
             plan_review: PlanReviewMode::Off,
             max_api_usd_micros: 0,
+            efficiency: None,
+            max_agents: 4,
         }
     }
 }
@@ -485,7 +499,7 @@ async fn build_config(
                 profile: profile_name(spec.name),
                 model_id,
                 model_ref,
-                tier: QualityTier::Standard,
+                tier: spec.tier,
                 billing_mode: spec.billing,
                 relative_cost: Some(spec.cost),
                 verified: false,
@@ -527,7 +541,7 @@ async fn build_config(
     let policy = ProjectPolicy {
         allowed_profiles: profiles,
         allowed_routes: routes.clone(),
-        max_agents: 4,
+        max_agents: setup.max_agents,
         max_minutes: setup.max_minutes,
         max_code_review_rounds: 2,
         max_plan_review_rounds: 2,
@@ -602,7 +616,7 @@ async fn build_config(
             }),
             plan_review,
             security: None,
-            efficiency: None,
+            efficiency: setup.efficiency.clone(),
         },
     );
     (
@@ -5492,7 +5506,6 @@ mod lead_and_reviewer {
     }
 
     #[tokio::test]
-    #[ignore = "enabled in Task 11"]
     async fn ec09_corrected_requirement_survives_lead_replacement() {
         let h = Harness::start(lead_setup(vec![
             claude("a", "acct-a", 1, "slow-quota-if:EXHAUST-LEAD"),
@@ -5539,6 +5552,11 @@ mod lead_and_reviewer {
         .await;
         let new = wait_live(&h, run, RoleKind::Coordinator, &[old.id]).await;
         assert_eq!(new.route, Some(route_id("b")));
+        // The prompt follows the harness handshake: wait for the turn input.
+        wait_for(Duration::from_secs(20), || async {
+            received(&h, "b").contains("turn/start")
+        })
+        .await;
         let prompt = received(&h, "b");
         assert!(prompt.contains(corrected), "{prompt}");
         // The contradicting summary can only appear as untrusted data, and
@@ -5548,6 +5566,459 @@ mod lead_and_reviewer {
             assert!(prompt[open..at].find("[END HANDOFF NOTE]").is_none());
         }
         h.stop(run).await;
+    }
+
+    // ---- Task 11: efficiency governor and criteria ledger (spec 8.1, 8.2) --
+
+    use rookery_core::domain::criteria::CriterionStatus;
+
+    fn efficient(profile: EfficiencyProfile, turns: Option<u32>) -> Option<EfficiencyPolicy> {
+        Some(EfficiencyPolicy {
+            profile,
+            max_parallel_turns: turns,
+            ..Default::default()
+        })
+    }
+
+    /// A message from peer worker `from` to `to`.
+    async fn post(
+        h: &Harness,
+        run: RunId,
+        from: WorkerId,
+        to: WorkerId,
+        key: &str,
+        kind: MessageKind,
+        body: &str,
+    ) {
+        let (_, inserted) = h
+            .state
+            .store
+            .enqueue_message(
+                &NewMessage {
+                    run_id: run,
+                    sender: Actor::Worker(from),
+                    recipient: to,
+                    task_id: None,
+                    correlation_id: None,
+                    idempotency_key: IdempotencyKey(key.into()),
+                    kind,
+                    body: body.into(),
+                },
+                h.state.clock.now(),
+            )
+            .await
+            .unwrap();
+        // What `send_message` does: only a new message wakes the recipient.
+        if inserted {
+            h.state.scheduler.wake_worker(to).await;
+        }
+    }
+
+    fn route_name(w: &Worker) -> String {
+        w.route
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .trim_start_matches("route-")
+            .to_owned()
+    }
+
+    /// A running run with one task of `risk` (no plan), dispatched.
+    async fn run_risky(h: &Harness, title: &str, risk: RiskLevel) -> (RunId, TaskId) {
+        let now = h.state.clock.now();
+        let run_id = RunId::new();
+        h.state
+            .store
+            .insert_run(&Run {
+                id: run_id,
+                project: ProjectId::new("demo").unwrap(),
+                team: TeamName::new("feature").unwrap(),
+                mode: RunMode::Standard,
+                goal: Some("efficiency".into()),
+                plan_id: None,
+                plan_review: PlanReviewMode::Off,
+                scope: None,
+                base_commit: Some(h.head.clone()),
+                state: RunState::Running,
+                created_at: now,
+                updated_at: now,
+                coordinator_generation: 0,
+                lead_ack: None,
+                execute_on_approval: false,
+            })
+            .await
+            .unwrap();
+        let task = Task {
+            id: TaskId::new(),
+            run_id,
+            plan_task: None,
+            title: title.into(),
+            description: format!("{title} description"),
+            acceptance: Vec::new(),
+            complexity: ComplexityBand::Simple,
+            risk,
+            family: None,
+            required_capabilities: BTreeSet::new(),
+            depends_on: Vec::new(),
+            state: TaskState::Queued,
+            assigned_worker: None,
+            route: None,
+            attempts: 0,
+            escalations: 0,
+            created_at: now,
+            updated_at: now,
+            generation: 0,
+            criteria: Vec::new(),
+        };
+        h.state
+            .store
+            .insert_tasks(std::slice::from_ref(&task))
+            .await
+            .unwrap();
+        h.state.scheduler.dispatch_run(run_id).await.unwrap();
+        (run_id, task.id)
+    }
+
+    /// Model turns in flight in `run` (workers starting or busy).
+    async fn turns_in_flight(h: &Harness, run: RunId) -> usize {
+        use rookery_core::domain::worker::WorkerState;
+        h.state
+            .store
+            .list_workers(run)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|w| matches!(w.state, WorkerState::Starting | WorkerState::Busy))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn ec01_idle_interval_zero_model_calls() {
+        let mut setup = lead_setup(vec![claude("a", "acct-a", 1, "ok"), codex("b", 5, "ok")]);
+        setup.efficiency = efficient(EfficiencyProfile::Balanced, None);
+        let h = Harness::start(setup).await;
+        let (run, _plan) = start_planning(&h, PlanReviewMode::Off).await;
+        let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, lead.id).await;
+        settle().await;
+        let name = route_name(&lead);
+        let turns = || received(&h, &name).lines().count();
+        let before = turns();
+        let peer = WorkerId::new();
+
+        // The idle interval: routine progress, a duplicate notification and
+        // cooldown timer ticks are handled by the daemon.
+        for i in 0..3 {
+            post(
+                &h,
+                run,
+                peer,
+                lead.id,
+                &format!("progress-{i}"),
+                MessageKind::Direct,
+                &format!("PROGRESS-{i}: 40% done"),
+            )
+            .await;
+        }
+        post(
+            &h,
+            run,
+            peer,
+            lead.id,
+            "progress-0",
+            MessageKind::Direct,
+            "PROGRESS-0: 40% done",
+        )
+        .await;
+        for _ in 0..3 {
+            h.state.scheduler.evaluate_waits().await.unwrap();
+        }
+        settle().await;
+        assert_eq!(turns(), before, "no model call during the idle interval");
+        assert_eq!(
+            h.state.store.get_worker(lead.id).await.unwrap().state,
+            rookery_core::domain::worker::WorkerState::Idle
+        );
+
+        // One decision wakes the lead once; the routine progress rides along.
+        post(
+            &h,
+            run,
+            peer,
+            lead.id,
+            "decide",
+            MessageKind::Question,
+            "DECISION-NEEDED: which rounding mode?",
+        )
+        .await;
+        wait_for(Duration::from_secs(20), || async { turns() > before }).await;
+        wait_idle(&h, lead.id).await;
+        settle().await;
+        assert_eq!(
+            turns(),
+            before + 1,
+            "exactly one lead turn: {}",
+            received(&h, &name)
+        );
+        let last = received(&h, &name).lines().last().unwrap().to_owned();
+        for marker in ["DECISION-NEEDED", "PROGRESS-0", "PROGRESS-1", "PROGRESS-2"] {
+            assert!(last.contains(marker), "{marker}: {last}");
+        }
+        let inbox = h.state.store.inbox(lead.id, 0, 20).await.unwrap();
+        assert_eq!(inbox.len(), 4, "the duplicate is one durable message");
+        assert!(inbox
+            .iter()
+            .all(|m| m.state != rookery_core::domain::message::MessageState::Pending));
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn ec02_small_fix_single_worker_high_risk_keeps_review() {
+        // One turn at a time (Quality profile, tightened to one).
+        // High risk needs premium routes.
+        let premium = |mut r: RouteSpec| {
+            r.tier = QualityTier::Premium;
+            r
+        };
+        let mut setup = lead_setup(vec![
+            premium(claude("a", "acct-a", 1, "ok")),
+            premium(codex("b", 5, "hold")),
+        ]);
+        setup.efficiency = efficient(EfficiencyProfile::Quality, Some(1));
+        let h = Harness::start(setup).await;
+
+        // A small fix gets exactly one worker and no redundant roles.
+        let (small, ids) = h.run_tasks(&["small fix"], false).await;
+        h.wait_run(small, RunState::Completed).await;
+        let workers = h.state.store.list_workers(small).await.unwrap();
+        assert_eq!(workers.len(), 1, "{workers:?}");
+        assert_eq!(workers[0].role_kind, RoleKind::Developer);
+        assert_eq!(h.task(ids[0]).await.state, TaskState::Complete);
+
+        // A high-risk task never completes on its author's turn alone.
+        let (risky, task) = run_risky(&h, "risky change", RiskLevel::High).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while h.task(task).await.state != TaskState::Waiting(WaitReason::Clarification) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{:?}: {:#?}",
+                h.task(task).await.state,
+                h.messages(risky).await
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let t = h.task(task).await;
+        assert_ne!(t.state, TaskState::Complete);
+        assert!(h
+            .messages(risky)
+            .await
+            .iter()
+            .any(|m| m.contains("independent review")));
+        h.stop(risky).await;
+
+        // Its required review waits for capacity instead of being dropped.
+        h.set_mode("a", "slow-ok:4");
+        let (run, task) = run_risky(&h, "reviewed change", RiskLevel::High).await;
+        let author = wait_live(&h, run, RoleKind::Developer, &[]).await;
+        let sha = submit_change(&h, &author, task).await;
+        assert_eq!(h.task(task).await.state, TaskState::PendingReview);
+        assert_eq!(
+            h.state
+                .scheduler
+                .dispatch_code_reviewer(task, sha.clone())
+                .await
+                .unwrap(),
+            None,
+            "the ceiling (1) is taken by the author's turn"
+        );
+        assert!(workers_of(&h, run, RoleKind::Reviewer).await.is_empty());
+        assert_eq!(h.task(task).await.state, TaskState::PendingReview);
+        wait_idle(&h, author.id).await;
+        let reviewer = h
+            .state
+            .scheduler
+            .dispatch_code_reviewer(task, sha.clone())
+            .await
+            .unwrap()
+            .expect("the review runs once a turn is free");
+        let reviewer = h.state.store.get_worker(reviewer).await.unwrap();
+        assert_eq!(turns_in_flight(&h, run).await, 1);
+        WorkerBroker::new(h.state.clone())
+            .submit_review(
+                &scope(&reviewer, None),
+                task,
+                SubmitReviewRequest {
+                    commit: sha,
+                    findings: Vec::new(),
+                    verdict: ReviewVerdict::Approve,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(h.task(task).await.state, TaskState::Complete);
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn efficiency_ceiling_queues_turns_and_never_exceeds_max_agents() {
+        // (profile, max_agents, expected peak)
+        for (profile, max_agents, peak_expected) in [
+            (EfficiencyProfile::Economy, 4, 2),
+            // A manifest choosing Quality (8) cannot exceed the slot limit.
+            (EfficiencyProfile::Quality, 3, 3),
+        ] {
+            let mut setup = Setup::new(vec![claude("a", "acct-a", 1, "slow-ok:1.5")], None);
+            setup.efficiency = efficient(profile, None);
+            setup.max_agents = max_agents;
+            let h = Harness::start(setup).await;
+            let (run, ids) = h.run_tasks(&["one", "two", "three", "four"], false).await;
+            let mut peak = 0;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+            loop {
+                peak = peak.max(turns_in_flight(&h, run).await);
+                if h.state.store.get_run(run).await.unwrap().state == RunState::Completed {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "run did not complete"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                peak, peak_expected,
+                "{profile:?} under max_agents {max_agents}"
+            );
+            for id in ids {
+                assert_eq!(h.task(id).await.state, TaskState::Complete);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn criteria_ledger_gates_completion_and_records_review_evidence() {
+        let mut setup = lead_setup(vec![claude("a", "acct-a", 1, "ok"), codex("b", 5, "hold")]);
+        setup.efficiency = efficient(EfficiencyProfile::Balanced, None);
+        let h = Harness::start(setup).await;
+        let broker = WorkerBroker::new(h.state.clone());
+        let (run, plan) = start_planning(&h, PlanReviewMode::Off).await;
+        let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, lead.id).await;
+        broker
+            .submit_plan(
+                &scope(&lead, Some(plan)),
+                SubmitPlanRequest {
+                    content: content(&["one", "two"]),
+                    based_on: RevisionNumber(0),
+                },
+            )
+            .await
+            .unwrap();
+        h.set_mode("a", "slow-ok:4");
+        approve_and_execute(&h, run, plan).await;
+        let tasks = h.state.store.list_tasks(run).await.unwrap();
+        let writers: Vec<_> = tasks.iter().filter(|t| t.plan_task.is_some()).collect();
+        assert_eq!(writers.len(), 2);
+        for t in &writers {
+            // The plan's acceptance checks become the ledger, with stable IDs.
+            assert_eq!(t.criteria.len(), 1);
+            assert_eq!(t.criteria[0].id.as_str(), "ac-1");
+            assert_eq!(t.criteria[0].text, "tests pass");
+            assert_eq!(t.criteria[0].status, CriterionStatus::Pending);
+        }
+        // The worker's prompt carries the authoritative wording.
+        wait_for(Duration::from_secs(20), || async {
+            received(&h, "a").contains("[ac-1] (pending) tests pass")
+        })
+        .await;
+
+        // Task one: the author submits; an independent review approves the
+        // exact commit and the ledger records that evidence.
+        let one = writers
+            .iter()
+            .find(|t| t.plan_task.as_ref().unwrap().as_str() == "one")
+            .unwrap()
+            .id;
+        let two = writers
+            .iter()
+            .find(|t| t.plan_task.as_ref().unwrap().as_str() == "two")
+            .unwrap()
+            .id;
+        let author = wait_for_worker_on(&h, run, one).await;
+        let sha = submit_change(&h, &author, one).await;
+        assert_eq!(
+            h.task(one).await.criteria[0].status,
+            CriterionStatus::Pending,
+            "a submission alone proves nothing"
+        );
+        let reviewer = loop {
+            if let Some(r) = h
+                .state
+                .scheduler
+                .dispatch_code_reviewer(one, sha.clone())
+                .await
+                .unwrap()
+            {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let reviewer = h.state.store.get_worker(reviewer).await.unwrap();
+        broker
+            .submit_review(
+                &scope(&reviewer, None),
+                one,
+                SubmitReviewRequest {
+                    commit: sha.clone(),
+                    findings: Vec::new(),
+                    verdict: ReviewVerdict::Approve,
+                },
+            )
+            .await
+            .unwrap();
+        let done = h.task(one).await;
+        assert_eq!(done.state, TaskState::Complete);
+        assert_eq!(done.criteria[0].status, CriterionStatus::Passed);
+        assert_eq!(done.criteria[0].revision.as_deref(), Some(sha.as_str()));
+        assert!(done.criteria[0].evidence[0].contains("independent review"));
+
+        // Task two: its turn ends without any verification: never complete,
+        // and the unverified criterion is named.
+        let t = h
+            .wait_task(two, |t| {
+                t.state == TaskState::Waiting(WaitReason::Clarification)
+            })
+            .await;
+        assert_eq!(t.criteria[0].status, CriterionStatus::Pending);
+        assert!(h
+            .messages(run)
+            .await
+            .iter()
+            .any(|m| m.contains("ac-1") && m.contains("tests pass")));
+        assert_ne!(
+            h.state.store.get_run(run).await.unwrap().state,
+            RunState::Completed
+        );
+        h.stop(run).await;
+    }
+
+    /// The live writer assigned to `task`.
+    async fn wait_for_worker_on(h: &Harness, run: RunId, task: TaskId) -> Worker {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(w) = workers_of(h, run, RoleKind::Developer)
+                .await
+                .into_iter()
+                .find(|w| w.task_id == Some(task) && !w.state.is_terminal() && w.process.is_some())
+            {
+                return w;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no writer on {task}"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
     }
 
     // ---- Task 8b fix round 1: leads and plan reviewers are never requeued

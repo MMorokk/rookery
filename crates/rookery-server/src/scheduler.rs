@@ -13,8 +13,10 @@ use std::{
     time::Duration,
 };
 
+use crate::efficiency::{call_digest, CallVerdict, Governor, LeadEvent, TurnLoad};
 use async_trait::async_trait;
 use futures::StreamExt;
+use rookery_core::domain::criteria;
 use rookery_core::{
     api::{
         operator::{ApprovalDecision, CleanupResponse, StopMode, StopReport},
@@ -327,6 +329,8 @@ pub struct Scheduler {
     /// decision's entry is gone): their exit still stands aside. Locked
     /// only while holding `pending_provider_approvals`.
     decided_workers: Mutex<HashSet<WorkerId>>,
+    /// Efficiency governor per run (spec 8.1; plan Task 11).
+    governors: Mutex<HashMap<RunId, Governor>>,
 }
 
 /// A provider approval awaiting the operator's decision.
@@ -394,6 +398,7 @@ impl Scheduler {
             run_workspaces: Mutex::new(HashMap::new()),
             pending_provider_approvals: Mutex::new(HashMap::new()),
             decided_workers: Mutex::new(HashSet::new()),
+            governors: Mutex::new(HashMap::new()),
         }
     }
 
@@ -513,7 +518,13 @@ impl Scheduler {
                             created_at: now,
                             updated_at: now,
                             generation: 0,
-                            criteria: Vec::new(),
+                            // The criteria ledger comes with the efficiency
+                            // policy: without one, completion is unchanged.
+                            criteria: if policy.efficiency.is_some() {
+                                criteria::ledger_from_acceptance(&pt.acceptance_checks)
+                            } else {
+                                Vec::new()
+                            },
                         });
                     }
                 }
@@ -1169,6 +1180,7 @@ impl Scheduler {
             {
                 // A finished run owns no pause (ruling R22).
                 let _ = self.health.release_run(run_id).await;
+                self.governors.lock().await.remove(&run_id);
                 self.forget_provider_approvals(run_id).await;
                 self.after_pause_release().await;
                 let _ = self
@@ -1230,6 +1242,10 @@ impl Scheduler {
         let default_role_name = default_role_name.clone();
         let default_role_kind = default_role.kind;
 
+        // Turns deferred by the efficiency ceiling start as capacity frees.
+        self.deliver_deferred(run_id).await;
+        let mut ceiling_hit = false;
+
         for task in tasks {
             let eligible_state = matches!(
                 task.state,
@@ -1241,6 +1257,11 @@ impl Scheduler {
             // Dependencies must all be Complete.
             if !task.depends_on.iter().all(|d| completed_ids.contains(d)) {
                 continue;
+            }
+            // The efficiency ceiling queues new turns (spec 8.1).
+            if !self.may_start_turn(run_id).await {
+                ceiling_hit = true;
+                break;
             }
             // Block writers when plan is unapproved or approval is stale.
             if default_role_kind.is_writer() && !writers_permitted {
@@ -1567,6 +1588,23 @@ impl Scheduler {
             }
         }
 
+        if ceiling_hit {
+            let ceiling = self.with_governor(run_id, |g| g.ceiling()).await;
+            let _ = self
+                .events
+                .emit(
+                    Some(run_id),
+                    Actor::Daemon,
+                    EventKind::Diagnostic {
+                        level: "info".into(),
+                        message: format!(
+                            "efficiency ceiling of {ceiling} concurrent model turns reached; queued tasks start as turns end"
+                        ),
+                    },
+                )
+                .await;
+        }
+
         Ok(())
     }
 
@@ -1655,6 +1693,13 @@ impl Scheduler {
                 .await;
             return Ok(RequestWorkerResponse::Denied {
                 reason: reason.message,
+            });
+        }
+
+        // The efficiency ceiling (spec 8.1): the request waits for a turn.
+        if !self.may_start_turn(run.id).await {
+            return Ok(RequestWorkerResponse::Queued {
+                reason: "efficiency ceiling of concurrent model turns reached".into(),
             });
         }
 
@@ -2119,6 +2164,11 @@ impl Scheduler {
                 task.title, task.id, task.description
             );
         }
+        if !task.criteria.is_empty() {
+            // The authoritative wording, from the record (spec 8.2).
+            prompt.push_str("\n\n");
+            prompt.push_str(&criteria::render(&task.criteria));
+        }
         if let Some(lead) = recovery.as_ref().and_then(|r| r.lead.as_deref()) {
             prompt.push_str("\n\n");
             prompt.push_str(lead);
@@ -2443,6 +2493,8 @@ impl Scheduler {
                 AdapterEvent::ToolCall { name, summary, .. } => {
                     self.journal(worker_id, &format!("tool call {name}: {summary}"), false)
                         .await;
+                    self.check_repeated_call(run_id, worker_id, &name, &summary)
+                        .await;
                     let _ = self
                         .events
                         .emit(
@@ -2563,8 +2615,9 @@ impl Scheduler {
                             // the worker, unless its bucket stopped admitting
                             // new turns (cooldown or operator cap).
                             let open = self.route_available(&route).await;
-                            let delivered_more =
-                                open && self.deliver_pending_messages(worker_id).await;
+                            let delivered_more = open
+                                && self.lead_wake_due(worker_id).await
+                                && self.deliver_pending_messages(worker_id).await;
                             if delivered_more {
                                 continue;
                             }
@@ -2701,6 +2754,33 @@ impl Scheduler {
             // A code reviewer never completes the task it reviews: only its
             // verdict through `submit_review` does.
             if t.state == TaskState::Running && t.generation == ctx.generation && !ctx.review {
+                if let Some(blocker) = self.completion_blocker(&t).await {
+                    // Never a cheaper incomplete result counted as success
+                    // (spec 8.2): the task waits, naming what is unverified.
+                    let to = TaskState::Waiting(WaitReason::Clarification);
+                    if self
+                        .store
+                        .transition_task(task_id, TaskState::Running, to, now)
+                        .await
+                        .is_ok()
+                    {
+                        let _ = self
+                            .events
+                            .emit(
+                                Some(run_id),
+                                Actor::Daemon,
+                                EventKind::TaskStateChanged {
+                                    task_id,
+                                    from: TaskState::Running,
+                                    to,
+                                    reason: Some(blocker),
+                                },
+                            )
+                            .await;
+                    }
+                    self.notify_all_active_runs().await;
+                    return;
+                }
                 let _ = self
                     .store
                     .transition_task(task_id, TaskState::Running, TaskState::Complete, now)
@@ -3371,6 +3451,9 @@ impl Scheduler {
 
     /// Wake an idle worker when a durable message arrives in its inbox.
     pub async fn wake_worker(&self, worker_id: WorkerId) {
+        if !self.wake_permitted(worker_id).await {
+            return;
+        }
         let _ = self.deliver_pending_messages(worker_id).await;
     }
 
@@ -3396,22 +3479,70 @@ impl Scheduler {
             return false;
         }
 
+        // An event-driven lead receives what is pending in one turn: routine
+        // progress batched into the relevant turn (spec 8.1). The batch is
+        // bounded well under the adapters' turn-input limit; the rest waits
+        // for the next turn.
+        let batched = pending.len() > 1 && self.batches_lead_messages(run_id, worker_id).await;
+        let batches: Vec<(MessageDelivery, Vec<rookery_core::ids::MessageId>)> = if batched {
+            let mut size = 0usize;
+            let mut group: Vec<&rookery_core::domain::message::Message> = Vec::new();
+            for m in &pending {
+                size += m.body.len() + 128;
+                if !group.is_empty() && size > 512 * 1024 {
+                    break;
+                }
+                group.push(m);
+            }
+            let body = group
+                .iter()
+                .map(|m| {
+                    format!(
+                        "[message {} from {:?} ({:?})]\n{}",
+                        m.id, m.sender, m.kind, m.body
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            vec![(
+                MessageDelivery {
+                    message_id: group[0].id,
+                    sender_label: format!("{} batched messages", group.len()),
+                    body,
+                    correlation_id: group.iter().rev().find_map(|m| m.correlation_id),
+                },
+                group.iter().map(|m| m.id).collect(),
+            )]
+        } else {
+            pending
+                .iter()
+                .map(|msg| {
+                    (
+                        MessageDelivery {
+                            message_id: msg.id,
+                            sender_label: format!("{:?}", msg.sender),
+                            body: msg.body.clone(),
+                            correlation_id: msg.correlation_id,
+                        },
+                        vec![msg.id],
+                    )
+                })
+                .collect()
+        };
+
         let mut handed_off = false;
-        for msg in pending {
-            let delivery = MessageDelivery {
-                message_id: msg.id,
-                sender_label: format!("{:?}", msg.sender),
-                body: msg.body.clone(),
-                correlation_id: msg.correlation_id,
-            };
-            match control.deliver_message(&delivery).await {
-                Ok(DeliveryOutcome::HandedOff { .. }) => {
-                    handed_off = true;
-                    let now = self.clock.now();
+        for (delivery, ids) in batches {
+            // A batch is marked delivered before the hand-off (and put back
+            // if it is not taken), so the turn it starts cannot end and
+            // deliver the same messages again.
+            let mut claimed = Vec::new();
+            if batched {
+                let now = self.clock.now();
+                for id in &ids {
                     if self
                         .store
                         .transition_message(
-                            msg.id,
+                            *id,
                             MessageState::Pending,
                             MessageState::Delivered,
                             now,
@@ -3419,18 +3550,44 @@ impl Scheduler {
                         .await
                         .is_ok()
                     {
-                        let _ = self
-                            .events
-                            .emit(
-                                Some(run_id),
-                                Actor::Daemon,
-                                EventKind::MessageStateChanged {
-                                    message_id: msg.id,
-                                    to: MessageState::Delivered,
-                                },
-                            )
-                            .await;
+                        claimed.push(*id);
                     }
+                }
+            }
+            match control.deliver_message(&delivery).await {
+                Ok(DeliveryOutcome::HandedOff { .. }) => {
+                    handed_off = true;
+                    let now = self.clock.now();
+                    for id in ids {
+                        let moved = claimed.contains(&id)
+                            || self
+                                .store
+                                .transition_message(
+                                    id,
+                                    MessageState::Pending,
+                                    MessageState::Delivered,
+                                    now,
+                                )
+                                .await
+                                .is_ok();
+                        if moved {
+                            let _ = self
+                                .events
+                                .emit(
+                                    Some(run_id),
+                                    Actor::Daemon,
+                                    EventKind::MessageStateChanged {
+                                        message_id: id,
+                                        to: MessageState::Delivered,
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                    // A delivered message is new evidence for the
+                    // repeated-call breaker.
+                    self.with_governor(run_id, |g| g.record_evidence(worker_id))
+                        .await;
                     if let Ok(mut w) = self.store.get_worker(worker_id).await {
                         if w.state == WorkerState::Idle {
                             w.state = WorkerState::Busy;
@@ -3439,11 +3596,24 @@ impl Scheduler {
                         }
                     }
                 }
-                Ok(DeliveryOutcome::Queued { .. }) => {
-                    // Busy without mid-turn steering; stays Pending until turn finishes.
+                outcome => {
+                    let now = self.clock.now();
+                    for id in claimed {
+                        let _ = self
+                            .store
+                            .transition_message(
+                                id,
+                                MessageState::Delivered,
+                                MessageState::Pending,
+                                now,
+                            )
+                            .await;
+                    }
+                    // Queued: busy without mid-turn steering; stays Pending
+                    // until the turn finishes. An error: retried later.
+                    let _ = outcome;
                     break;
                 }
-                Err(_) => break,
             }
         }
         handed_off
@@ -6307,6 +6477,14 @@ impl Scheduler {
         if !self.review_gate_open(task_id, &commit, epoch).await {
             return Ok(PlannerDispatch::Skipped);
         }
+        // A required review is never dropped: at the efficiency ceiling it
+        // waits (the task stays pending review) until a turn ends (spec 8.1:
+        // schedule required reviews sequentially when capacity is low).
+        if !self.may_start_turn(run.id).await {
+            return Ok(PlannerDispatch::Blocked(
+                "efficiency ceiling of concurrent model turns reached; the review waits".into(),
+            ));
+        }
         let author = self.store.get_worker(author_id).await?;
         // Every route that ever held the task (earlier generations, failed
         // over attempts) authored part of the change: none may review it.
@@ -6565,5 +6743,221 @@ fn gate_open(gate: Option<&ReviewGate>, commit: &CommitSha, epoch: Option<u64>) 
         (Some(g), None) => g.worker.is_none() && !g.replacing,
         (Some(g), Some(e)) => g.epoch == e && g.worker.is_none() && g.commit == *commit,
         (None, Some(_)) => false,
+    }
+}
+
+/// Efficiency governor and criteria ledger (spec 8.1, 8.2; plan Task 11).
+impl Scheduler {
+    /// Run `f` on the run's governor, created from its authorized policy on
+    /// first use (inactive when the policy has no `[efficiency]` section or
+    /// cannot be loaded: the behaviour before this release).
+    pub(crate) async fn with_governor<R>(
+        &self,
+        run_id: RunId,
+        f: impl FnOnce(&mut Governor) -> R,
+    ) -> R {
+        if !self.governors.lock().await.contains_key(&run_id) {
+            let policy = match self.store.get_run(run_id).await {
+                Ok(run) => self.effective_policy_for_run(&run).await.ok(),
+                Err(_) => None,
+            };
+            let gov = policy.map_or_else(
+                || Governor::new(None, u32::MAX),
+                |p| Governor::for_policy(&p),
+            );
+            self.governors.lock().await.entry(run_id).or_insert(gov);
+        }
+        let mut govs = self.governors.lock().await;
+        let gov = govs
+            .entry(run_id)
+            .or_insert_with(|| Governor::new(None, u32::MAX));
+        f(gov)
+    }
+
+    /// Model turns in flight in a run: workers starting or busy, by role.
+    async fn turn_load(&self, run_id: RunId) -> TurnLoad {
+        let mut load = TurnLoad::default();
+        for w in self.store.list_workers(run_id).await.unwrap_or_default() {
+            if !matches!(w.state, WorkerState::Starting | WorkerState::Busy) {
+                continue;
+            }
+            match w.role_kind {
+                RoleKind::Coordinator => load.lead += 1,
+                RoleKind::Reviewer | RoleKind::PlanReviewer => load.reviewers += 1,
+                _ => load.workers += 1,
+            }
+        }
+        load
+    }
+
+    /// Whether one more model turn may start in `run_id` (spec 8.1).
+    pub(crate) async fn may_start_turn(&self, run_id: RunId) -> bool {
+        if !self.with_governor(run_id, |g| g.active()).await {
+            return true;
+        }
+        let load = self.turn_load(run_id).await;
+        self.with_governor(run_id, |g| g.may_start_turn(&load))
+            .await
+    }
+
+    /// Whether pending messages may start a turn for an idle worker now:
+    /// the lead only for a decision, blocker, changed requirement or
+    /// requested synthesis; other roles only under the ceiling. The lead
+    /// is counted in the load but never queued behind workers (it holds the
+    /// run's coordination), so its wake rule alone bounds its turns.
+    async fn wake_permitted(&self, worker_id: WorkerId) -> bool {
+        let Ok(w) = self.store.get_worker(worker_id).await else {
+            return true;
+        };
+        if w.state != WorkerState::Idle {
+            // No new turn starts here: delivery queues behind the current one.
+            return true;
+        }
+        if w.role_kind == RoleKind::Coordinator {
+            return self.lead_wake_due(worker_id).await;
+        }
+        self.may_start_turn(w.run_id).await
+    }
+
+    /// For a lead under an event-driven policy: whether any pending message
+    /// warrants a turn. Classification uses only the authenticated kind and
+    /// sender, never the body. True for every other worker.
+    async fn lead_wake_due(&self, worker_id: WorkerId) -> bool {
+        let Ok(w) = self.store.get_worker(worker_id).await else {
+            return true;
+        };
+        if w.role_kind != RoleKind::Coordinator {
+            return true;
+        }
+        let pending: Vec<LeadEvent> = self
+            .store
+            .inbox(worker_id, 0, 20)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.state == MessageState::Pending)
+            .map(|m| LeadEvent::from_message(m.kind, &m.sender))
+            .collect();
+        if pending.is_empty() {
+            return true;
+        }
+        self.with_governor(w.run_id, |g| pending.iter().any(|e| g.should_wake_lead(*e)))
+            .await
+    }
+
+    /// Whether `worker_id` is a lead whose messages are batched.
+    async fn batches_lead_messages(&self, run_id: RunId, worker_id: WorkerId) -> bool {
+        let lead = self
+            .store
+            .get_worker(worker_id)
+            .await
+            .is_ok_and(|w| w.role_kind == RoleKind::Coordinator);
+        lead && self
+            .with_governor(run_id, |g| !g.should_wake_lead(LeadEvent::Progress))
+            .await
+    }
+
+    /// Start turns the ceiling deferred: idle non-lead workers of the run
+    /// with pending messages, while capacity remains.
+    async fn deliver_deferred(&self, run_id: RunId) {
+        if !self.with_governor(run_id, |g| g.active()).await {
+            return;
+        }
+        let idle: Vec<WorkerId> = {
+            let live = self.live_workers.lock().await;
+            live.iter()
+                .filter(|(_, l)| l.run_id == run_id)
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        for id in idle {
+            let Ok(w) = self.store.get_worker(id).await else {
+                continue;
+            };
+            if w.state != WorkerState::Idle || w.role_kind == RoleKind::Coordinator {
+                continue;
+            }
+            let pending = self
+                .store
+                .inbox(id, 0, 20)
+                .await
+                .is_ok_and(|m| m.iter().any(|m| m.state == MessageState::Pending));
+            if pending {
+                self.wake_worker(id).await;
+            }
+        }
+    }
+
+    /// Why a task whose turn ended cannot complete, if it cannot: an
+    /// unverified acceptance criterion, or (under an efficiency policy) a
+    /// high-risk task without an independent review (spec 8.2).
+    async fn completion_blocker(&self, t: &Task) -> Option<String> {
+        let unmet = criteria::unmet(&t.criteria);
+        if !unmet.is_empty() {
+            let list = unmet
+                .iter()
+                .map(|c| format!("[{}] {}", c.id, c.text))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Some(
+                redact(&format!(
+                    "acceptance criteria not verified, completion pending: {list}"
+                ))
+                .chars()
+                .take(2000)
+                .collect(),
+            );
+        }
+        let active = self.with_governor(t.run_id, |g| g.active()).await;
+        if active && t.risk >= RiskLevel::High {
+            return Some(
+                "high-risk task: an independent review must approve it before completion".into(),
+            );
+        }
+        None
+    }
+
+    /// The repeated-call breaker on a worker's tool call (spec 8.1). A call
+    /// whose arguments the adapter does not report cannot be proven
+    /// identical and is never blocked.
+    async fn check_repeated_call(
+        &self,
+        run_id: RunId,
+        worker_id: WorkerId,
+        name: &str,
+        summary: &str,
+    ) {
+        if summary.is_empty() {
+            return;
+        }
+        let digest = call_digest(name, summary);
+        let verdict = self
+            .with_governor(run_id, |g| g.repeated_call(worker_id, &digest))
+            .await;
+        if let CallVerdict::Block { reason, .. } = verdict {
+            let _ = self
+                .events
+                .emit(
+                    Some(run_id),
+                    Actor::Daemon,
+                    EventKind::Diagnostic {
+                        level: "warn".into(),
+                        message: redact(&format!(
+                            "blocker: worker {worker_id} repeated tool `{name}`: {reason}"
+                        ))
+                        .into_owned(),
+                    },
+                )
+                .await;
+            let control = self
+                .live_workers
+                .lock()
+                .await
+                .get(&worker_id)
+                .map(|l| Arc::clone(&l.control));
+            if let Some(c) = control {
+                let _ = c.cancel_turn().await;
+            }
+        }
     }
 }
