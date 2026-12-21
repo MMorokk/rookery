@@ -271,6 +271,8 @@ pub struct Scheduler {
     /// side across their check and writes; a lead replacement bumps the
     /// generation under the write side.
     coord_fences: Mutex<HashMap<RunId, Arc<RwLock<()>>>>,
+    /// Per-run guard serializing restart and resume lead handovers.
+    lead_handovers: Mutex<HashMap<RunId, Arc<Mutex<()>>>>,
     ack_timeout: Mutex<Duration>,
     /// Recent output of each live worker, the source of a handoff note.
     journals: Mutex<HashMap<WorkerId, String>>,
@@ -332,6 +334,7 @@ impl Scheduler {
             lead_gates: Mutex::new(HashMap::new()),
             review_gates: Mutex::new(HashMap::new()),
             coord_fences: Mutex::new(HashMap::new()),
+            lead_handovers: Mutex::new(HashMap::new()),
             ack_timeout: Mutex::new(Duration::from_secs(30)),
             journals: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-seams")]
@@ -584,12 +587,15 @@ impl Scheduler {
     ) -> Result<PlannerDispatch, ServerError> {
         let _guard = self.dispatch_lock.lock().await;
         let run = self.store.get_run(run_id).await?;
-        if run.state != RunState::Planning {
-            return Ok(PlannerDispatch::Skipped);
-        }
         let plan_id = run
             .plan_id
             .ok_or_else(|| ServerError::conflict("planning run has no plan"))?;
+        // A plan reopened during execution is planned inside the running run.
+        let reopened = run.state == RunState::Running
+            && self.store.get_plan(plan_id).await?.state.awaits_approval();
+        if run.state != RunState::Planning && !reopened {
+            return Ok(PlannerDispatch::Skipped);
+        }
         let policy = self.effective_policy_for_run(&run).await?;
         let (lead_id, constraints) = {
             let registry = self.plans.lock().await;
@@ -1012,7 +1018,37 @@ impl Scheduler {
         let writers_permitted = self.check_plan_permits_writers(&run).await?;
 
         // 3. Load tasks and check completion.
-        let tasks = self.store.list_tasks(run_id).await?;
+        let mut tasks = self.store.list_tasks(run_id).await?;
+        if writers_permitted {
+            // Writers held for a plan approval go back to the queue once the
+            // current revision is approved (a provider approval wait keeps
+            // its live worker and stays).
+            let live: Vec<WorkerId> = self.live_workers.lock().await.keys().copied().collect();
+            let mut busy = HashSet::new();
+            for id in live {
+                if let Some(t) = self.store.get_worker(id).await.ok().and_then(|w| w.task_id) {
+                    busy.insert(t);
+                }
+            }
+            let mut released = false;
+            for t in &tasks {
+                if t.state == TaskState::Waiting(WaitReason::Approval) && !busy.contains(&t.id) {
+                    released |= self
+                        .store
+                        .transition_task(
+                            t.id,
+                            TaskState::Waiting(WaitReason::Approval),
+                            TaskState::Queued,
+                            self.clock.now(),
+                        )
+                        .await
+                        .is_ok();
+                }
+            }
+            if released {
+                tasks = self.store.list_tasks(run_id).await?;
+            }
+        }
         if tasks.is_empty() {
             return Ok(());
         }
@@ -3171,7 +3207,9 @@ impl Scheduler {
         // to execution: plan review restarts and a lead's finished turn
         // cannot end it.
         let restore = self.planning_restore(&run).await?;
-        let target = if restore.is_some() {
+        // A plan reopened during execution keeps the run executing: its
+        // other writers wait for the new approval.
+        let target = if restore.is_some() && !self.executed(run_id).await? {
             RunState::Planning
         } else {
             RunState::Running
@@ -3183,8 +3221,13 @@ impl Scheduler {
         let tasks = self.store.list_tasks(run_id).await?;
         // Transition first: a lost CAS must not release the pause.
         let updated = self.store.transition_run(run_id, prev, target, now).await?;
+        let planning = restore.is_some();
         if let Some(restore) = restore {
-            self.apply_planning_restore(&updated, restore).await;
+            if let Err(e) = self.apply_planning_restore(&updated, restore).await {
+                // Fail cleanly: the run goes back to where it was.
+                let _ = self.store.transition_run(run_id, target, prev, now).await;
+                return Err(e);
+            }
         }
         let _ = self.health.release_run(run_id).await;
         for t in tasks {
@@ -3219,11 +3262,29 @@ impl Scheduler {
             .await?;
 
         self.resume_lead_recoveries(run_id).await;
-        if target == RunState::Planning {
-            // A planning run always has a lead: one taking over, or a new one.
+        if planning {
+            // A plan awaiting approval always has a lead: one taking over, or
+            // a new one.
             let driver = Driver::new(Arc::clone(self));
+            let sched = Arc::clone(self);
             tokio::spawn(async move {
-                let _ = driver.ensure_planning_lead(run_id).await;
+                if let Err(e) = driver.ensure_planning_lead(run_id).await {
+                    let _ = sched
+                        .events
+                        .emit(
+                            Some(run_id),
+                            Actor::Daemon,
+                            EventKind::Diagnostic {
+                                level: "warn".into(),
+                                message: redact(&format!(
+                                    "the plan's lead could not be restored: {}",
+                                    e.message
+                                ))
+                                .into_owned(),
+                            },
+                        )
+                        .await;
+                }
             });
             let reviewing = match run.plan_id {
                 Some(plan_id) => self
@@ -3261,28 +3322,15 @@ impl Scheduler {
         Ok(updated)
     }
 
-    /// The planning state `run` resumes with, when it is still planning: its
-    /// plan has no approval yet and it never executed (a clarification
-    /// during execution resumes `Running`). Nothing is written here; see
-    /// [`Scheduler::apply_planning_restore`].
+    /// The planning state `run` resumes with when its plan awaits approval
+    /// (planning, or reopened during execution). Nothing is written here;
+    /// see [`Scheduler::apply_planning_restore`].
     async fn planning_restore(&self, run: &Run) -> Result<Option<PlanningRestore>, ServerError> {
         let Some(plan_id) = run.plan_id else {
             return Ok(None);
         };
         let plan = self.store.get_plan(plan_id).await?;
-        if !matches!(
-            plan.state,
-            PlanState::Draft
-                | PlanState::ReviewPending
-                | PlanState::Reviewing
-                | PlanState::WaitingClarification
-                | PlanState::Revised
-                | PlanState::Ready
-        ) {
-            return Ok(None);
-        }
-        let tasks = self.store.list_tasks(run.id).await?;
-        if tasks.iter().any(|t| t.plan_task.is_some()) {
+        if !plan.state.awaits_approval() {
             return Ok(None);
         }
         if self.plans.lock().await.debates.contains_key(&plan_id) {
@@ -3326,25 +3374,25 @@ impl Scheduler {
         }))
     }
 
-    /// Write a rebuilt planning state, after the run's resume CAS won.
-    async fn apply_planning_restore(&self, run: &Run, restore: PlanningRestore) {
+    /// Write a rebuilt planning state, after the run's resume CAS won. A
+    /// plan that cannot be written registers nothing.
+    async fn apply_planning_restore(
+        &self,
+        run: &Run,
+        restore: PlanningRestore,
+    ) -> Result<(), ServerError> {
         let PlanningRestore::Rebuilt {
             stored,
             debate,
             lead,
         } = restore
         else {
-            return;
+            return Ok(());
         };
         let plan_id = stored.id;
         let restored = debate.plan().clone();
-        if restored.state != stored.state
-            && self
-                .store
-                .update_plan(&restored, stored.state)
-                .await
-                .is_ok()
-        {
+        if restored.state != stored.state {
+            self.store.update_plan(&restored, stored.state).await?;
             let _ = self
                 .events
                 .emit(
@@ -3364,6 +3412,29 @@ impl Scheduler {
         reg.planning_runs
             .entry(plan_id)
             .or_insert((run.id, run.execute_on_approval));
+        Ok(())
+    }
+
+    /// Whether `run` ever executed its plan (a plan task exists).
+    async fn executed(&self, run: RunId) -> Result<bool, ServerError> {
+        Ok(self
+            .store
+            .list_tasks(run)
+            .await?
+            .iter()
+            .any(|t| t.plan_task.is_some()))
+    }
+
+    /// The per-run guard that serializes lead handovers started by a
+    /// restart or a resume.
+    pub(crate) async fn lead_handover_lock(&self, run: RunId) -> Arc<Mutex<()>> {
+        Arc::clone(
+            self.lead_handovers
+                .lock()
+                .await
+                .entry(run)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     /// Resume the lead recoveries of `run` a restart left in a transient

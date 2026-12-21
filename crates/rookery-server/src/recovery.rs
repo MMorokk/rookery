@@ -208,6 +208,19 @@ impl Driver {
         rec: RecoveryRecord,
         record_incident: bool,
     ) -> Result<RecoveryOutcome, ServerError> {
+        self.begin_closing(task, rec, record_incident, None).await
+    }
+
+    /// [`Driver::begin`], closing `stale` (an interrupted lead handover)
+    /// once the new record is persisted: there is never a moment without an
+    /// open record.
+    async fn begin_closing(
+        &self,
+        task: &Task,
+        rec: RecoveryRecord,
+        record_incident: bool,
+        stale: Option<RecoveryRecord>,
+    ) -> Result<RecoveryOutcome, ServerError> {
         let s = &self.sched;
         // Keyed by the generation this recovery will own, so the failure of the
         // replacement it launches (generation + 1) is not swallowed by it.
@@ -220,6 +233,10 @@ impl Driver {
                 Ok(()) => {}
                 Err(StoreError::Conflict(_)) => return Ok(RecoveryOutcome::Superseded),
                 Err(e) => return Err(e.into()),
+            }
+            // On the same task the new record already replaced it.
+            if let Some(stale) = stale.filter(|r| r.task != task.id) {
+                self.close_record(&stale).await;
             }
             let rec = s
                 .store
@@ -1497,10 +1514,10 @@ struct ReplacementGuard {
 
 impl ReplacementGuard {
     async fn release(mut self) {
-        self.armed = false;
         self.sched
             .end_review_replacement(self.task, self.epoch)
             .await;
+        self.armed = false;
     }
 }
 
@@ -1717,11 +1734,6 @@ impl Driver {
             old.notify.notify_one();
         }
         drop(fence);
-        // The new generation is fenced: the interrupted record is closed, so
-        // a later restart never replays it.
-        if let Some(stale) = stale {
-            self.close_record(&stale).await;
-        }
         let now = s.clock.now();
         // The old lead's live task is recovered in place; once it finished
         // its turn, a fresh lead task carries the replacement.
@@ -1772,7 +1784,9 @@ impl Driver {
             role_kind: Some(RoleKind::Coordinator),
             updated_at: now,
         };
-        self.begin(&task, rec, record_incident).await
+        // The interrupted record (a restart handover) is closed once this
+        // one is persisted, so a later restart never replays it.
+        self.begin_closing(&task, rec, record_incident, stale).await
     }
 
     /// A restart interrupted a lead handover after its replacement launched
@@ -1786,6 +1800,17 @@ impl Driver {
     /// - After [`LEAD_RESTART_HANDOVERS`] unacknowledged generations in a
     ///   row the record waits for the operator.
     async fn restart_lead_handover(
+        &self,
+        rec: &mut RecoveryRecord,
+        to_route: &RouteId,
+    ) -> Result<RecoveryOutcome, ServerError> {
+        // Serialized with `ensure_planning_lead`: one handover per run.
+        let guard = self.sched.lead_handover_lock(rec.run).await;
+        let _held = guard.lock().await;
+        self.restart_lead_handover_locked(rec, to_route).await
+    }
+
+    async fn restart_lead_handover_locked(
         &self,
         rec: &mut RecoveryRecord,
         to_route: &RouteId,
@@ -1804,15 +1829,9 @@ impl Driver {
             .filter(|a| a.generation == run.coordinator_generation)
         {
             // Acknowledged before the crash: nothing of this record is
-            // handed over again.
-            let live = s.live_workers.lock().await.contains_key(&ack.worker);
-            let mut next = rec.clone();
-            next.state = RecoveryState::Done;
-            if let Some(o) = self.step(rec, next).await? {
-                return Ok(o);
-            }
-            s.discard_checkpoint(rec).await;
-            if !live {
+            // handed over again. A lead whose process is gone is handed over
+            // from; this record closes once the new one is persisted.
+            if !s.live_workers.lock().await.contains_key(&ack.worker) {
                 self.emit(
                     rec,
                     format!(
@@ -1821,12 +1840,30 @@ impl Driver {
                     ),
                 )
                 .await;
-                Box::pin(
-                    self.hand_over_from_latest(&run, "the acknowledged lead's process is gone"),
-                )
-                .await?;
-                return Ok(RecoveryOutcome::Superseded);
+                let handed = async {
+                    let worker = s.store.get_worker(ack.worker).await?;
+                    let incident = self
+                        .requested_incident(&worker, "the acknowledged lead's process is gone")
+                        .await?;
+                    self.replace_lead_dyn(
+                        &run,
+                        ack.worker,
+                        incident,
+                        rec.handoff_note.clone(),
+                        false,
+                        Some((worker, rec.clone())),
+                    )
+                    .await
+                }
+                .await;
+                return self.after_restart_handover(rec, &run, handed).await;
             }
+            let mut next = rec.clone();
+            next.state = RecoveryState::Done;
+            if let Some(o) = self.step(rec, next).await? {
+                return Ok(o);
+            }
+            s.discard_checkpoint(rec).await;
             if launched != Some(ack.worker) {
                 return Ok(RecoveryOutcome::Superseded);
             }
@@ -1895,19 +1932,38 @@ impl Driver {
             .await
         }
         .await;
-        match handed {
-            Ok(outcome) => Ok(outcome),
-            Err(e) => {
-                self.quarantine(
-                    rec,
-                    format!(
-                        "lead handover after the restart failed: {}. An operator replaces the lead explicitly (Driver::replace_lead) or stops the run",
-                        e.message
-                    ),
-                )
-                .await
-            }
+        self.after_restart_handover(rec, &run, handed).await
+    }
+
+    /// The outcome of a restart handover. A failure quarantines the record
+    /// (never a silent Done), unless another handover already won the
+    /// generation and holds an open record: a lost benign race closes it.
+    async fn after_restart_handover(
+        &self,
+        rec: &mut RecoveryRecord,
+        before: &Run,
+        handed: Result<RecoveryOutcome, ServerError>,
+    ) -> Result<RecoveryOutcome, ServerError> {
+        let e = match handed {
+            Ok(outcome) => return Ok(outcome),
+            Err(e) => e,
+        };
+        let s = &self.sched;
+        let now = s.store.get_run(rec.run).await?;
+        if now.coordinator_generation != before.coordinator_generation
+            && self.lead_recovery_open_besides(&now, rec).await?
+        {
+            self.close_record(rec).await;
+            return Ok(RecoveryOutcome::Superseded);
         }
+        self.quarantine(
+            rec,
+            format!(
+                "lead handover after the restart failed: {}. An operator replaces the lead explicitly (Driver::replace_lead) or stops the run",
+                e.message
+            ),
+        )
+        .await
     }
 
     /// Step `rec` to Done if it is still the stored record in its state.
@@ -1930,8 +1986,15 @@ impl Driver {
         run_id: rookery_core::ids::RunId,
     ) -> Result<(), ServerError> {
         let s = &self.sched;
+        // Serialized with the restart path: one handover per run.
+        let guard = s.lead_handover_lock(run_id).await;
+        let _held = guard.lock().await;
         let run = s.store.get_run(run_id).await?;
-        if run.state != RunState::Planning {
+        let awaiting = match run.plan_id {
+            Some(plan) => s.store.get_plan(plan).await?.state.awaits_approval(),
+            None => false,
+        };
+        if !awaiting || !matches!(run.state, RunState::Planning | RunState::Running) {
             return Ok(());
         }
         let workers = s.store.list_workers(run_id).await?;
@@ -1939,16 +2002,42 @@ impl Driver {
             .iter()
             .filter(|w| w.role_kind == RoleKind::Coordinator)
             .collect();
-        if coordinators.iter().any(|w| !w.state.is_terminal())
-            || self.lead_recovery_open(&run).await?
-        {
+        // Live means running under this daemon (credential and supervisor);
+        // a worker merely marked live in the store (an orphan from before a
+        // restart) holds nothing.
+        let live = {
+            let live = s.live_workers.lock().await;
+            coordinators.iter().any(|w| live.contains_key(&w.id))
+        };
+        if live || self.lead_recovery_open(&run).await? {
             return Ok(());
         }
         if coordinators.is_empty() {
             return s.dispatch_planner(run_id, false).await;
         }
-        self.hand_over_from_latest(&run, "daemon restarted: the planning run has no live lead")
+        self.hand_over_from_latest(&run, "daemon restarted: the plan has no live lead")
             .await
+    }
+
+    /// Whether a lead recovery of `run` other than `rec` is open.
+    async fn lead_recovery_open_besides(
+        &self,
+        run: &Run,
+        rec: &RecoveryRecord,
+    ) -> Result<bool, ServerError> {
+        let s = &self.sched;
+        for t in s.store.list_tasks(run.id).await? {
+            if let Some(r) = s.store.get_recovery(t.id).await? {
+                if r.role_kind == Some(RoleKind::Coordinator)
+                    && r.state != RecoveryState::Done
+                    && r.generation == t.generation
+                    && !(r.task == rec.task && r.generation == rec.generation)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether a lead recovery of `run` is still in progress or held for

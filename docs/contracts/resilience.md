@@ -242,8 +242,10 @@ non-finite is treated as unknown.
       revision, without approving and without counting the round. If the
       review already ended, nothing is replaced (`Superseded`).
     - A replaced code reviewer's `submit_review` is `Conflict` ("stale
-      reviewer"). The gate is checked again at the write, under the gate
-      lock held across the review write and the task transition.
+      reviewer"). With no gate at all it is `Conflict` ("no review
+      dispatched for this task"): only `dispatch_code_reviewer` admits a
+      reviewer. The gate is checked again at the write, under the gate lock
+      held across the review write and the task transition.
   - The code-review gate is a compare-and-set on (reviewer, SHA, epoch).
     Each replacement opens a new epoch. A replacement whose epoch was
     superseded never launches. While a replacement holds its epoch, a
@@ -288,14 +290,20 @@ non-finite is treated as unknown.
   - A handover whose replacement had already launched:
     - If that generation was acknowledged before the crash, the record is
       stepped to `Done`; it is never handed over again. It is reported
-      resumed only while the acknowledged lead's process is live; when it
-      is gone a fresh handover follows.
+      resumed only while the acknowledged lead is live in this daemon; when
+      it is gone a fresh handover follows, and the record closes only once
+      the new record is persisted.
     - Otherwise the replacement the record launched (the task's assigned
       worker) is drained and must be confirmed gone, and its holds are
       released, also at the cap. A fresh handover follows at the next
-      generation; the record is closed (`Done`) once that generation is
-      fenced, so a later restart never replays it. If the handover fails,
-      the record is quarantined (`NeedsReview`), never silently `Done`.
+      generation; the record is closed (`Done`) once the new record is
+      persisted (never a moment with no open record), so a later restart
+      never replays it. If the handover fails, the record is quarantined
+      (`NeedsReview`, the lead task waits for clarification), never
+      silently `Done`, unless another handover already holds the new
+      generation (a lost race closes it).
+    - Restart and resume handovers of one run are serialized by a per-run
+      guard.
     - After `LEAD_RESTART_HANDOVERS` (3) lead generations in a row without
       an acknowledgement, the record is quarantined (`NeedsReview`) with the
       operator hint (`Driver::replace_lead` or stop the run).
@@ -306,17 +314,25 @@ non-finite is treated as unknown.
   - These recoveries proceed once the operator resumes the run.
   - `resume_run` returns a run that never executed (no plan task exists)
     and whose plan is not approved yet (`Draft` to `Ready`) to `Planning`,
-    never `Running`. A clarification during execution resumes `Running`.
+    never `Running`. A plan reopened during execution resumes `Running`:
+    its registry and lead are restored the same way, its lead may submit
+    revisions and get them reviewed inside the running run, and writers
+    held in `Waiting(Approval)` go back to the queue once the current
+    revision is approved again.
     - The run's resume CAS goes first; only then is the plan registry
       rebuilt from the store (`Debate::restore`): a review in progress is
       interrupted (nothing of it counts), an approving verdict is not
       durable so a required review is earned again, and a run-level
       `plan_review = on` keeps review mandatory. A plan in `ReviewPending`
       gets a plan reviewer.
-    - A planning run always gets a lead: with no live coordinator and no
-      open lead recovery (any generation, acknowledged or not), the latest
-      lead is handed over at a new generation, or the registered lead is
-      launched when none ever launched.
+    - A plan awaiting approval always gets a lead: with no coordinator
+      live in this daemon (a worker only marked live in the store is an
+      orphan) and no open lead recovery (any generation, acknowledged or
+      not), the latest lead is handed over at a new generation, or the
+      registered lead is launched when none ever launched. A failure is
+      reported as a diagnostic event. If the rebuilt plan cannot be
+      written, nothing is registered and the run returns to its previous
+      state.
     - `Run.execute_on_approval` (ruling R26; `#[serde(default)]`, omitted
       while false) is set by `create_run`: approving a restored run's plan
       executes it as before the restart. A plan-only run is stopped on

@@ -552,14 +552,13 @@ impl WorkerBroker {
                 "review credential is not scoped to this task",
             ));
         }
-        // Once a reviewer was replaced, only the current one may review.
-        if let Some(gate) = self.state.scheduler.review_gates.lock().await.get(&task_id) {
-            if gate.worker != Some(caller.worker_id) {
-                return Err(ServerError::conflict(
-                    "stale reviewer: this review was handed to another reviewer",
-                ));
-            }
-        }
+        // Only the reviewer the daemon dispatched for this task (it holds
+        // the review gate) may review: no gate means no review was dispatched.
+        Self::check_review_gate(
+            self.state.scheduler.review_gates.lock().await.get(&task_id),
+            caller.worker_id,
+            None,
+        )?;
         self.state.scheduler.pause_at("review-checked").await;
         if task.assigned_worker == Some(caller.worker_id) {
             return Err(ServerError::forbidden(
@@ -624,14 +623,7 @@ impl WorkerBroker {
         // Checked again at the write, under the gate lock held across it: a
         // replacement that took the gate since the check above wins.
         let mut gates = self.state.scheduler.review_gates.lock().await;
-        if gates
-            .get(&task_id)
-            .is_some_and(|g| g.worker != Some(caller.worker_id) || g.commit != req.commit)
-        {
-            return Err(ServerError::conflict(
-                "stale reviewer: this review was handed to another reviewer",
-            ));
-        }
+        Self::check_review_gate(gates.get(&task_id), caller.worker_id, Some(&req.commit))?;
         self.state.store.insert_code_review(&review).await?;
 
         let target = match req.verdict {
@@ -678,6 +670,23 @@ impl WorkerBroker {
             task_id: updated.id,
             state: updated.state,
         })
+    }
+
+    /// The review gate admits only its current reviewer (at its commit).
+    fn check_review_gate(
+        gate: Option<&crate::scheduler::ReviewGate>,
+        caller: WorkerId,
+        commit: Option<&rookery_core::ids::CommitSha>,
+    ) -> Result<(), ServerError> {
+        let Some(gate) = gate else {
+            return Err(ServerError::conflict("no review dispatched for this task"));
+        };
+        if gate.worker != Some(caller) || commit.is_some_and(|c| *c != gate.commit) {
+            return Err(ServerError::conflict(
+                "stale reviewer: this review was handed to another reviewer",
+            ));
+        }
+        Ok(())
     }
 
     async fn latest_submitted_commit(
@@ -809,7 +818,9 @@ impl WorkerBroker {
         if run.plan_id != Some(plan_id)
             || run.project != plan.project
             || run.team != plan.team
-            || run.state != rookery_core::domain::run::RunState::Planning
+            || !(run.state == rookery_core::domain::run::RunState::Planning
+                || (run.state == rookery_core::domain::run::RunState::Running
+                    && plan.state.awaits_approval()))
         {
             return Err(ServerError::forbidden("not an active planning assignment"));
         }
