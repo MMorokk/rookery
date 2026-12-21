@@ -109,11 +109,79 @@ fn state_name(state: &RecoveryState) -> &'static str {
 /// Drives one task's recovery. Cheap to construct.
 pub struct Driver {
     sched: Arc<Scheduler>,
+    /// State a drained worker ends in: `Failed` after an incident, `Exited`
+    /// after an operator's checkpoint stop.
+    drained: WorkerState,
 }
 
 impl Driver {
     pub(crate) fn new(sched: Arc<Scheduler>) -> Self {
-        Self { sched }
+        Self {
+            sched,
+            drained: WorkerState::Failed,
+        }
+    }
+
+    /// Checkpoint a running worker's task because the operator stopped its
+    /// run with a checkpoint (ruling R28, spec 7.9). The task goes through
+    /// the fenced transaction like any handoff: the generation is bumped (the
+    /// old worker can never write again), the worker is stopped and verified
+    /// gone, and its workspace is captured with its handoff note. The record
+    /// then stays `Checkpointed` (or `NeedsReview` when the capture is
+    /// refused) and holds no slots; the run's resume continues it on the same
+    /// route when available, else through failover. No cooldown is recorded:
+    /// a checkpoint stop says nothing about the route's capacity.
+    pub(crate) fn checkpoint_stop<'a>(
+        sched: Arc<Scheduler>,
+        task: &'a Task,
+        worker: &'a Worker,
+        note: Option<String>,
+    ) -> BoxedOutcome<'a> {
+        // Boxed: a stop is also reachable from inside a recovery (test seam).
+        Box::pin(Self::checkpoint_stop_inner(sched, task, worker, note))
+    }
+
+    async fn checkpoint_stop_inner(
+        sched: Arc<Scheduler>,
+        task: &Task,
+        worker: &Worker,
+        note: Option<String>,
+    ) -> Result<RecoveryOutcome, ServerError> {
+        let driver = Self {
+            sched,
+            drained: WorkerState::Exited,
+        };
+        let s = &driver.sched;
+        let Some(from_route) = task.route.clone().or_else(|| worker.route.clone()) else {
+            return Err(ServerError::conflict(
+                "task has no route to checkpoint from",
+            ));
+        };
+        let incident = IncidentReport::new(
+            FailureClass::Canceled,
+            s.route_bucket(&from_route).await,
+            s.clock.now(),
+            None,
+            ResetSource::Unknown,
+            Confidence::Typed,
+            "checkpoint stop: the operator stopped the run; the work is checkpointed and continues on resume",
+        );
+        let rec = RecoveryRecord {
+            task: task.id,
+            run: task.run_id,
+            generation: 0,
+            state: RecoveryState::Draining,
+            incident,
+            from_route,
+            to_route: None,
+            tier: SwitchTier::SameRoute,
+            checkpoint: None,
+            handoff_note: note,
+            role: Some(worker.role.clone()),
+            role_kind: Some(worker.role_kind),
+            updated_at: s.clock.now(),
+        };
+        driver.begin(task, rec, false).await
     }
 
     /// Start recovering `task` after `incident`. `task.generation` must be the
@@ -568,8 +636,7 @@ impl Driver {
                 None => None,
             }
         };
-        s.mark_worker_terminal(worker_id, WorkerState::Failed, now)
-            .await;
+        s.mark_worker_terminal(worker_id, self.drained, now).await;
         Ok(workspace)
     }
 
@@ -631,6 +698,19 @@ impl Driver {
             return self.replay(rec, stored).await;
         }
         let policy = s.effective_policy_for_run(&run).await?;
+        // A writer continues only under an approved current plan revision,
+        // like any writer dispatch: a plan reopened meanwhile holds it here,
+        // checkpointed and holding no slots, until the revision is approved
+        // (the dispatch pass resumes it then). Nothing is persisted.
+        let writer = self
+            .role_for(rec, &policy)
+            .is_ok_and(|(_, kind)| kind.is_writer());
+        if writer && !s.check_plan_permits_writers(&run).await? {
+            return Ok(Some(RecoveryOutcome::Waiting {
+                wake_at: None,
+                reason: RecoveryWait::Permission,
+            }));
+        }
         let res = policy.limits.resilience.clone().unwrap_or_default();
         let mut res = res;
         if !res.enabled {

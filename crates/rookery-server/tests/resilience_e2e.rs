@@ -102,6 +102,9 @@ fn init_repo(dir: &Path) -> (PathBuf, CommitSha) {
 /// `progress-quota` (output, a secret-shaped canary, then a quota error),
 /// `hold-if:<marker>` (hold only turns carrying the marker),
 /// `slow-quota-if:<marker>` (quota with the marker, else a slow success) and
+/// `progress-hold` (a progress marker, then the turn holds), `delay-crash`
+/// (1.5 s, then exit status 3), `approve-exit` (Codex: ask for a provider
+/// approval, then exit) and
 /// `fail-once:<mode>` (the first process start only). Every received line is
 /// appended to `received` next to the executable.
 fn install_fake(dir: &Path, harness: &str, mode: &str) -> PathBuf {
@@ -179,6 +182,18 @@ for raw in sys.stdin:
         for chunk in ("EARLY-MARKER " + "x" * 20000, "key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV leaked", "LAST-PROGRESS-MARKER"):
             out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": chunk}}]}}}})
         out({{"type": "error", "error": {{"message": "quota exhausted"}}}})
+        sys.exit(0)
+    if m == "progress-hold":
+        out({{"type": "system", "subtype": "init", "session_id": "fixture"}})
+        out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "PROGRESS-MARKER halfway"}}]}}}})
+        continue
+    if m == "delay-crash":
+        time.sleep(1.5)
+        sys.exit(3)
+    if m == "approve-exit":
+        if h == "codex":
+            out({{"id": 77, "method": "item/commandExecution/requestApproval", "params": {{"threadId": "fixture", "turnId": "t", "command": "make install"}}}})
+        time.sleep(0.5)
         sys.exit(0)
     if m == "delay-quota":
         time.sleep(1.5)
@@ -2334,6 +2349,292 @@ async fn discard_with_a_tampered_manifest_deletes_nothing() {
     std::fs::write(&manifest_path, serde_json::to_vec(&v).unwrap()).unwrap();
     h.state.scheduler.discard_checkpoint(&rec).await;
     assert!(sentinel.join("keep.patch").exists());
+}
+
+// ---- Task 8b: no writer is stranded by a checkpoint stop (R28) ---------------
+
+fn received_in(dir: &Path, route: &str) -> String {
+    std::fs::read_to_string(dir.join("bin").join(route).join("received")).unwrap_or_default()
+}
+
+/// Workers of `run` that held `task`, oldest first.
+async fn task_workers(state: &DaemonState, run: RunId, task: TaskId) -> Vec<Worker> {
+    let mut workers: Vec<Worker> = state
+        .store
+        .list_workers(run)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|w| w.task_id == Some(task))
+        .collect();
+    workers.sort_by_key(|w| w.created_at);
+    workers
+}
+
+async fn workspace_root(state: &DaemonState, w: &Worker) -> PathBuf {
+    let id = w.workspace.expect("worker has a workspace");
+    state.store.get_workspace(id).await.unwrap().root
+}
+
+/// Wait until each task runs a live worker that reported progress, then
+/// leave `work.txt` in its checkout: the work a checkpoint stop must keep.
+async fn leave_work(
+    state: &DaemonState,
+    run: RunId,
+    ids: &[TaskId],
+    body: impl Fn(usize) -> String,
+) -> Vec<Worker> {
+    let mut out = Vec::new();
+    for (i, t) in ids.iter().enumerate() {
+        wait_for(Duration::from_secs(20), || async {
+            let Some(w) = task_workers(state, run, *t).await.pop() else {
+                return false;
+            };
+            w.process.is_some()
+                && !w.state.is_terminal()
+                && state
+                    .store
+                    .read_events(0, Some(run), 10_000)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|e| matches!(&e.kind, EventKind::WorkerOutput { worker_id, text, .. } if *worker_id == w.id && text.contains("PROGRESS-MARKER")))
+        })
+        .await;
+        let w = task_workers(state, run, *t).await.pop().unwrap();
+        std::fs::write(workspace_root(state, &w).await.join("work.txt"), body(i)).unwrap();
+        out.push(w);
+    }
+    out
+}
+
+/// After a checkpoint stop: the run is resumable, no process runs, and each
+/// writer's task is fenced and checkpointed with its handoff note.
+async fn assert_checkpointed(state: &DaemonState, run: RunId, ids: &[TaskId], old: &[Worker]) {
+    assert_eq!(
+        state.store.get_run(run).await.unwrap().state,
+        RunState::Interrupted
+    );
+    assert!(state
+        .store
+        .list_running_processes()
+        .await
+        .unwrap()
+        .is_empty());
+    for (t, w) in ids.iter().zip(old) {
+        let task = state.store.get_task(*t).await.unwrap();
+        let rec = state
+            .store
+            .get_recovery(*t)
+            .await
+            .unwrap()
+            .expect("a checkpoint-stop recovery record");
+        assert_eq!(rec.state, RecoveryState::Checkpointed, "{rec:?}");
+        assert!(rec.checkpoint.is_some(), "the work is checkpointed");
+        let note = rec.handoff_note.clone().expect("a handoff note");
+        assert!(note.contains("PROGRESS-MARKER"), "{note}");
+        // The old writer's generation is fenced.
+        assert_eq!(rec.generation, task.generation);
+        assert!(task.generation > 0);
+        assert!(!task.state.is_terminal(), "{:?}", task.state);
+        assert!(state
+            .store
+            .get_worker(w.id)
+            .await
+            .unwrap()
+            .state
+            .is_terminal());
+    }
+}
+
+/// After the resume: every task completed with exactly one continuation,
+/// which got the prior work and the handoff note.
+async fn assert_continued(
+    state: &DaemonState,
+    dir: &Path,
+    route: &str,
+    run: RunId,
+    ids: &[TaskId],
+    old: &[Worker],
+) {
+    for (i, (t, w)) in ids.iter().zip(old).enumerate() {
+        let task = state.store.get_task(*t).await.unwrap();
+        assert_eq!(task.state, TaskState::Complete);
+        assert_eq!(task.route, Some(route_id(route)));
+        let workers = task_workers(state, run, *t).await;
+        let continuations: Vec<_> = workers.iter().filter(|x| x.id != w.id).collect();
+        assert_eq!(continuations.len(), 1, "exactly one writer per task");
+        let cont = continuations[0];
+        assert_eq!(cont.route, Some(route_id(route)));
+        let kept = std::fs::read_to_string(workspace_root(state, cont).await.join("work.txt"))
+            .expect("the prior work is restored into the continuation");
+        assert_eq!(kept, format!("prior work {i}\n"));
+        let rec = state.store.get_recovery(*t).await.unwrap().unwrap();
+        assert_eq!(rec.state, RecoveryState::Done);
+    }
+    let prompt = received_in(dir, route);
+    assert!(prompt.contains("HANDOFF NOTE") && prompt.contains("PROGRESS-MARKER"));
+}
+
+async fn wait_run_state(state: &DaemonState, run: RunId, want: RunState) {
+    wait_for(Duration::from_secs(30), || async {
+        state.store.get_run(run).await.unwrap().state == want
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rf8b_checkpoint_stop_then_resume_continues_running_writers() {
+    let h = Harness::start(Setup::new(
+        vec![claude("a", "acct-a", 1, "progress-hold")],
+        None,
+    ))
+    .await;
+    let (run, ids) = h.run_tasks(&["first change", "second change"], false).await;
+    let old = leave_work(&h.state, run, &ids, |i| format!("prior work {i}\n")).await;
+    h.set_mode("a", "ok");
+    h.state
+        .scheduler
+        .stop_run(run, StopMode::Checkpoint)
+        .await
+        .unwrap();
+    assert_checkpointed(&h.state, run, &ids, &old).await;
+    for w in &old {
+        assert_eq!(
+            h.state.store.get_worker(w.id).await.unwrap().state,
+            rookery_core::domain::worker::WorkerState::Exited
+        );
+    }
+
+    h.state.scheduler.resume_run(run).await.unwrap();
+    h.wait_run(run, RunState::Completed).await;
+    assert_continued(&h.state, h.dir.path(), "a", run, &ids, &old).await;
+}
+
+#[tokio::test]
+async fn rf8b_checkpoint_stop_restart_resume_continues_running_writers() {
+    let h = Harness::start(Setup::new(
+        vec![claude("a", "acct-a", 1, "progress-hold")],
+        None,
+    ))
+    .await;
+    let (run, ids) = h.run_tasks(&["first change", "second change"], false).await;
+    let old = leave_work(&h.state, run, &ids, |i| format!("prior work {i}\n")).await;
+    h.set_mode("a", "ok");
+    h.state
+        .scheduler
+        .stop_run(run, StopMode::Checkpoint)
+        .await
+        .unwrap();
+    assert_checkpointed(&h.state, run, &ids, &old).await;
+
+    let (dir, state) = kill_and_reopen(h, None).await;
+    assert_checkpointed(&state, run, &ids, &old).await;
+    state.scheduler.resume_run(run).await.unwrap();
+    wait_run_state(&state, run, RunState::Completed).await;
+    assert_continued(&state, dir.path(), "a", run, &ids, &old).await;
+}
+
+#[tokio::test]
+async fn rf8b_checkpoint_resume_on_exhausted_route_fails_over() {
+    let h = Harness::start(Setup::new(
+        vec![
+            claude("a", "acct-a", 1, "progress-hold"),
+            codex("b", 5, "ok"),
+        ],
+        enabled(),
+    ))
+    .await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    let old = leave_work(&h.state, run, &ids, |i| format!("prior work {i}\n")).await;
+    h.state
+        .scheduler
+        .stop_run(run, StopMode::Checkpoint)
+        .await
+        .unwrap();
+    assert_checkpointed(&h.state, run, &ids, &old).await;
+    // A's account runs out while the run is stopped.
+    let incident = IncidentReport::new(
+        FailureClass::QuotaExhausted,
+        Some(QuotaBucket {
+            provider: ProviderKind::Claude,
+            account: Some(AccountRef::new("acct-a").unwrap()),
+            model: None,
+            scope: BucketScope::Account,
+        }),
+        h.state.clock.now(),
+        None,
+        ResetSource::Unknown,
+        Confidence::Typed,
+        "quota",
+    );
+    h.state
+        .scheduler
+        .health()
+        .record(&incident, &enabled().unwrap())
+        .await
+        .unwrap();
+
+    h.state.scheduler.resume_run(run).await.unwrap();
+    h.wait_run(run, RunState::Completed).await;
+    assert_continued(&h.state, h.dir.path(), "b", run, &ids, &old).await;
+    let rec = h.recovery(ids[0]).await.unwrap();
+    assert_eq!(rec.from_route, route_id("a"));
+    assert_eq!(rec.to_route, Some(route_id("b")));
+    assert_eq!(rec.tier, SwitchTier::Provider);
+    assert_eq!(
+        h.workers_on(run, "a").await.len(),
+        1,
+        "no second writer on A"
+    );
+}
+
+#[tokio::test]
+async fn rf8b_dirty_checkpoint_quarantines_not_drops() {
+    let h = Harness::start(Setup::new(
+        vec![claude("a", "acct-a", 1, "progress-hold")],
+        None,
+    ))
+    .await;
+    let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+    let secret = "token sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV\n";
+    let old = leave_work(&h.state, run, &ids, |_| secret.to_owned()).await;
+    h.set_mode("a", "ok");
+    h.state
+        .scheduler
+        .stop_run(run, StopMode::Checkpoint)
+        .await
+        .unwrap();
+
+    let rec = h.recovery(ids[0]).await.expect("a recovery record");
+    assert!(
+        matches!(&rec.state, RecoveryState::NeedsReview { reason } if reason.contains("secret-shaped")),
+        "{rec:?}"
+    );
+    assert_eq!(
+        h.task(ids[0]).await.state,
+        TaskState::Waiting(WaitReason::Clarification)
+    );
+    // The work stays where it was, for the operator.
+    let root = workspace_root(&h.state, &old[0]).await;
+    assert_eq!(
+        std::fs::read_to_string(root.join("work.txt")).unwrap(),
+        secret
+    );
+
+    // A resume never hands the quarantined work to a new writer.
+    h.state.scheduler.resume_run(run).await.unwrap();
+    settle().await;
+    settle().await;
+    assert_eq!(task_workers(&h.state, run, ids[0]).await.len(), 1);
+    assert_eq!(
+        h.task(ids[0]).await.state,
+        TaskState::Waiting(WaitReason::Clarification)
+    );
+    for m in h.messages(run).await {
+        assert!(!m.contains("ABCDEFGHIJKLMNOPQRSTUV"));
+    }
+    h.stop(run).await;
 }
 
 // ---- Task 8: lead and reviewer replacement (spec 7.3, RF-02, RF-03) ---------
@@ -4962,6 +5263,335 @@ mod lead_and_reviewer {
             let open = prompt[..at].rfind("[HANDOFF NOTE").unwrap();
             assert!(prompt[open..at].find("[END HANDOFF NOTE]").is_none());
         }
+        h.stop(run).await;
+    }
+}
+
+// ---- Task 8b: no writer is stranded by a retry and a plan re-gate (R29) -------
+
+mod rf8b_regate {
+    use super::*;
+    use rookery_core::domain::approval::{Approval, ApprovalState, ApprovalSubject};
+    use rookery_core::ids::ApprovalId;
+    use rookery_core::{
+        api::worker::SubmitPlanRequest,
+        domain::plan::{PlanContent, PlanState, PlanTask},
+        ids::{PlanId, RevisionNumber, TaskKey, WorkerId},
+        planning::Debate,
+        traits::store::{ApprovalStore, PlanStore},
+    };
+    use rookery_server::{WorkerBroker, WorkerScope};
+
+    fn content() -> PlanContent {
+        PlanContent {
+            summary: "Format cents".into(),
+            tasks: vec![PlanTask {
+                key: TaskKey::new("keep").unwrap(),
+                title: "task keep".into(),
+                description: "do keep".into(),
+                deliverables: vec!["money.py".into()],
+                acceptance_checks: vec!["tests pass".into()],
+                depends_on: Vec::new(),
+                complexity: ComplexityBand::Simple,
+                risk: RiskLevel::Low,
+                family: None,
+                required_capabilities: BTreeSet::new(),
+                file_boundaries: vec!["money.py".into()],
+            }],
+            assumptions: Vec::new(),
+            risks: Vec::new(),
+            alternatives: Vec::new(),
+            required_reviews: Vec::new(),
+            verification: vec!["python3 -m unittest".into()],
+            rollback: vec!["git revert HEAD".into()],
+            estimated_workload: Some("small".into()),
+        }
+    }
+
+    async fn live(h: &Harness, run: RunId, kind: RoleKind, not: &[WorkerId]) -> Worker {
+        let pick = || async {
+            h.state
+                .store
+                .list_workers(run)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|w| {
+                    w.role_kind == kind
+                        && !w.state.is_terminal()
+                        && w.process.is_some()
+                        && !not.contains(&w.id)
+                })
+        };
+        wait_for(Duration::from_secs(20), || async { pick().await.is_some() }).await;
+        pick().await.unwrap()
+    }
+
+    /// A planning run whose lead submitted one revision, approved by the
+    /// operator and executing (what `approve_plan` does).
+    async fn executing_run(h: &Harness, writer_mode: &str) -> (RunId, PlanId) {
+        let project = ProjectId::new("demo").unwrap();
+        let team = TeamName::new("feature").unwrap();
+        let policy = h
+            .state
+            .config
+            .read()
+            .await
+            .authorize_team(&project, &team)
+            .unwrap();
+        let now = h.state.clock.now();
+        let lead = WorkerId::new();
+        let debate = Debate::new(
+            &policy,
+            lead,
+            false,
+            policy.limits.max_estimated_api_usd_micros,
+            now,
+        );
+        let plan = debate.plan().clone();
+        h.state.store.insert_plan(&plan).await.unwrap();
+        {
+            let mut reg = h.state.plans.lock().await;
+            reg.debates.insert(plan.id, debate);
+            reg.leads.insert(plan.id, lead);
+        }
+        let run = Run {
+            id: RunId::new(),
+            project,
+            team,
+            mode: RunMode::Standard,
+            goal: Some("Implement format_cents".into()),
+            plan_id: Some(plan.id),
+            plan_review: PlanReviewMode::Off,
+            scope: None,
+            base_commit: Some(h.head.clone()),
+            state: RunState::Pending,
+            created_at: now,
+            updated_at: now,
+            coordinator_generation: 0,
+            lead_ack: None,
+            execute_on_approval: false,
+        };
+        let run_id = run.id;
+        h.state.store.insert_run(&run).await.unwrap();
+        h.state
+            .plans
+            .lock()
+            .await
+            .planning_runs
+            .insert(plan.id, (run_id, true));
+        h.state
+            .scheduler
+            .start_run(run, policy.clone(), RunState::Planning)
+            .await
+            .unwrap();
+        h.state
+            .scheduler
+            .dispatch_planner(run_id, false)
+            .await
+            .unwrap();
+        let w = live(h, run_id, RoleKind::Coordinator, &[]).await;
+        wait_for(Duration::from_secs(20), || async {
+            h.state
+                .store
+                .get_worker(w.id)
+                .await
+                .is_ok_and(|w| w.state == rookery_core::domain::worker::WorkerState::Idle)
+        })
+        .await;
+        let broker = WorkerBroker::new(h.state.clone());
+        broker
+            .submit_plan(
+                &WorkerScope {
+                    run_id: w.run_id,
+                    worker_id: w.id,
+                    task_id: w.task_id,
+                    plan_id: Some(plan.id),
+                    role: w.role.clone(),
+                    role_kind: w.role_kind,
+                    profile: w.profile.clone(),
+                    route: w.route.clone(),
+                },
+                SubmitPlanRequest {
+                    content: content(),
+                    based_on: RevisionNumber(0),
+                },
+            )
+            .await
+            .unwrap();
+        drop(broker);
+
+        let mut p = h.state.store.get_plan(plan.id).await.unwrap();
+        let rev = h
+            .state
+            .store
+            .get_revision(plan.id, p.current_revision)
+            .await
+            .unwrap();
+        let pending = Approval {
+            id: ApprovalId::new(),
+            run_id: None,
+            subject: ApprovalSubject::PlanRevision {
+                plan_id: plan.id,
+                revision: rev.revision,
+                digest: rev.digest.clone(),
+            },
+            state: ApprovalState::Pending,
+            requested_at: now,
+            resolved_by: None,
+            resolved_at: None,
+            reason: None,
+        };
+        h.state.store.insert_approval(&pending).await.unwrap();
+        let approval = h
+            .state
+            .store
+            .resolve_approval(
+                pending.id,
+                ApprovalState::Granted,
+                &Actor::Operator,
+                Some("approved"),
+                h.state.clock.now(),
+            )
+            .await
+            .unwrap();
+        {
+            let mut reg = h.state.plans.lock().await;
+            reg.debates
+                .get_mut(&plan.id)
+                .unwrap()
+                .approve(&rev.basis, &approval, &policy, h.state.clock.now())
+                .unwrap();
+            reg.planning_runs.remove(&plan.id);
+        }
+        let expected = p.state;
+        p.state = PlanState::Approved;
+        p.updated_at = h.state.clock.now();
+        h.state.store.update_plan(&p, expected).await.unwrap();
+        // The lead's process is already running: only writers see this mode,
+        // and `fail-once` counts from the first writer.
+        h.set_mode("a", writer_mode);
+        let _ = std::fs::remove_file(h.dir.path().join("bin/a/count"));
+        let run = h.state.store.get_run(run_id).await.unwrap();
+        h.state
+            .scheduler
+            .start_run(run, policy, RunState::Running)
+            .await
+            .unwrap();
+        (run_id, plan.id)
+    }
+
+    async fn plan_to(h: &Harness, plan: PlanId, path: &[PlanState]) {
+        for to in path {
+            let mut p = h.state.store.get_plan(plan).await.unwrap();
+            let from = p.state;
+            p.state = *to;
+            p.updated_at = h.state.clock.now();
+            h.state.store.update_plan(&p, from).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn rf8b_retried_writer_regated_then_approved_is_requeued() {
+        let mut setup = Setup::new(vec![claude("a", "acct-a", 1, "ok")], enabled());
+        setup.lead_roles = true;
+        let h = Harness::start(setup).await;
+        // The writer's first process crashes after a moment: a retryable
+        // failure, so the task is requeued for a bounded restart.
+        let (run, plan) = executing_run(&h, "fail-once:delay-crash").await;
+        let dev = live(&h, run, RoleKind::Developer, &[]).await;
+        let task = dev.task_id.unwrap();
+        // The plan is reopened while the writer runs.
+        plan_to(&h, plan, &[PlanState::Revised]).await;
+        // The retry is gated by the reopened plan.
+        h.wait_task(task, |t| {
+            t.state == TaskState::Waiting(WaitReason::Approval)
+        })
+        .await;
+        // Re-approved (the granted approval still covers this revision).
+        plan_to(&h, plan, &[PlanState::Ready, PlanState::Approved]).await;
+        h.state.scheduler.notify_run(run);
+        let done = h.wait_task(task, |t| t.state == TaskState::Complete).await;
+        assert_eq!(done.state, TaskState::Complete);
+        let writers: Vec<_> = h
+            .state
+            .store
+            .list_workers(run)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|w| w.role_kind == RoleKind::Developer && w.task_id == Some(task))
+            .collect();
+        assert_eq!(writers.len(), 2, "the crashed writer and one retry");
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf8b_provider_approval_exit_race_is_not_requeued() {
+        // In process, no restart: the writer asks for a provider approval and
+        // its process exits while the approval is still pending.
+        let h = Harness::start(Setup::new(vec![codex("b", 1, "approve-exit")], enabled())).await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        h.wait_task(ids[0], |t| {
+            t.state == TaskState::Waiting(WaitReason::Approval)
+        })
+        .await;
+        wait_for(Duration::from_secs(20), || async {
+            h.state
+                .store
+                .list_running_processes()
+                .await
+                .is_ok_and(|p| p.is_empty())
+        })
+        .await;
+        h.set_mode("b", "ok");
+        // Every dispatch pass sees writers permitted (no plan needed).
+        h.state.scheduler.notify_run(run);
+        settle().await;
+        h.state.scheduler.notify_run(run);
+        settle().await;
+        let task = h.task(ids[0]).await;
+        assert_eq!(
+            task.state,
+            TaskState::Waiting(WaitReason::Approval),
+            "{:#?}",
+            h.messages(run).await
+        );
+        assert!(task.assigned_worker.is_some());
+        assert_eq!(h.workers_on(run, "b").await.len(), 1, "no second writer");
+
+        // The operator's decision releases it: the worker that asked is gone,
+        // so the task goes back to the queue and continues.
+        let (worker_id, request_id) = h
+            .state
+            .store
+            .list_approvals(Some(ApprovalState::Pending), Some(run))
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a.subject {
+                ApprovalSubject::ProviderRequest {
+                    worker_id,
+                    request_id,
+                    ..
+                } => Some((worker_id, request_id)),
+                _ => None,
+            })
+            .expect("the pending provider approval");
+        h.state
+            .scheduler
+            .resolve_provider_approval(
+                worker_id,
+                request_id,
+                rookery_core::api::operator::ApprovalDecision::Grant,
+                None,
+            )
+            .await;
+        let done = h
+            .wait_task(ids[0], |t| t.state == TaskState::Complete)
+            .await;
+        assert_eq!(done.state, TaskState::Complete);
+        assert_eq!(h.workers_on(run, "b").await.len(), 2);
         h.stop(run).await;
     }
 }

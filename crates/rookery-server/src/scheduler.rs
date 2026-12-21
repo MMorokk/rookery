@@ -1196,14 +1196,10 @@ impl Scheduler {
             if default_role_kind.is_writer() && !writers_permitted {
                 if task.state != TaskState::Waiting(WaitReason::Approval) {
                     let prev = task.state;
+                    // Only queued (or local-compute) tasks get here: no live
+                    // process, so no worker id may stay on the parked task.
                     let _ = self
-                        .store
-                        .transition_task(
-                            task.id,
-                            prev,
-                            TaskState::Waiting(WaitReason::Approval),
-                            self.clock.now(),
-                        )
+                        .move_unassigned(task.id, prev, TaskState::Waiting(WaitReason::Approval))
                         .await;
                     let _ = self
                         .events
@@ -2956,14 +2952,30 @@ impl Scheduler {
                 self.mark_worker_terminal(worker_id, WorkerState::Failed, now)
                     .await;
                 if let Ok(t) = self.store.get_task(task_id).await {
-                    if !t.state.is_terminal() {
+                    if t.state == TaskState::Waiting(WaitReason::Approval)
+                        && self.provider_approval_pending(worker_id, task_id).await
+                    {
+                        // The worker exited while the operator decides on its
+                        // provider request: the task keeps waiting for that
+                        // decision, never requeued around it.
+                        let _ = self
+                            .events
+                            .emit(
+                                Some(run_id),
+                                Actor::Daemon,
+                                EventKind::Diagnostic {
+                                    level: "warn".into(),
+                                    message: format!(
+                                        "worker {worker_id} ended while its provider approval is pending; task {task_id} waits for the operator's decision"
+                                    ),
+                                },
+                            )
+                            .await;
+                    } else if !t.state.is_terminal() {
                         let prev = t.state;
                         // Bounded restart: allow up to `max_restarts` replacements (1 initial + max_restarts retries).
                         if t.attempts <= max_restarts {
-                            let _ = self
-                                .store
-                                .transition_task(task_id, prev, TaskState::Queued, now)
-                                .await;
+                            let _ = self.move_unassigned(task_id, prev, TaskState::Queued).await;
                             let _ = self
                                 .events
                                 .emit(
@@ -3039,7 +3051,7 @@ impl Scheduler {
     /// Forward an operator's approval decision to a waiting provider session
     /// (e.g. Codex command/file approval).
     pub async fn resolve_provider_approval(
-        &self,
+        self: &Arc<Self>,
         worker_id: WorkerId,
         request_id: ProviderRequestId,
         decision: ApprovalDecision,
@@ -3057,6 +3069,7 @@ impl Scheduler {
             .await
             .remove(&(worker_id, request_id));
 
+        let live = control.is_some();
         if let Some(ctrl) = control {
             let response = match decision {
                 ApprovalDecision::Grant => ApprovalResponse::Allow,
@@ -3066,18 +3079,60 @@ impl Scheduler {
             };
             let _ = ctrl.respond_approval(request_id, response).await;
         }
+        // After a restart the pending map is empty: the worker names its task.
+        let task_id = match task_id {
+            None if !live => self
+                .store
+                .get_worker(worker_id)
+                .await
+                .ok()
+                .and_then(|w| w.task_id),
+            other => other,
+        };
         if let Some(tid) = task_id {
             if let Ok(t) = self.store.get_task(tid).await {
                 if t.state == TaskState::Waiting(WaitReason::Approval) {
-                    let _ = self
-                        .store
-                        .transition_task(
-                            tid,
-                            TaskState::Waiting(WaitReason::Approval),
-                            TaskState::Running,
-                            self.clock.now(),
-                        )
-                        .await;
+                    if live {
+                        let _ = self
+                            .store
+                            .transition_task(
+                                tid,
+                                TaskState::Waiting(WaitReason::Approval),
+                                TaskState::Running,
+                                self.clock.now(),
+                            )
+                            .await;
+                    } else if t.assigned_worker == Some(worker_id)
+                        && self
+                            .move_unassigned(
+                                tid,
+                                TaskState::Waiting(WaitReason::Approval),
+                                TaskState::Queued,
+                            )
+                            .await
+                            .is_ok()
+                    {
+                        // The worker that asked is gone: the decided task
+                        // goes back to the queue rather than to a worker
+                        // that can no longer run it.
+                        let _ = self
+                            .events
+                            .emit(
+                                Some(t.run_id),
+                                Actor::Daemon,
+                                EventKind::TaskStateChanged {
+                                    task_id: tid,
+                                    from: TaskState::Waiting(WaitReason::Approval),
+                                    to: TaskState::Queued,
+                                    reason: Some(
+                                        "provider approval decided after its worker ended; task requeued"
+                                            .into(),
+                                    ),
+                                },
+                            )
+                            .await;
+                        self.notify_run(t.run_id);
+                    }
                 }
             }
         }
@@ -3270,10 +3325,7 @@ impl Scheduler {
                     TaskState::Waiting(WaitReason::Quota | WaitReason::LocalCompute)
                 )
             {
-                let _ = self
-                    .store
-                    .transition_task(t.id, t.state, TaskState::Queued, now)
-                    .await;
+                let _ = self.move_unassigned(t.id, t.state, TaskState::Queued).await;
             }
         }
 
@@ -3507,7 +3559,6 @@ impl Scheduler {
     /// After a pause is released, tasks of running runs that waited on a
     /// bucket that is open again go back to the queue (ruling R22).
     async fn requeue_unblocked_quota_waits(self: &Arc<Self>) {
-        let now = self.clock.now();
         let Ok(runs) = self
             .store
             .list_runs(&RunFilter {
@@ -3539,14 +3590,86 @@ impl Scheduler {
                     None => true,
                 };
                 if open {
-                    let _ = self
-                        .store
-                        .transition_task(t.id, t.state, TaskState::Queued, now)
-                        .await;
+                    let _ = self.move_unassigned(t.id, t.state, TaskState::Queued).await;
                     self.notify_run(run.id);
                 }
             }
         }
+    }
+
+    /// Checkpoint stop of `run_id`: every live worker running its own task
+    /// (not a lead, plan reviewer or code reviewer: those are restored by
+    /// their own handover paths) is drained through the recovery driver, so
+    /// its task keeps its work and continues on resume instead of staying
+    /// `Running` with no worker (ruling R28, spec 7.9). Returns
+    /// `(checkpointed, stopped)` worker counts.
+    async fn checkpoint_running_tasks(self: &Arc<Self>, run_id: RunId) -> (u32, u32) {
+        let live: Vec<(WorkerId, TaskId)> = self
+            .live_workers
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, l)| l.run_id == run_id)
+            .map(|(&w, l)| (w, l.task_id))
+            .collect();
+        let (mut checkpointed, mut stopped) = (0u32, 0u32);
+        for (worker_id, task_id) in live {
+            let Ok(worker) = self.store.get_worker(worker_id).await else {
+                continue;
+            };
+            if matches!(
+                worker.role_kind,
+                RoleKind::Coordinator | RoleKind::PlanReviewer
+            ) {
+                continue;
+            }
+            let Ok(task) = self.store.get_task(task_id).await else {
+                continue;
+            };
+            // A code reviewer is not its task's assigned worker; a task
+            // waiting for a provider approval keeps that wait.
+            if task.assigned_worker != Some(worker_id)
+                || !matches!(task.state, TaskState::Running | TaskState::Assigned)
+            {
+                continue;
+            }
+            if matches!(
+                self.store.get_recovery(task_id).await,
+                Ok(Some(rec)) if !rec.state.is_terminal() && rec.generation == task.generation
+            ) {
+                continue;
+            }
+            let note = self.handoff_note_for(worker_id).await;
+            let outcome = Driver::checkpoint_stop(Arc::clone(self), &task, &worker, note).await;
+            match outcome {
+                Ok(RecoveryOutcome::Waiting { .. }) => {
+                    checkpointed += 1;
+                    stopped += 1;
+                }
+                // Another handler owns the task; its worker, if still live,
+                // is stopped below like any other.
+                Ok(RecoveryOutcome::Superseded) => {}
+                Ok(_) => stopped += 1,
+                Err(e) => {
+                    let _ = self
+                        .events
+                        .emit(
+                            Some(run_id),
+                            Actor::Daemon,
+                            EventKind::Diagnostic {
+                                level: "warn".into(),
+                                message: redact(&format!(
+                                    "task {task_id} could not be checkpointed for resume: {}",
+                                    e.message
+                                ))
+                                .into_owned(),
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+        (checkpointed, stopped)
     }
 
     pub async fn stop_run(
@@ -3567,6 +3690,15 @@ impl Scheduler {
                 .await?;
         }
 
+        // A checkpoint stop hands each running task's work over first: its
+        // worker is fenced, stopped and captured with its handoff note, so
+        // the resume continues the task (ruling R28).
+        let (mut checkpointed, mut terminated) = if matches!(mode, StopMode::Checkpoint) {
+            self.checkpoint_running_tasks(run_id).await
+        } else {
+            (0, 0)
+        };
+
         // Terminate all live workers of this run and checkpoint workspaces (preserving patches!).
         let run_workers: Vec<(WorkerId, LiveWorker)> = {
             let mut map = self.live_workers.lock().await;
@@ -3580,8 +3712,6 @@ impl Scheduler {
                 .collect()
         };
 
-        let mut checkpointed = 0u32;
-        let mut terminated = 0u32;
         for (wid, live) in run_workers {
             let _ = live
                 .control
@@ -3977,6 +4107,39 @@ impl Scheduler {
 
     // ---- Helpers -----------------------------------------------------------
 
+    /// Move `task` from `from` to `to` with no assigned worker. Every
+    /// requeue of a task with no live process goes through here, and so does
+    /// the plan gate parking a queued task: a dead worker's id left on the
+    /// task would make the plan approval skip it forever (ruling R29), and
+    /// that id is what marks a provider-approval wait.
+    async fn move_unassigned(
+        &self,
+        task_id: TaskId,
+        from: TaskState,
+        to: TaskState,
+    ) -> Result<Task, rookery_core::traits::store::StoreError> {
+        let mut t = self.store.get_task(task_id).await?;
+        if t.state != from {
+            return Err(rookery_core::traits::store::StoreError::Conflict(
+                "task state moved".into(),
+            ));
+        }
+        t.state = to;
+        t.assigned_worker = None;
+        t.updated_at = self.clock.now();
+        self.store.update_task(&t, from).await?;
+        Ok(t)
+    }
+
+    /// Whether `worker` has a provider approval of `task` still pending.
+    async fn provider_approval_pending(&self, worker: WorkerId, task: TaskId) -> bool {
+        self.pending_provider_approvals
+            .lock()
+            .await
+            .iter()
+            .any(|((w, _), t)| *w == worker && *t == task)
+    }
+
     pub(crate) async fn effective_policy_for_run(
         &self,
         run: &Run,
@@ -3990,7 +4153,7 @@ impl Scheduler {
         Ok(p)
     }
 
-    async fn check_plan_permits_writers(&self, run: &Run) -> Result<bool, ServerError> {
+    pub(crate) async fn check_plan_permits_writers(&self, run: &Run) -> Result<bool, ServerError> {
         let policy = self.effective_policy_for_run(run).await?;
         let Some(plan_id) = run.plan_id else {
             // A review-required run cannot become writable without a stored,
