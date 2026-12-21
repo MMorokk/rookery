@@ -302,8 +302,9 @@ non-finite is treated as unknown.
       (`NeedsReview`, the lead task waits for clarification), never
       silently `Done`, unless another handover already holds the new
       generation (a lost race closes it).
-    - Restart and resume handovers of one run are serialized by a per-run
-      guard.
+    - Restart, resume and startup handovers of one run are serialized by
+      a per-run guard. A handover that itself needs review quarantines the
+      interrupted record.
     - After `LEAD_RESTART_HANDOVERS` (3) lead generations in a row without
       an acknowledgement, the record is quarantined (`NeedsReview`) with the
       operator hint (`Driver::replace_lead` or stop the run).
@@ -317,8 +318,10 @@ non-finite is treated as unknown.
     never `Running`. A plan reopened during execution resumes `Running`:
     its registry and lead are restored the same way, its lead may submit
     revisions and get them reviewed inside the running run, and writers
-    held in `Waiting(Approval)` go back to the queue once the current
-    revision is approved again.
+    the plan gate held in `Waiting(Approval)` (no assigned worker, no
+    pending provider approval) go back to the queue once the current
+    revision is approved again. A provider-approval wait is never
+    requeued by a plan approval.
     - The run's resume CAS goes first; only then is the plan registry
       rebuilt from the store (`Debate::restore`): a review in progress is
       interrupted (nothing of it counts), an approving verdict is not

@@ -228,6 +228,8 @@ pub struct ReconcileReport {
 
 pub(crate) struct LiveWorker {
     pub(crate) run_id: RunId,
+    /// The task the worker runs.
+    pub(crate) task_id: TaskId,
     pub(crate) control: Arc<dyn SessionControl>,
     pub(crate) workspace: Workspace,
     pub(crate) process_record_id: ProcessId,
@@ -1020,20 +1022,31 @@ impl Scheduler {
         // 3. Load tasks and check completion.
         let mut tasks = self.store.list_tasks(run_id).await?;
         if writers_permitted {
-            // Writers held for a plan approval go back to the queue once the
-            // current revision is approved (a provider approval wait keeps
-            // its live worker and stays).
-            let live: Vec<WorkerId> = self.live_workers.lock().await.keys().copied().collect();
-            let mut busy = HashSet::new();
-            for id in live {
-                if let Some(t) = self.store.get_worker(id).await.ok().and_then(|w| w.task_id) {
-                    busy.insert(t);
-                }
-            }
+            // Writers held by the plan gate go back to the queue once the
+            // current revision is approved. Only the gate's waits: a task
+            // the gate held was queued (no worker); a provider-approval wait
+            // has an assigned worker (even once it exited) or a pending
+            // approval, and stays.
+            let mut busy: HashSet<TaskId> = self
+                .live_workers
+                .lock()
+                .await
+                .values()
+                .map(|l| l.task_id)
+                .collect();
+            busy.extend(
+                self.pending_provider_approvals
+                    .lock()
+                    .await
+                    .values()
+                    .copied(),
+            );
             let mut released = false;
             for t in &tasks {
-                if t.state == TaskState::Waiting(WaitReason::Approval) && !busy.contains(&t.id) {
-                    released |= self
+                if t.state == TaskState::Waiting(WaitReason::Approval)
+                    && t.assigned_worker.is_none()
+                    && !busy.contains(&t.id)
+                    && self
                         .store
                         .transition_task(
                             t.id,
@@ -1042,7 +1055,22 @@ impl Scheduler {
                             self.clock.now(),
                         )
                         .await
-                        .is_ok();
+                        .is_ok()
+                {
+                    released = true;
+                    let _ = self
+                        .events
+                        .emit(
+                            Some(run_id),
+                            Actor::Daemon,
+                            EventKind::TaskStateChanged {
+                                task_id: t.id,
+                                from: TaskState::Waiting(WaitReason::Approval),
+                                to: TaskState::Queued,
+                                reason: Some("current plan revision approved".into()),
+                            },
+                        )
+                        .await;
                 }
             }
             if released {
@@ -2206,6 +2234,7 @@ impl Scheduler {
             worker_id,
             LiveWorker {
                 run_id: run.id,
+                task_id: task.id,
                 control: Arc::clone(&control),
                 workspace,
                 process_record_id: proc_record_id,

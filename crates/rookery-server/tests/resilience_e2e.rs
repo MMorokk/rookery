@@ -4159,6 +4159,83 @@ mod lead_and_reviewer {
     }
 
     #[tokio::test]
+    async fn rf02_a_restart_handover_needing_review_is_persisted() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "hold-if:Lead handover"),
+            codex("b", 5, "hold-if:Lead handover"),
+        ]))
+        .await;
+        let (run, _) = start_planning(&h, PlanReviewMode::Off).await;
+        let w0 = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, w0.id).await;
+        let w1 = replace_halted_at_launch(&h.state, run).await;
+        let t = w1.task_id.unwrap();
+        let h = restart(h, run).await;
+        // The new handover itself needs review (injected): the interrupted
+        // record carries that, persisted.
+        h.state
+            .scheduler
+            .set_recovery_halt(Some("needs-review-restart-handover"))
+            .await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        settle().await;
+        settle().await;
+        let rec = h.state.store.get_recovery(t).await.unwrap().unwrap();
+        assert!(
+            matches!(&rec.state, RecoveryState::NeedsReview { reason } if reason.contains("injected restart handover review")),
+            "{rec:?}"
+        );
+        assert_eq!(
+            h.task(t).await.state,
+            TaskState::Waiting(WaitReason::Clarification)
+        );
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf02_a_provider_approval_wait_is_never_requeued() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "hold-if:HOLD"),
+            codex("b", 5, "ok"),
+        ]))
+        .await;
+        let (run, ids) = h.run_tasks(&["HOLD implement the change"], false).await;
+        let dev = wait_live(&h, run, RoleKind::Developer, &[]).await;
+        // The writer waits for an operator's provider approval, and its
+        // process is gone (the exit race; here: a restart).
+        h.state
+            .store
+            .transition_task(
+                ids[0],
+                TaskState::Running,
+                TaskState::Waiting(WaitReason::Approval),
+                h.state.clock.now(),
+            )
+            .await
+            .unwrap();
+        let h = restart(h, run).await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        h.state.scheduler.notify_run(run);
+        settle().await;
+        settle().await;
+        let task = h.task(ids[0]).await;
+        assert_eq!(task.state, TaskState::Waiting(WaitReason::Approval));
+        assert_eq!(task.assigned_worker, Some(dev.id));
+        let writers: Vec<_> = h
+            .state
+            .store
+            .list_workers(run)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|w| w.role_kind == RoleKind::Developer)
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(writers, vec![dev.id], "no second writer");
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
     async fn rf03_a_cancelled_replacement_releases_the_gate() {
         let h = Harness::start(lead_setup(vec![
             claude("a", "acct-a", 1, "hold-if:HOLD"),

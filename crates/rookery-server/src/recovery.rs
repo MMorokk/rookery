@@ -1045,9 +1045,24 @@ impl Driver {
             let outcome = self.abandon(rec).await?;
             if rec.role_kind == Some(RoleKind::Coordinator) && !run.state.is_terminal() {
                 // The lead task ended before its replacement launched: the
-                // handover carries on with a fresh lead task.
-                let run = s.store.get_run(rec.run).await?;
-                Box::pin(self.resume_pending_lead_handover(&run)).await?;
+                // handover carries on with a fresh lead task. Spawned, so a
+                // caller holding the run's handover guard releases it first.
+                let driver = Driver::new(Arc::clone(s));
+                let run_id = rec.run;
+                tokio::spawn(async move {
+                    let run = match driver.sched.store.get_run(run_id).await {
+                        Ok(run) => run,
+                        Err(_) => return,
+                    };
+                    if let Err(e) = driver.resume_pending_lead_handover(&run).await {
+                        driver
+                            .emit_run(
+                                run_id,
+                                &format!("lead handover could not resume: {}", e.message),
+                            )
+                            .await;
+                    }
+                });
             }
             return Ok(outcome);
         }
@@ -1917,6 +1932,11 @@ impl Driver {
             if s.halt_point().await.as_deref() == Some("fail-restart-handover") {
                 return Err(ServerError::conflict("injected restart handover failure"));
             }
+            if s.halt_point().await.as_deref() == Some("needs-review-restart-handover") {
+                return Ok(RecoveryOutcome::NeedsReview {
+                    reason: "injected restart handover review".into(),
+                });
+            }
             let worker = s.store.get_worker(launched).await?;
             let incident = self
                 .requested_incident(&worker, "daemon restarted during a lead handover")
@@ -1945,6 +1965,11 @@ impl Driver {
         handed: Result<RecoveryOutcome, ServerError>,
     ) -> Result<RecoveryOutcome, ServerError> {
         let e = match handed {
+            // The new handover needs review: this record carries it,
+            // persisted, so the operator sees it and nothing replays.
+            Ok(RecoveryOutcome::NeedsReview { reason }) => {
+                return self.quarantine(rec, reason).await;
+            }
             Ok(outcome) => return Ok(outcome),
             Err(e) => e,
         };
@@ -2077,6 +2102,10 @@ impl Driver {
     /// coordination never stays wedged. The recovery waits for the operator
     /// to resume the run.
     pub(crate) async fn resume_pending_lead_handover(&self, run: &Run) -> Result<(), ServerError> {
+        // Serialized with the restart path and `ensure_planning_lead`.
+        let guard = self.sched.lead_handover_lock(run.id).await;
+        let _held = guard.lock().await;
+        let run = &self.sched.store.get_run(run.id).await?;
         if run.state.is_terminal()
             || run.coordinator_generation == 0
             || run
