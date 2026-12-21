@@ -39,6 +39,7 @@ fn task(run: RunId) -> Task {
         created_at: at(0),
         updated_at: at(0),
         generation: 0,
+        criteria: Vec::new(),
     }
 }
 

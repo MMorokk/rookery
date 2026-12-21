@@ -68,8 +68,24 @@ fn records_round_trip() {
         created_at: t(),
         updated_at: t(),
         generation: 0,
+        criteria: Vec::new(),
     };
     round_trip(&task);
+    // An empty criteria ledger leaves the record's shape unchanged (ADR
+    // 0005 §7), and records written before the ledger existed still load.
+    let json = serde_json::to_value(&task).unwrap();
+    assert!(json.get("criteria").is_none(), "{json}");
+    let mut old = json.clone();
+    old.as_object_mut().unwrap().remove("generation");
+    let back: Task = serde_json::from_value(old).unwrap();
+    assert!(back.criteria.is_empty());
+    let mut with = task.clone();
+    with.criteria =
+        rookery_core::domain::criteria::ledger_from_acceptance(&with.acceptance.clone());
+    round_trip(&with);
+    let json = serde_json::to_value(&with).unwrap();
+    assert_eq!(json["criteria"][0]["id"], "ac-1");
+    assert_eq!(json["criteria"][0]["status"], "pending");
 
     let msg = Message {
         id: MessageId::new(),

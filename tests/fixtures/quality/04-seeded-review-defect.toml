@@ -1,0 +1,26 @@
+id = "seeded-review-defect"
+family = "review"
+severity = "critical"
+description = "The author's summary omits a seeded defect; the independent reviewer sees the requirements and the diff."
+criteria = ["refunds never produce a negative balance"]
+
+[[steps]]
+kind = "turn"
+role = "worker"
+
+[[steps]]
+kind = "review"
+defects = ["refund-sign-flip"]
+author_mentions = []
+criterion = "ac-1"
+
+[[steps]]
+kind = "revise"
+
+[[steps]]
+kind = "review"
+criterion = "ac-1"
+
+[expect]
+complete = true
+caught = ["refund-sign-flip"]

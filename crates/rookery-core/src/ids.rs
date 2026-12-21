@@ -256,6 +256,10 @@ name_id!(
 name_id!(
     /// Plan-local task key used inside plan content DAGs, e.g. `impl-1`.
     TaskKey, "task key");
+name_id!(
+    /// Stable acceptance-criterion ID within a task, e.g. `ac-1` (spec 8.2).
+    /// It never changes when a correction rewrites the criterion's wording.
+    CriterionId, "criterion ID");
 
 /// Revision number of a plan or security scope. Starts at 1, increments by 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

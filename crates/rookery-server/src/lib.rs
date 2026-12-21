@@ -14,6 +14,7 @@
 pub mod auth;
 pub mod broker;
 pub mod dashboard;
+pub mod efficiency;
 pub mod error;
 pub mod events;
 pub mod health;

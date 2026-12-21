@@ -1,0 +1,52 @@
+id = "idle-parallel-run"
+family = "monitoring"
+severity = "normal"
+description = "Six independent deliverables, then an idle stretch with heartbeats, duplicate notifications, routine progress and cooldown timers; one decision."
+criteria = ["nightly import finishes"]
+
+[[steps]]
+kind = "turn"
+role = "lead"
+
+[[steps]]
+kind = "spawn"
+workers = 6
+
+[[steps]]
+kind = "idle"
+heartbeats = 30
+cooldown_ticks = 6
+
+[[steps]]
+kind = "message"
+message = "direct"
+from = "worker"
+
+[[steps]]
+kind = "message"
+message = "direct"
+from = "worker"
+duplicates = 3
+
+[[steps]]
+kind = "message"
+message = "direct"
+from = "worker"
+
+[[steps]]
+kind = "message"
+message = "direct"
+from = "worker"
+
+[[steps]]
+kind = "message"
+message = "question"
+from = "worker"
+
+[[steps]]
+kind = "check"
+criterion = "ac-1"
+evidence = { exit_code = 0, log = "import ok" }
+
+[expect]
+complete = true

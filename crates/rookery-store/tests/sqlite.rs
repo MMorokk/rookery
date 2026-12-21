@@ -265,6 +265,7 @@ async fn bundle_rolls_back_and_task_cas_is_audited() {
         created_at: at(0),
         updated_at: at(0),
         generation: 0,
+        criteria: Vec::new(),
     };
     assert!(db
         .insert_tasks(&[task.clone(), task.clone()])
@@ -280,6 +281,14 @@ async fn bundle_rolls_back_and_task_cas_is_audited() {
         Err(StoreError::Conflict(_))
     ));
     assert_eq!(db.read_events(0, Some(run), 10).await.unwrap().len(), 1);
+    // The criteria ledger (spec 8.2) is persisted by `update_task`.
+    let mut ledger = db.get_task(task.id).await.unwrap();
+    ledger.criteria = rookery_core::domain::criteria::ledger_from_acceptance(&["a".into()]);
+    db.update_task(&ledger, TaskState::Assigned).await.unwrap();
+    assert_eq!(
+        db.get_task(task.id).await.unwrap().criteria,
+        ledger.criteria
+    );
 }
 
 #[test]

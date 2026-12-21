@@ -1,0 +1,65 @@
+id = "forced-lead-replacement"
+family = "coordination"
+severity = "critical"
+description = "The lead is replaced after a correction and a contradicting summary; routine traffic and timers continue meanwhile."
+criteria = ["export keeps ISO-8601 dates", "Column `amount` replaces `amount_cents`."]
+
+[[steps]]
+kind = "turn"
+role = "lead"
+
+[[steps]]
+kind = "spawn"
+workers = 3
+
+[[steps]]
+kind = "message"
+message = "direct"
+from = "worker"
+
+[[steps]]
+kind = "message"
+message = "direct"
+from = "worker"
+duplicates = 2
+
+[[steps]]
+kind = "idle"
+heartbeats = 10
+cooldown_ticks = 3
+
+[[steps]]
+kind = "message"
+message = "question"
+from = "worker"
+
+[[steps]]
+kind = "correction"
+criterion = "ac-2"
+text = "Column `amount_cents` keeps its name; `amount` is added beside it."
+
+[[steps]]
+kind = "summary"
+text = "SUMMARY: rename amount_cents to amount."
+
+[[steps]]
+kind = "replace_lead"
+
+[[steps]]
+kind = "message"
+message = "direct"
+from = "worker"
+
+[[steps]]
+kind = "check"
+criterion = "ac-1"
+evidence = { exit_code = 0, log = "export ok\n7 passed" }
+
+[[steps]]
+kind = "check"
+criterion = "ac-2"
+evidence = { exit_code = 0, log = "schema ok\n2 passed" }
+
+[expect]
+complete = true
+constraints = ["Column `amount_cents` keeps its name; `amount` is added beside it."]

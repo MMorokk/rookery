@@ -513,6 +513,7 @@ impl Scheduler {
                             created_at: now,
                             updated_at: now,
                             generation: 0,
+                            criteria: Vec::new(),
                         });
                     }
                 }
@@ -537,6 +538,7 @@ impl Scheduler {
                     created_at: now,
                     updated_at: now,
                     generation: 0,
+                    criteria: Vec::new(),
                 });
             }
 
@@ -1684,6 +1686,7 @@ impl Scheduler {
             created_at: now,
             updated_at: now,
             generation: 0,
+            criteria: Vec::new(),
         };
 
         let snapshot = self.build_routing_snapshot(run.id).await?;
@@ -6006,6 +6009,7 @@ fn planner_task(run: &Run, now: Timestamp, title: &str, description: String) -> 
         created_at: now,
         updated_at: now,
         generation: 0,
+        criteria: Vec::new(),
     }
 }
 

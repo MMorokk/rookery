@@ -763,6 +763,7 @@ impl Harness {
                 created_at: now,
                 updated_at: now,
                 generation: 0,
+                criteria: Vec::new(),
             });
         }
         self.state.store.insert_tasks(&tasks).await.unwrap();
@@ -1234,6 +1235,7 @@ async fn rf15_crash_between_submission_and_receipt_needs_reconciliation() {
             created_at: now,
             updated_at: now,
             generation: 0,
+            criteria: Vec::new(),
         }])
         .await
         .unwrap();
@@ -3746,6 +3748,7 @@ mod lead_and_reviewer {
             created_at: now,
             updated_at: now,
             generation: 0,
+            criteria: Vec::new(),
         };
         let change = mk("HOLD implement the change", Vec::new());
         let tests = mk("write unrelated tests", Vec::new());

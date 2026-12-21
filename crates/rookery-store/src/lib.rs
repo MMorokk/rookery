@@ -608,6 +608,8 @@ impl TaskStore for SqliteStore {
             old.attempts = task.attempts;
             old.escalations = task.escalations;
             old.updated_at = task.updated_at;
+            // The daemon-owned criteria ledger (spec 8.2) moves with the task.
+            old.criteria = task.criteria.clone();
             ensure(&old == task)?;
             if expected != task.state {
                 task_event(db, task, expected).await?;

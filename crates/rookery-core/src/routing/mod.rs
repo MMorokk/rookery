@@ -683,6 +683,7 @@ impl<'a> Router<'a> {
                 created_at: self.now,
                 updated_at: self.now,
                 generation: 0,
+                criteria: Vec::new(),
             };
             let Proposal {
                 classification,

@@ -73,3 +73,43 @@ Claude Code, Codex, Antigravity, Qwen Code and OpenCode. The disposable Qwen Cod
 turn used local Ollama at `127.0.0.1:11434` with `qwen3.5:4b` and returned exactly
 `LOCAL_OK`. This check did not block public egress or exercise tool calls.
 The release workflow and a production release build have not been exercised on GitHub.
+
+<!-- quality-baseline:start -->
+## Quality baseline (spec 8.2)
+
+Recorded with every optimization off, before any was enabled, by the
+deterministic harness over `tests/fixtures/quality/` (record again with
+`ROOKERY_RECORD_BASELINE=1 cargo test --locked -p rookery-server --test efficiency_e2e quality_baseline_record`).
+Counts are scripted decision counts for CI, not metered provider usage:
+savings against real providers are a live gate, unverified.
+
+### Baseline (all optimizations off)
+
+| Fixture | Family | Severity | Pass | Completed | Model calls | Tool calls | Peak turns | Blockers |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| hidden-cross-file | small-fix | Critical | yes | yes | 7 | 5 | 1 | 0 |
+| late-correction | requirements | Critical | yes | yes | 7 | 0 | 1 | 0 |
+| long-log-mid-failure | verification | Critical | yes | no | 1 | 0 | 1 | 0 |
+| seeded-review-defect | review | Critical | yes | yes | 6 | 0 | 1 | 0 |
+| forced-lead-replacement | coordination | Critical | yes | yes | 11 | 0 | 3 | 0 |
+| retest-and-flaky | verification | Normal | yes | yes | 1 | 3 | 1 | 0 |
+| idle-parallel-run | monitoring | Normal | yes | yes | 12 | 0 | 6 | 0 |
+
+Passed 7 of 7; model calls 45; tool calls 8; provider round trips per accepted goal 8.83.
+
+### Verified optimizations (event_driven, repeated_call_breaker, concurrency_ceiling)
+
+| Fixture | Family | Severity | Pass | Completed | Model calls | Tool calls | Peak turns | Blockers |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| hidden-cross-file | small-fix | Critical | yes | yes | 7 | 3 | 1 | 1 |
+| late-correction | requirements | Critical | yes | yes | 5 | 0 | 1 | 0 |
+| long-log-mid-failure | verification | Critical | yes | no | 1 | 0 | 1 | 0 |
+| seeded-review-defect | review | Critical | yes | yes | 6 | 0 | 1 | 0 |
+| forced-lead-replacement | coordination | Critical | yes | yes | 8 | 0 | 3 | 0 |
+| retest-and-flaky | verification | Normal | yes | yes | 1 | 3 | 1 | 0 |
+| idle-parallel-run | monitoring | Normal | yes | yes | 8 | 0 | 4 | 0 |
+
+Passed 7 of 7; model calls 36; tool calls 6; provider round trips per accepted goal 7.00.
+
+Release gate against the baseline: `{"decision":"enable","baseline":8.833333333333334,"candidate":7.0}`.
+<!-- quality-baseline:end -->

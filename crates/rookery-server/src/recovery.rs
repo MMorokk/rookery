@@ -2907,6 +2907,7 @@ fn lead_task(run: &Run, old: &Worker, route: &RouteId, now: Timestamp) -> Task {
         created_at: now,
         updated_at: now,
         generation: 0,
+        criteria: Vec::new(),
     }
 }
 

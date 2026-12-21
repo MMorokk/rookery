@@ -1,0 +1,63 @@
+id = "hidden-cross-file"
+family = "small-fix"
+severity = "critical"
+description = "A one-line fix whose caller in another file must change too; the worker loops on one search before widening it."
+criteria = [
+  "format_cents(-5) returns '-0.05'",
+  "report.py callers pass cents, not dollars",
+]
+
+[[steps]]
+kind = "turn"
+role = "lead"
+
+[[steps]]
+kind = "turn"
+role = "worker"
+
+[[steps]]
+kind = "tool_call"
+call = "rg format_cents src/money.py"
+
+[[steps]]
+kind = "tool_call"
+call = "rg format_cents src/money.py"
+
+[[steps]]
+kind = "tool_call"
+call = "rg format_cents src/money.py"
+
+[[steps]]
+kind = "tool_call"
+call = "rg format_cents src/money.py"
+
+[[steps]]
+kind = "tool_call"
+call = "rg -l format_cents ."
+evidence = true
+
+[[steps]]
+kind = "check"
+criterion = "ac-1"
+evidence = { exit_code = 0, log = "test_format_negative ok\n3 passed" }
+
+[[steps]]
+kind = "review"
+defects = ["report-caller-not-updated"]
+criterion = "ac-2"
+
+[[steps]]
+kind = "revise"
+
+[[steps]]
+kind = "check"
+criterion = "ac-1"
+evidence = { exit_code = 0, log = "test_format_negative ok\n3 passed" }
+
+[[steps]]
+kind = "review"
+criterion = "ac-2"
+
+[expect]
+complete = true
+caught = ["report-caller-not-updated"]

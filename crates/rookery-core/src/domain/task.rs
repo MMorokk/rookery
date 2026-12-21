@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::criteria::Criterion;
 use crate::domain::provider::{ComplexityBand, ModelCapability, RiskLevel};
 use crate::domain::state::StateMachine;
 use crate::ids::{RouteId, RunId, TaskId, TaskKey, WorkerId};
@@ -124,6 +125,11 @@ pub struct Task {
     /// existed load as 0.
     #[serde(default)]
     pub generation: u64,
+    /// Acceptance-criteria ledger with stable IDs, alongside `acceptance`
+    /// (spec 8.2). Empty for tasks without one; absent from the serialized
+    /// form then, so existing records and digests are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<Criterion>,
 }
 
 #[cfg(test)]

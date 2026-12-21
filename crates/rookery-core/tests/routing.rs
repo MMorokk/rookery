@@ -87,6 +87,7 @@ impl Fixture {
             created_at: now(),
             updated_at: now(),
             generation: 0,
+            criteria: Vec::new(),
         };
         Self {
             machine,

@@ -191,6 +191,7 @@ fn fixture_ordered(order: Option<&[usize]>) -> F {
         created_at: now(),
         updated_at: now(),
         generation: 0,
+        criteria: Vec::new(),
     };
     F {
         machine,

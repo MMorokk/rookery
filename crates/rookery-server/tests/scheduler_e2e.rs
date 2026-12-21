@@ -1356,6 +1356,7 @@ async fn e2e_local_inference_saturation_queues_without_cloud_fallback() {
         created_at: now,
         updated_at: now,
         generation: 0,
+        criteria: Vec::new(),
     };
     let mut t2 = t1.clone();
     t2.id = TaskId::new();
@@ -1651,6 +1652,7 @@ async fn e2e_restart_reconciliation_marks_interrupted_and_requeues_messages() {
                 created_at: now,
                 updated_at: now,
                 generation: 0,
+                criteria: Vec::new(),
             }])
             .await
             .unwrap();
@@ -1808,6 +1810,7 @@ async fn e2e_dag_cycle_rejected_and_dependency_order_enforced() {
         created_at: now,
         updated_at: now,
         generation: 0,
+        criteria: Vec::new(),
     };
     let mut cyclic_b = cyclic_a.clone();
     cyclic_b.id = id_b;
@@ -1858,6 +1861,7 @@ async fn e2e_dag_cycle_rejected_and_dependency_order_enforced() {
         created_at: now,
         updated_at: now,
         generation: 0,
+        criteria: Vec::new(),
     };
     let mut task_b = task_a.clone();
     task_b.id = id_b;
@@ -2039,6 +2043,7 @@ async fn e2e_plan_gate_blocks_writers_until_approved_and_daemon_stop_checkpoints
             created_at: now,
             updated_at: now,
             generation: 0,
+            criteria: Vec::new(),
         }])
         .await
         .unwrap();
