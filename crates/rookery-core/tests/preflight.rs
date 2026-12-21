@@ -142,6 +142,7 @@ fn usage_report_fields_are_additive_and_absent_when_unset() {
 fn hold(kind: ReservationKind) -> Reservation {
     let t = Timestamp::from_unix_millis(0).unwrap();
     Reservation {
+        price: None,
         id: ReservationId::new(),
         run_id: RunId::new(),
         task_id: None,
@@ -407,4 +408,34 @@ fn outstanding_spend_excludes_what_an_attempt_already_recorded() {
         500 + 1_000
     );
     assert_eq!(outstanding_spend(&[a], |_| 5_000), 0);
+}
+
+// ---- Fix round 2 -----------------------------------------------------------
+
+#[test]
+fn settlement_never_estimates_from_an_unverified_price() {
+    use rookery_core::budget::{estimate_cost, plan_settlement_priced};
+    let money = hold(spend(2_048));
+    for unverified in [
+        ApiPrice {
+            provenance: " ".into(),
+            ..price()
+        },
+        ApiPrice {
+            as_of: String::new(),
+            ..price()
+        },
+    ] {
+        // The router would not rank on this price (no provenance or date),
+        // so settlement must not estimate from it either: the hold stays
+        // charged whole.
+        assert_eq!(estimate_cost(&tokens(1_000, 500), &unverified), None);
+        let s = plan_settlement_priced(
+            std::slice::from_ref(&money),
+            &tokens(1_000, 500),
+            Some(&unverified),
+        );
+        assert_eq!(s.unobserved_spend, Some(Money::usd_micros(2_048)));
+        assert_eq!(s.steps[0].consumed, Some(spend(2_048)));
+    }
 }

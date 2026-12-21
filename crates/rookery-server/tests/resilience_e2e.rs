@@ -139,6 +139,13 @@ if mode.startswith("fail-once:"):
     mode = mode[len("fail-once:"):] if n == 0 else "ok"
 def out(v):
     print(json.dumps(v), flush=True)
+def result(u):
+    # A session cost (Claude Code total_cost_usd) sits beside the usage.
+    extra = {{}}
+    if isinstance(u, dict) and "total_cost_usd" in u:
+        u = dict(u)
+        extra["total_cost_usd"] = u.pop("total_cost_usd")
+    out({{"type": "result", "subtype": "success", "usage": u, **extra}})
 def error_payload(m):
     if m == "quota":
         return {{"message": "quota exhausted"}}
@@ -233,11 +240,15 @@ for raw in sys.stdin:
             time.sleep(1.5)
             out({{"type": "system", "subtype": "init", "session_id": "fixture"}})
         item = items[min(k, len(items) - 1)]
+        if isinstance(item, dict) and "_delay" in item:
+            # Long enough for a test to queue a message for the next turn.
+            item = dict(item)
+            time.sleep(item.pop("_delay"))
         if item == "quota":
             out({{"type": "error", "error": {{"message": "quota exhausted"}}}})
             sys.exit(0)
         out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "ok"}}]}}}})
-        out({{"type": "result", "subtype": "success", "usage": item}})
+        result(item)
         if k >= len(items) - 1:
             sys.exit(0)
         continue
@@ -245,7 +256,7 @@ for raw in sys.stdin:
         out({{"type": "system", "subtype": "init", "session_id": "fixture"}})
         out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "ok"}}]}}}})
         for u in json.loads(m[len("usage-seq:"):]):
-            out({{"type": "result", "subtype": "success", "usage": u}})
+            result(u)
         # Exit after the turn, so a restart finds no live process.
         sys.exit(0)
     if m == "hold":
@@ -7059,5 +7070,461 @@ mod usage_settlement {
             "{:#?}",
             h.messages(run).await
         );
+    }
+
+    // ---- Fix round 2 (Task 10 review) ---------------------------------------
+
+    fn metered_on(
+        name: &'static str,
+        account: &'static str,
+        cost: u32,
+        mode: &'static str,
+    ) -> RouteSpec {
+        RouteSpec {
+            billing: BillingMode::Api,
+            ..claude(name, account, cost, mode)
+        }
+    }
+
+    fn spend_of(
+        rows: &[rookery_core::domain::UsageRecord],
+    ) -> Vec<(Option<RouteId>, u64, Provenance)> {
+        rows.iter()
+            .filter_map(|u| {
+                u.spend
+                    .as_ref()
+                    .map(|(m, p)| (u.route.clone(), m.micros, *p))
+            })
+            .collect()
+    }
+
+    async fn queue_turn(h: &Harness, run: RunId, task: TaskId, route: &str, label: &str) {
+        let worker = wait_for_worker(h, run, route).await;
+        h.state
+            .store
+            .enqueue_message(
+                &NewMessage {
+                    run_id: run,
+                    sender: Actor::Operator,
+                    recipient: worker.id,
+                    task_id: Some(task),
+                    correlation_id: None,
+                    idempotency_key: IdempotencyKey(format!("turn-{label}-{task}")),
+                    kind: MessageKind::Operator,
+                    body: "continue".into(),
+                },
+                h.state.clock.now(),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn diagnostics(state: &DaemonState, run: RunId) -> Vec<String> {
+        state
+            .store
+            .read_events(0, Some(run), 10_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::Diagnostic { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The daemon dies: live workers are killed without settlement and
+    /// their process records stay marked running. Reopens on the same
+    /// state without reconciling.
+    async fn crash_and_reopen(h: Harness) -> (TempDir, DaemonState) {
+        h.state.scheduler.simulate_crash().await;
+        let Harness {
+            dir,
+            state,
+            machine,
+            manifest,
+            ..
+        } = h;
+        drop(state);
+        let state = open_state(&dir.path().join("state"), &machine, &manifest, None).await;
+        (dir, state)
+    }
+
+    async fn held_spend(h: &Harness, run: RunId, route: &str) {
+        let rid = route_id(route);
+        wait_for(Duration::from_secs(20), || async {
+            h.state
+                .store
+                .list_reservations(run, Some(ReservationState::Held))
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| {
+                    r.route.as_ref() == Some(&rid)
+                        && matches!(r.kind, ReservationKind::Spend { .. })
+                })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn resumed_launch_cost_total_above_the_high_water_is_debited_whole() {
+        // Claude Code's total_cost_usd counts one launch, not the provider
+        // session (R32): the replacement's first total (800) is its own
+        // spend, not growth over the first launch's 500.
+        let mut setup = Setup::new(
+            vec![
+                metered_on(
+                    "a",
+                    "acct-a",
+                    1,
+                    r#"cum-turns:[{"input_tokens": 10, "output_tokens": 1, "total_cost_usd": 0.0005}, "quota"]"#,
+                ),
+                metered_on(
+                    "b",
+                    "acct-b",
+                    5,
+                    r#"usage-seq:[{"input_tokens": 10, "output_tokens": 1, "total_cost_usd": 0.0008}]"#,
+                ),
+            ],
+            enabled(),
+        );
+        setup.pools = pool(&["a", "b"]);
+        setup.billing = vec![BillingMode::Api, BillingMode::Api];
+        setup.max_api_usd_micros = 100_000;
+        let h = Harness::start(setup).await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        queue_second_turn(&h, run, ids[0], "a").await;
+        h.wait_run(run, RunState::Completed).await;
+        no_holds(&h.state, run).await;
+        settle().await;
+        assert_eq!(
+            h.recovery(ids[0]).await.unwrap().to_route,
+            Some(route_id("b"))
+        );
+        let reported: Vec<_> = spend_of(&ledger_for(&h.state, run).await)
+            .into_iter()
+            .filter(|(_, _, p)| *p == Provenance::Reported)
+            .collect();
+        assert_eq!(
+            reported,
+            vec![
+                (Some(route_id("a")), 500, Provenance::Reported),
+                (Some(route_id("b")), 800, Provenance::Reported)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn metered_turns_without_cost_are_each_charged_tokens_times_price() {
+        // R33: each turn's tokens x price (1 / 2 USD per Mtok) is charged once
+        // as an estimate when the route reports no cost.
+        let h = Harness::start(metered_setup(
+            r#"cum-turns:[{"input_tokens": 1000, "output_tokens": 500}, {"input_tokens": 500, "output_tokens": 250, "_delay": 1.5}, {"input_tokens": 250, "output_tokens": 0}]"#,
+            100_000,
+        ))
+        .await;
+        let (run, ids) = h.run_tasks(&["metered work"], false).await;
+        queue_turn(&h, run, ids[0], "m", "2").await;
+        wait_for(Duration::from_secs(20), || async {
+            tokens(&ledger_for(&h.state, run).await).len() == 1
+        })
+        .await;
+        queue_turn(&h, run, ids[0], "m", "3").await;
+        wait_for(Duration::from_secs(20), || async {
+            tokens(&ledger_for(&h.state, run).await).len() == 3
+        })
+        .await;
+        no_holds(&h.state, run).await;
+        settle().await;
+        let rows = ledger_for(&h.state, run).await;
+        let turns: Vec<_> = rows
+            .iter()
+            .filter(|u| u.input_tokens.is_some())
+            .map(|u| (u.spend.clone(), u.attempt.is_some()))
+            .collect();
+        assert_eq!(
+            turns,
+            vec![
+                (
+                    Some((Money::usd_micros(2_000), Provenance::Estimated)),
+                    true
+                ),
+                (
+                    Some((Money::usd_micros(1_000), Provenance::Estimated)),
+                    true
+                ),
+                (Some((Money::usd_micros(250), Provenance::Estimated)), true),
+            ]
+        );
+        // The worker's spend is the sum of its turns: settlement adds nothing.
+        let total: u64 = spend_of(&rows).iter().map(|(_, m, _)| m).sum();
+        assert_eq!(total, 3_250);
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_launch_that_died_with_the_daemon_is_settled_at_restart() {
+        let h = Harness::start(metered_setup("progress-hold", 10_000)).await;
+        let (run, _) = h.run_tasks(&["metered work"], false).await;
+        held_spend(&h, run, "m").await;
+        let worker = wait_for_worker(&h, run, "m").await;
+        let process = worker.process.expect("an ordinary launch has a process");
+        let (dir, state) = crash_and_reopen(h).await;
+        state.reconcile_on_startup().await.unwrap();
+        assert!(state
+            .store
+            .list_reservations(run, Some(ReservationState::Held))
+            .await
+            .unwrap()
+            .is_empty());
+        let rows = state.store.list_reservations(run, None).await.unwrap();
+        // Nothing was observed: the whole hold stays charged as an estimate.
+        assert_eq!(spend_rows(&rows), vec![(ReservationState::Consumed, 2_048)]);
+        let estimated: Vec<_> = ledger_for(&state, run)
+            .await
+            .into_iter()
+            .filter(|u| u.spend.is_some())
+            .collect();
+        assert_eq!(estimated.len(), 1);
+        assert_eq!(
+            estimated[0].spend,
+            Some((Money::usd_micros(2_048), Provenance::Estimated))
+        );
+        assert_eq!(
+            estimated[0].attempt,
+            Some(AttemptId::from_uuid(*process.as_uuid())),
+            "settled under the launch's own key"
+        );
+        assert_eq!(estimated[0].worker_id, Some(worker.id));
+        let ledger = ledger_for(&state, run).await;
+        state.reconcile_on_startup().await.unwrap();
+        assert_eq!(
+            state.store.list_reservations(run, None).await.unwrap(),
+            rows
+        );
+        assert_eq!(ledger_for(&state, run).await, ledger);
+        drop(dir);
+    }
+
+    /// A recovery replacement on metered pool member b, launched and still
+    /// running when the daemon dies. Returns the harness, run, task,
+    /// attempt, the first (a) worker and the replacement (b) worker.
+    async fn launched_metered_attempt() -> (Harness, RunId, TaskId, AttemptId, Worker, Worker) {
+        let mut setup = Setup::new(
+            vec![
+                metered_on("a", "acct-a", 1, "quota"),
+                metered_on("b", "acct-b", 5, "progress-hold"),
+            ],
+            enabled(),
+        );
+        setup.pools = pool(&["a", "b"]);
+        setup.billing = vec![BillingMode::Api, BillingMode::Api];
+        setup.max_api_usd_micros = 100_000;
+        let h = Harness::start(setup).await;
+        h.state.scheduler.set_recovery_halt(Some("launched")).await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        let b = wait_for_worker(&h, run, "b").await;
+        held_spend(&h, run, "b").await;
+        let rec = h.recovery(ids[0]).await.unwrap();
+        let attempt = h
+            .state
+            .store
+            .attempt_for(ids[0], rec.generation)
+            .await
+            .unwrap()
+            .unwrap();
+        wait_for(Duration::from_secs(20), || async {
+            h.state
+                .store
+                .attempt_for(ids[0], rec.generation)
+                .await
+                .unwrap()
+                .is_some_and(|a| a.launched)
+        })
+        .await;
+        let a = wait_for_worker(&h, run, "a").await;
+        let first = h.state.store.list_workers(run).await.unwrap()[0].clone();
+        assert_eq!(first.id, a.id, "workers.first() is the original worker");
+        (h, run, ids[0], attempt.attempt, a, b)
+    }
+
+    fn turn_row(
+        run: RunId,
+        task: TaskId,
+        worker: &Worker,
+        route: &str,
+        at: Timestamp,
+    ) -> rookery_core::domain::UsageRecord {
+        rookery_core::domain::UsageRecord {
+            run_id: run,
+            task_id: Some(task),
+            worker_id: Some(worker.id),
+            route: Some(route_id(route)),
+            billing_mode: BillingMode::Api,
+            input_tokens: Some(1_000),
+            output_tokens: Some(500),
+            spend: None,
+            wall_ms: None,
+            local_compute_ms: None,
+            plan_review: false,
+            recorded_at: at,
+            cached_input_tokens: None,
+            image_units: None,
+            tool_calls: None,
+            quota_units: None,
+            cumulative: false,
+            attempt: None,
+            session_id: None,
+            session_totals: None,
+        }
+    }
+
+    fn estimate_on(
+        rows: &[rookery_core::domain::UsageRecord],
+        route: &str,
+    ) -> rookery_core::domain::UsageRecord {
+        let on: Vec<_> = rows
+            .iter()
+            .filter(|u| {
+                u.route == Some(route_id(route))
+                    && matches!(u.spend, Some((_, Provenance::Estimated)))
+            })
+            .cloned()
+            .collect();
+        assert_eq!(on.len(), 1, "{on:#?}");
+        on[0].clone()
+    }
+
+    #[tokio::test]
+    async fn restart_settles_against_the_attempts_own_worker_not_the_first() {
+        let (h, run, task, attempt, a, b) = launched_metered_attempt().await;
+        // Usage recorded without an attempt key (an older daemon): b's turn
+        // and a much larger one on a. Only the attempt's worker counts.
+        let now = h.state.clock.now();
+        for (w, route, input) in [(&b, "b", 1_000), (&a, "a", 90_000)] {
+            let row = rookery_core::domain::UsageRecord {
+                input_tokens: Some(input),
+                ..turn_row(run, task, w, route, now)
+            };
+            h.state.store.record_usage(&row).await.unwrap();
+        }
+        let (dir, state) = crash_and_reopen(h).await;
+        state.reconcile_on_startup().await.unwrap();
+        let est = estimate_on(&ledger_for(&state, run).await, "b");
+        assert_eq!(est.worker_id, Some(b.id));
+        assert_eq!(est.attempt, Some(attempt));
+        // 1000 x 1 + 500 x 2 USD per Mtok.
+        assert_eq!(
+            est.spend,
+            Some((Money::usd_micros(2_000), Provenance::Estimated))
+        );
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn metered_restart_estimates_tokens_times_price_under_the_attempt() {
+        let (h, run, task, attempt, _a, b) = launched_metered_attempt().await;
+        let row = rookery_core::domain::UsageRecord {
+            attempt: Some(attempt),
+            ..turn_row(run, task, &b, "b", h.state.clock.now())
+        };
+        let key = UsageKey {
+            attempt,
+            provider_event: "turn-1".into(),
+        };
+        assert!(h.state.store.record_usage_once(&row, &key).await.unwrap());
+        let (dir, state) = crash_and_reopen(h).await;
+        state.reconcile_on_startup().await.unwrap();
+        assert!(state
+            .store
+            .list_reservations(run, Some(ReservationState::Held))
+            .await
+            .unwrap()
+            .is_empty());
+        let rows = state.store.list_reservations(run, None).await.unwrap();
+        let on_b: Vec<_> = rows
+            .iter()
+            .filter(|r| r.route == Some(route_id("b")))
+            .cloned()
+            .collect();
+        assert_eq!(
+            spend_rows(&on_b),
+            vec![
+                (ReservationState::Released, 48),
+                (ReservationState::Consumed, 2_000)
+            ]
+        );
+        let est = estimate_on(&ledger_for(&state, run).await, "b");
+        assert_eq!(
+            est.spend,
+            Some((Money::usd_micros(2_000), Provenance::Estimated))
+        );
+        assert_eq!(est.attempt, Some(attempt));
+        drop(dir);
+    }
+
+    /// A live process (its own group) with the identity the native runtime
+    /// records, so a restart finds it alive.
+    fn live_identity(
+        child: &std::process::Child,
+    ) -> rookery_core::traits::runtime::ProcessIdentity {
+        let pid = child.id();
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let fields: Vec<&str> = stat
+            .rsplit_once(") ")
+            .unwrap()
+            .1
+            .split_ascii_whitespace()
+            .collect();
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        rookery_core::traits::runtime::ProcessIdentity {
+            kind: RuntimeKind::Native,
+            pid: Some(pid),
+            start_marker: Some(format!("{}:{}", boot.trim(), fields[19])),
+            instance_id: None,
+            group_id: Some(pid),
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_reports_settling_a_launch_whose_process_is_still_running() {
+        use std::os::unix::process::CommandExt;
+        let h = Harness::start(metered_setup("progress-hold", 10_000)).await;
+        let (run, _) = h.run_tasks(&["metered work"], false).await;
+        held_spend(&h, run, "m").await;
+        let worker = wait_for_worker(&h, run, "m").await;
+        let record = h.state.store.list_running_processes().await.unwrap()[0].clone();
+        let (dir, state) = crash_and_reopen(h).await;
+        // The worker outlived the daemon (it is not a child of this one).
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let alive = rookery_core::traits::store::ProcessRecord {
+            id: rookery_core::ids::ProcessId::new(),
+            identity: live_identity(&child),
+            launch_key: format!("{}-outlived", record.launch_key),
+            ..record
+        };
+        state.store.insert_process(&alive).await.unwrap();
+        state.reconcile_on_startup().await.unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(state
+            .store
+            .list_reservations(run, Some(ReservationState::Held))
+            .await
+            .unwrap()
+            .is_empty());
+        let messages = diagnostics(&state, run).await;
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("still running") && m.contains(&worker.id.to_string())),
+            "{messages:#?}"
+        );
+        drop(dir);
     }
 }

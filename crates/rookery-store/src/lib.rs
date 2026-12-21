@@ -118,6 +118,7 @@ async fn reserve_all(
             .admits(&held, request.run_id, &request.kind)
             .map_err(StoreError::CapacityExceeded)?;
         let r = Reservation {
+            price: request.price.clone(),
             id: ReservationId::new(),
             run_id: request.run_id,
             task_id: request.task_id,

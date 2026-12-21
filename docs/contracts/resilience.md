@@ -454,38 +454,61 @@ non-finite is treated as unknown.
 - Debiting: each reported turn goes through `record_usage_once` keyed by the
   launch's settle key: the recovery attempt, or `AttemptId::from_uuid` of
   the launch's process record id (persisted as `Worker.process`). Rows carry
-  that key in `attempt`. Running totals are per **provider session**: a
-  launch seeds its baseline, when its session starts, from the latest
-  `session_totals` recorded for the same task and session (zero for a new
-  session), so a resumed or in-session-switched session debits only its
-  growth. Each cumulative row persists the session's totals as its
+  that key in `attempt`. Cumulative reports (every counter a running total)
+  are per **provider session**: a launch seeds its baseline, when its
+  session starts, from the latest `session_totals` recorded for the same
+  task and session (zero for a new session), so a resumed or
+  in-session-switched session debits only its growth. Each cumulative row
+  persists the session's totals as its
   high-water mark. A total that falls below the baseline is a counter
   reset: the new value is debited whole and a `warn` diagnostic is emitted.
   A cumulative report is keyed by session and totals, so a replay debits
   nothing. Without a known session the baseline is what the launch debited.
-  The daemon never writes a `cumulative` row. Spend is recorded for
-  `BillingMode::Api` routes only.
+  A cost-only running total (`cost_cumulative` without `cumulative`, i.e.
+  Claude Code's `total_cost_usd`) counts from the **launch's** own baseline
+  and is never persisted as a session total (R32): a resumed launch's first
+  total is debited whole. If a harness carried cost over across launches
+  this over-counts; it never under-counts. The daemon never writes a
+  `cumulative` row. Spend is recorded for `BillingMode::Api` routes only. A
+  metered turn that reports tokens but no cost is charged tokens x the
+  launch's hold price as a `Provenance::Estimated` spend on the turn's own
+  row, under the same once-per-turn key (R33), so settlement then sees a
+  known cost and adds nothing.
 - Settlement, once per launch (turn success, exit, drain, stop, restart):
   slots are released; a USD spend hold is `Consumed` with the observed cost
   up to the hold and a separate `Released` row holds the remainder; a quota
   hold consumes the reported quota units up to the hold. An unreported cost
-  is estimated as tokens x the route's verified price (all input at the
-  input price) and charged as a `Provenance::Estimated` row carrying the
-  attempt; only when tokens are unknown too is the whole hold charged. The
-  estimate is written only if a spend hold actually moved out of `Held` in
-  the same transaction. Observed spend beyond the hold is a `warn`
+  is estimated as tokens x the verified price recorded on the spend hold
+  (all input at the input price) and charged as a `Provenance::Estimated`
+  row carrying the attempt; only when tokens are unknown too is the whole
+  hold charged. The estimate is written only if a spend hold actually
+  moved out of `Held` in the same transaction. Observed spend beyond the
+  hold is a `warn`
   diagnostic. A store failure is logged (redacted) and releases the holds.
 - Restart: every held reservation of a task is settled under the same rule,
   except those of a committed recovery attempt that never launched (kept for
   its recovery). A launched attempt settles under its attempt id against its
-  own worker's rows; an ordinary launch under its process-derived key. A
-  worker process still alive at restart is unsupervised, so its holds are
-  settled then too; usage it reports later is not observed.
+  own worker's rows (the earliest worker of its route launched after the
+  intent, never simply the run's first worker); an ordinary launch under
+  its process-derived key, found from the task's latest launched worker
+  when startup reconciliation already cleared the assignment. A worker
+  process still alive at restart is unsupervised, so its holds are settled
+  then too, with a `warn` diagnostic naming the worker; usage it reports
+  later is not observed.
 - Spend gate: an unreconciled overrun or `spent > max_estimated_api_usd_micros`
   rejects metered (API) candidates only; subscription and local routes keep
   routing. `Snapshot.overrun` is recorded spend plus outstanding held spend
   above the limit, where a launch's hold counts only the part its recorded
   spend has not used (no double count before the hold settles).
+- Hold price: `ReservationRequest.price` and `Reservation.price`
+  (`Option<ApiPrice>`, `#[serde(default)]`, omitted when `None`, so
+  existing rows are unchanged) carry the verified price a metered spend hold
+  was estimated at. The router sets it only for a price that passes its
+  provenance and `as_of` check (`budget::verified_price`, shared with
+  ranking). Settlement and per-turn estimates use this price, never the
+  configuration at settlement time; a hold without one (made before this
+  field) charges the whole hold when cost is unreported. `estimate_cost`
+  also refuses an unverified price.
 - Sizing: the context requirement stays the 1024/512 constant.
   `Requirements.hold` (additive, `None` = `input`/`output`) sizes the
   metered hold from `turn_estimate`: the largest measured turn's uncached

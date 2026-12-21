@@ -95,6 +95,7 @@ async fn inference_pool_is_shared_across_runs() {
         jobs.spawn(async move {
             db.reserve(
                 &ReservationRequest {
+                    price: None,
                     run_id: RunId::new(),
                     task_id: None,
                     route: None,
@@ -125,6 +126,7 @@ async fn inference_pool_is_shared_across_runs() {
         .is_err());
     db.reserve(
         &ReservationRequest {
+            price: None,
             run_id: RunId::new(),
             task_id: None,
             route: None,
@@ -225,6 +227,7 @@ async fn bundle_rolls_back_and_task_cas_is_audited() {
     let db = SqliteStore::open(dir.path()).await.unwrap();
     let run = RunId::new();
     let request = ReservationRequest {
+        price: None,
         run_id: run,
         task_id: None,
         route: None,
@@ -344,6 +347,7 @@ async fn route_and_holds_commit_together() {
         decided_at: at(1),
     };
     let r = ReservationRequest {
+        price: None,
         run_id: d.run_id,
         task_id: Some(d.task_id),
         route: d.selected.clone(),
@@ -404,6 +408,7 @@ async fn stale_dispatch_cannot_reuse_quota_or_settled_spend() {
             decided_at: at(1),
         };
         let r = ReservationRequest {
+            price: None,
             run_id,
             task_id: Some(d.task_id),
             route: d.selected.clone(),

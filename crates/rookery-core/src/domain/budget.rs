@@ -151,6 +151,11 @@ pub struct Reservation {
     pub created_at: Timestamp,
     /// Last state change.
     pub updated_at: Timestamp,
+    /// For a metered spend hold: the verified price it was estimated at.
+    /// Settlement estimates unreported cost at this price, not at whatever
+    /// the configuration says by then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<crate::domain::catalog::ApiPrice>,
 }
 
 /// Limits a reservation request is checked against.

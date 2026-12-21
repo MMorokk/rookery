@@ -91,6 +91,7 @@ fn records_round_trip() {
     round_trip(&msg);
 
     let reservation = Reservation {
+        price: None,
         id: ReservationId::new(),
         run_id: run.id,
         task_id: Some(task.id),

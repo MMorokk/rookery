@@ -10,6 +10,7 @@ use rookery_core::timestamp::Timestamp;
 
 fn held(run: RunId, kind: ReservationKind) -> Reservation {
     Reservation {
+        price: None,
         id: ReservationId::new(),
         run_id: run,
         task_id: None,

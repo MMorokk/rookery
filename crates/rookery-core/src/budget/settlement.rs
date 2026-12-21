@@ -125,10 +125,17 @@ pub fn plan_settlement_priced(
     out
 }
 
+/// The price if it is verified: it names its provenance and the date it was
+/// observed. The router ranks and reserves only on such a price, and
+/// settlement estimates only from one.
+pub fn verified_price(price: Option<&ApiPrice>) -> Option<&ApiPrice> {
+    price.filter(|p| !p.provenance.trim().is_empty() && !p.as_of.trim().is_empty())
+}
+
 /// Tokens x verified USD price, rounded up; `None` if either token count is
-/// unknown or the price is not in USD.
+/// unknown, or the price is unverified or not in USD.
 pub fn estimate_cost(observed: &UsageVector, price: &ApiPrice) -> Option<u64> {
-    if price.currency != Currency::usd() {
+    if price.currency != Currency::usd() || verified_price(Some(price)).is_none() {
         return None;
     }
     let total = u128::from(observed.input_tokens?) * u128::from(price.input_micros_per_mtok)

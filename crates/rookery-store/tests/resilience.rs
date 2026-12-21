@@ -227,6 +227,7 @@ async fn dispatch_intent_replay_counts_once() {
     db.insert_tasks(std::slice::from_ref(&t)).await.unwrap();
     db.begin_recovery(&recovery(&t), 0).await.unwrap();
     let hold = ReservationRequest {
+        price: None,
         run_id: run,
         task_id: Some(t.id),
         route: Some("claude-a".parse().unwrap()),
@@ -279,6 +280,7 @@ async fn dispatch_intent_that_overbooks_leaves_nothing_behind() {
     db.insert_tasks(std::slice::from_ref(&t)).await.unwrap();
     db.begin_recovery(&recovery(&t), 0).await.unwrap();
     let hold = ReservationRequest {
+        price: None,
         run_id: run,
         task_id: Some(t.id),
         route: None,
@@ -486,6 +488,7 @@ async fn stale_generation_commit_conflicts_and_reserves_nothing() {
     db.insert_tasks(std::slice::from_ref(&t)).await.unwrap();
     db.begin_recovery(&recovery(&t), 0).await.unwrap();
     let hold = ReservationRequest {
+        price: None,
         run_id: run,
         task_id: Some(t.id),
         route: None,
@@ -778,6 +781,7 @@ async fn settle_attempt_once_consumes_observed_releases_rest_and_survives_reopen
         inference_pools: Default::default(),
     };
     let request = |kind| ReservationRequest {
+        price: None,
         run_id: run,
         task_id: None,
         route: None,
@@ -862,6 +866,7 @@ async fn settlement_writes_the_estimate_only_when_a_spend_hold_moves() {
     let spend = db
         .reserve(
             &ReservationRequest {
+                price: None,
                 run_id: run,
                 task_id: None,
                 route: None,
@@ -901,4 +906,51 @@ async fn settlement_writes_the_estimate_only_when_a_spend_hold_moves() {
         db.list_usage(run).await.unwrap().is_empty(),
         "no spend moved, so nothing is charged"
     );
+}
+
+#[tokio::test]
+async fn a_spend_hold_keeps_the_price_it_was_estimated_at_across_reopen() {
+    use rookery_core::domain::{catalog::ApiPrice, Currency, Money};
+
+    let dir = tempfile::tempdir().unwrap();
+    let run = RunId::new();
+    let price = ApiPrice {
+        currency: Currency::usd(),
+        input_micros_per_mtok: 1_000_000,
+        output_micros_per_mtok: 2_000_000,
+        as_of: "2026-12-01".into(),
+        provenance: "fixture price".into(),
+    };
+    let budget = BudgetLimits {
+        max_workers: 2,
+        max_spend_usd_micros: 10_000,
+        inference_pools: Default::default(),
+    };
+    let id = {
+        let db = SqliteStore::open(dir.path()).await.unwrap();
+        let hold = db
+            .reserve(
+                &ReservationRequest {
+                    run_id: run,
+                    task_id: None,
+                    route: None,
+                    kind: ReservationKind::Spend {
+                        amount: Money::usd_micros(2_048),
+                    },
+                    price: Some(price.clone()),
+                },
+                &budget,
+                at(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hold.price.as_ref(), Some(&price));
+        hold.id
+    };
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let rows = db.list_reservations(run, None).await.unwrap();
+    let hold = rows.iter().find(|r| r.id == id).unwrap();
+    // Settlement prices the hold at what it was estimated at, even if the
+    // configured price changes meanwhile.
+    assert_eq!(hold.price, Some(price));
 }

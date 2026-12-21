@@ -356,11 +356,16 @@ impl<'a> Router<'a> {
             .into_iter()
             .map(|kind| {
                 limits.admits(&self.snapshot.held, task.run_id, &kind)?;
+                // A spend hold keeps the verified price it was estimated at.
+                let price = matches!(kind, ReservationKind::Spend { .. })
+                    .then(|| crate::budget::verified_price(entry.cost.api_price.as_ref()).cloned())
+                    .flatten();
                 Ok(ReservationRequest {
                     run_id: task.run_id,
                     task_id: Some(task.id),
                     route: Some(entry.id.clone()),
                     kind,
+                    price,
                 })
             })
             .collect()

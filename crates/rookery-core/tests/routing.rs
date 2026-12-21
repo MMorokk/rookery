@@ -236,8 +236,9 @@ fn escalation_requires_checkpoint_evidence_permission_and_remaining_budget() {
     // An unreconciled spend overrun stops metered routes only (ruling R31):
     // this escalation is not metered, so it is not gated on spending.
     f.snapshot.overrun = true;
-    assert!(!f.select().decision.reason.contains("reconcile spending"));
+    f.expect(Some(MID));
     f.snapshot.overrun = false;
+    f.expect(Some(MID));
     f.req.escalation.as_mut().unwrap().count = 1;
     f.task.escalations = 1;
     f.expect(None);
@@ -282,6 +283,7 @@ fn unknown_paid_cost_rejected_estimated_spend_distinct_from_observed() {
 fn held_machine_wide_compute_and_run_worker_slots_survive_snapshot_replay() {
     let mut f = Fixture::new();
     let hold = Reservation {
+        price: None,
         id: ReservationId::new(),
         run_id: RunId::new(),
         task_id: None,

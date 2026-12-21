@@ -777,3 +777,34 @@ proptest! {
         prop_assert_eq!(outcome(&base), outcome(&shuffled));
     }
 }
+
+#[test]
+fn spend_overrun_rejects_metered_pool_member_and_selects_subscription() {
+    // B is metered (verified price) and has the most headroom, so it wins
+    // while spending is reconciled. An unreconciled overrun stops metered
+    // routes only (ruling R31): B is rejected on budget and C, a
+    // subscription member, is selected.
+    let mut f = fixture();
+    let b = f
+        .machine
+        .model_routes
+        .get_mut(&id::<RouteId>(OPUS_B))
+        .unwrap();
+    b.billing_mode = BillingMode::Api;
+    b.api_price = Some(ApiPrice {
+        currency: Currency::usd(),
+        input_micros_per_mtok: 1_000_000,
+        output_micros_per_mtok: 2_000_000,
+        as_of: "2026-12-01".into(),
+        provenance: "fixture price".into(),
+    });
+    f.policy.limits.allowed_billing_modes.push(BillingMode::Api);
+    f.policy.limits.max_estimated_api_usd_micros = 1_000_000;
+    f.status(OPUS_B).binding = binding_digest(&f.machine, &id(OPUS_B)).unwrap();
+    f.used("claude-b", Some(0.1));
+    f.used("claude-c", Some(0.5));
+    f.expect(Some(OPUS_B), SwitchTier::PoolRoute);
+    f.snapshot.overrun = true;
+    let d = f.expect(Some(OPUS_C), SwitchTier::PoolRoute);
+    assert_eq!(code(&d, OPUS_B), Some(RejectCode::Budget));
+}

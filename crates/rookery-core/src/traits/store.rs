@@ -355,6 +355,10 @@ pub struct ReservationRequest {
     pub route: Option<RouteId>,
     /// What to hold.
     pub kind: ReservationKind,
+    /// For a metered spend hold: the verified price it was estimated at
+    /// (kept on the reservation for settlement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<crate::domain::catalog::ApiPrice>,
 }
 
 /// Budgets, reservations, usage and routing decisions.

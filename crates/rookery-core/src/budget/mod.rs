@@ -12,7 +12,8 @@ pub use preflight::{
     preflight, protected_reserve, Preflight, PreflightInputs, PreflightRole, ReserveDecision,
 };
 pub use settlement::{
-    plan_settlement, plan_settlement_priced, Settlement, SettlementStep, SETTLEMENT_EVENT,
+    estimate_cost, plan_settlement, plan_settlement_priced, verified_price, Settlement,
+    SettlementStep, SETTLEMENT_EVENT,
 };
 
 use serde::{Deserialize, Serialize};
