@@ -73,6 +73,10 @@ Methods on `RuntimeRecordStore` (so on `Store`); each defaults to
   `limits` is needed to admit the holds.
 - `record_usage_once(usage, key)`: `false` for a duplicate
   `(attempt, provider_event)`.
+- `settle_attempt_once(key, steps, estimated, at)`: settles an attempt's holds
+  in one transaction, keyed like `record_usage_once` with `provider_event =
+  "settlement"`; `false`, changing nothing, once the attempt is settled. See
+  "Usage telemetry, settlement and preflight" below.
 - `record_effect_intent`: same `op` and digest returns the stored record,
   another digest is `Conflict`; `EffectIntent::derive_op` derives `op` from
   task, kind and digest. `set_effect_state` is a CAS;
@@ -421,3 +425,61 @@ non-finite is treated as unknown.
   is gone, gets a reviewer.
 - Live gate unverified: real provider CLIs resuming from a checkpoint
   after an operator stop.
+
+## Usage telemetry, settlement and preflight (spec 8.1, 8.2; EC-05, EC-06, EC-13)
+
+- `UsageReport` and `UsageRecord` gain `cached_input_tokens`, `image_units`,
+  `tool_calls`, `quota_units` (all `Option<u64>`) and `cumulative: bool`.
+  All are `#[serde(default)]` and omitted while unset/false, so existing
+  reports, ledger rows and their JSON are byte-identical.
+- `input_tokens` always includes cached input; `cached_input_tokens` is its
+  cached share and is never added again (`UsageVector::billable_tokens` is
+  input + output). Adapters fold separately reported cache reads/writes
+  (Anthropic `cache_read_input_tokens` / `cache_creation_input_tokens`,
+  opencode `cache.read` / `cache.write`) into `input_tokens`; OpenAI-style
+  `cached_input_tokens` is already inside it. `cumulative`, `image_units`,
+  `tool_calls`, `quota_units` and `cost_usd_micros` on a usage object are
+  the fake-driver shapes. Live gate unverified: whether real harnesses report
+  cumulative totals, cache, image, tool or quota counts or a cost there.
+- `rookery_core::budget` (pure: no inference, network or store):
+  `UsageVector` (eight dimensions, `None` = unknown), `incremental(report,
+  cumulative, recorded)`, `usage_event(turn, report, cumulative)`,
+  `plan_settlement(holds, observed)`, `preflight(inputs)`,
+  `protected_reserve(remaining, liabilities, mandatory)`, `turn_estimate`.
+- Debiting: each reported turn is recorded through `record_usage_once` keyed
+  by the launch's settle key (the recovery attempt, or a fresh `AttemptId`
+  per ordinary launch). An incremental report is keyed `turn-<n>`. A
+  cumulative report is converted to the growth over what the launch already
+  debited and keyed by its running totals (`cumulative-…`), so the same
+  total replayed debits nothing. The daemon never writes a `cumulative`
+  record. Spend is recorded for `BillingMode::Api` routes only.
+- Settlement, once per launch (turn success, exit, drain or stop): slots are
+  released; a USD spend hold is `Consumed` with the observed cost up to the
+  hold and a separate `Released` row holds the remainder; a quota hold
+  consumes the reported quota units up to the hold. Unknown cost consumes
+  the whole spend hold and records the estimate as a usage row with
+  `Provenance::Estimated` (unknown is never free). Observed spend beyond the
+  hold is reported as a `warn` diagnostic. A store failure releases the
+  holds rather than leaving them held.
+- Restart: kept holds of a launched attempt (`hold_in_flight`) whose process
+  (`launch_key = attempt:<id>`) is no longer running are settled once,
+  against the ledger rows of the workers that attempt launched. An attempt
+  whose process is still alive, or that never launched, keeps its holds.
+- `Snapshot.overrun` is true when the run's recorded spend plus its held
+  spend exceeds `max_estimated_api_usd_micros`. Admission keeps that sum
+  within the limit, so only observed spend beyond the estimates reaches it;
+  dispatch stops until the in-flight holds settle.
+- Reservations size a turn by `turn_estimate`: 1024 input / 512 output, or
+  the largest turn the run has measured, whichever is larger.
+- `DryRunReport.preflight: Option<Preflight>` (omitted when absent): roles,
+  low/high range, a separate recovery allowance, unknown dimensions and
+  omitted optional work. Inputs are trusted config (route billing and
+  verified price; candidates that disagree leave billing unknown) and
+  per-turn usage from the same project and team's last 20 runs. No role of a
+  preset is optional by itself. Quota is known only from measured quota
+  reports and money only for metered routes with a verified USD price.
+- `ReserveDecision`: per dimension, `remaining − liabilities − mandatory`.
+  An unknown remaining budget imposes no limit (no verified pressure) and is
+  listed as unknown; a known budget with unknown liabilities or mandatory
+  work leaves optional work nothing; a shortfall lists the dimension and
+  `may_spend` is false for any optional work.
