@@ -280,7 +280,7 @@ impl Driver {
             Err(e) => return Err(e.into()),
         }
         *rec = next;
-        let halt = s.recovery_halt.lock().await.clone();
+        let halt = s.halt_point().await;
         if halt.as_deref() == Some(state_name(&rec.state)) {
             s.halted.lock().await.insert(rec.task);
             return Ok(Some(RecoveryOutcome::Halted));
@@ -290,7 +290,7 @@ impl Driver {
 
     async fn drive(&self, mut rec: RecoveryRecord) -> Result<RecoveryOutcome, ServerError> {
         let s = &self.sched;
-        if s.recovery_halt.lock().await.as_deref() == Some(state_name(&rec.state))
+        if s.halt_point().await.as_deref() == Some(state_name(&rec.state))
             && rec.state == RecoveryState::Draining
         {
             s.halted.lock().await.insert(rec.task);
@@ -479,10 +479,15 @@ impl Driver {
     /// Stop the old worker and verify through the runtime that its process
     /// tree is gone. Returns its workspace when one exists.
     async fn drain(&self, task: &Task) -> Result<Option<Workspace>, String> {
-        let s = &self.sched;
         let Some(worker_id) = task.assigned_worker else {
             return Ok(None);
         };
+        self.drain_worker(worker_id).await
+    }
+
+    /// [`Driver::drain`] for a known worker id.
+    async fn drain_worker(&self, worker_id: WorkerId) -> Result<Option<Workspace>, String> {
+        let s = &self.sched;
         let live = s.live_workers.lock().await.remove(&worker_id);
         let now = s.clock.now();
         let workspace = if let Some(live) = live {
@@ -785,7 +790,7 @@ impl Driver {
             Err(e) => return Err(e.into()),
         };
         // Test seam: die right after the intent commit, before the Reserved write.
-        let halt = s.recovery_halt.lock().await.clone();
+        let halt = s.halt_point().await;
         if halt.as_deref() == Some("committed")
             || halt.as_deref() == Some(format!("committed@{}", rec.generation).as_str())
         {
@@ -1037,13 +1042,33 @@ impl Driver {
                 }
             },
         };
-        let policy = s.effective_policy_for_run(&run).await?;
-        let (role, role_kind) = s
-            .default_role(&policy)
-            .ok_or_else(|| ServerError::invalid_config("no authorized role"))?;
-        let entry = s.route_entry(&policy, rec.run, &to_route).await?;
+        // The policy, role and route are resolved again now: the project may
+        // have changed (e.g. turned local-only) while the daemon was down.
+        // Any failure here fails closed: release the holds and quarantine.
+        let resolved = async {
+            let policy = s.effective_policy_for_run(&run).await?;
+            let (role, role_kind) = s
+                .default_role(&policy)
+                .ok_or_else(|| ServerError::invalid_config("no authorized role"))?;
+            let entry = s.route_entry(&policy, rec.run, &to_route).await?;
+            Ok::<_, ServerError>((policy, role, role_kind, entry))
+        }
+        .await;
+        let (policy, role, role_kind, entry) = match resolved {
+            Ok(v) => v,
+            Err(e) => {
+                self.release_held(rec, &to_route).await;
+                return self
+                    .quarantine(
+                        rec,
+                        format!("route {to_route} is no longer authorized: {}", e.message),
+                    )
+                    .await;
+            }
+        };
         // Test seam: a cancellation arriving in the window before the recheck.
-        if s.recovery_halt.lock().await.as_deref() == Some("cancel-before-launch") {
+        #[cfg(feature = "test-seams")]
+        if s.halt_point().await.as_deref() == Some("cancel-before-launch") {
             let _ = s
                 .stop_run(rec.run, rookery_core::api::operator::StopMode::StopWorkers)
                 .await;
@@ -1163,10 +1188,7 @@ impl Driver {
                             // Fail closed: the replacement must not keep running
                             // while its recovery waits for review. Stop and
                             // verify it like the old writer.
-                            let stopped = match s.store.get_task(rec.task).await {
-                                Ok(t) => self.drain(&t).await.err(),
-                                Err(e) => Some(e.to_string()),
-                            };
+                            let stopped = self.drain_worker(worker).await.err();
                             let extra = stopped
                                 .map(|r| format!("; replacement could not be stopped: {r}"))
                                 .unwrap_or_default();
@@ -1181,7 +1203,7 @@ impl Driver {
                         }
                     }
                 }
-                if s.recovery_halt.lock().await.as_deref() == Some("launched") {
+                if s.halt_point().await.as_deref() == Some("launched") {
                     s.drop_ack(attempt.attempt).await;
                     s.halted.lock().await.insert(rec.task);
                     return Ok(RecoveryOutcome::Halted);

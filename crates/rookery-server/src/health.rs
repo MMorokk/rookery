@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use rookery_core::config::ResiliencePolicy;
 use rookery_core::domain::provider::ProviderKind;
+use rookery_core::domain::run::RunState;
 use rookery_core::domain::StateMachine;
 use rookery_core::ids::{AccountRef, ProfileName, RunId};
 use rookery_core::resilience::{
@@ -16,7 +17,7 @@ use rookery_core::resilience::{
 };
 use rookery_core::timestamp::Timestamp;
 use rookery_core::traits::adapter::FailureClass;
-use rookery_core::traits::store::{RunStore, RuntimeRecordStore};
+use rookery_core::traits::store::{RunStore, RuntimeRecordStore, StoreError};
 use rookery_core::traits::Clock;
 use rookery_store::SqliteStore;
 use sha2::{Digest, Sha256};
@@ -127,10 +128,42 @@ fn blocks(
             .is_none_or(|m| Some(m) == model)
 }
 
+/// The storage the registry writes through: cooldown rows plus the state of
+/// the runs that own pauses.
+#[async_trait::async_trait]
+pub(crate) trait HealthStore: Send + Sync {
+    async fn list_cooldowns(&self) -> Result<Vec<CooldownRecord>, StoreError>;
+    async fn upsert_cooldown(&self, rec: &CooldownRecord) -> Result<(), StoreError>;
+    /// The run's state; `None` when the run does not exist.
+    async fn run_state(&self, run: RunId) -> Result<Option<RunState>, StoreError>;
+}
+
+#[async_trait::async_trait]
+impl HealthStore for SqliteStore {
+    async fn list_cooldowns(&self) -> Result<Vec<CooldownRecord>, StoreError> {
+        RuntimeRecordStore::list_cooldowns(self).await
+    }
+    async fn upsert_cooldown(&self, rec: &CooldownRecord) -> Result<(), StoreError> {
+        RuntimeRecordStore::upsert_cooldown(self, rec).await
+    }
+    async fn run_state(&self, run: RunId) -> Result<Option<RunState>, StoreError> {
+        match self.get_run(run).await {
+            Ok(r) => Ok(Some(r.state)),
+            Err(StoreError::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// Persisted health of quota buckets plus the latest usage reports.
 pub struct Registry {
-    store: Arc<SqliteStore>,
+    store: Arc<dyn HealthStore>,
     clock: Arc<dyn Clock>,
+    /// Serializes every writer (ruling R22): each one holds it across its
+    /// read, merge, store upsert and map insert, so a writer in flight can
+    /// neither resurrect a released owner nor lose a concurrent one. The std
+    /// mutexes below are only held for short, synchronous sections.
+    writer: tokio::sync::Mutex<()>,
     records: Mutex<BTreeMap<QuotaBucket, CooldownRecord>>,
     usage: Mutex<BTreeMap<ProfileName, (QuotaBucket, AccountUsage)>>,
 }
@@ -138,15 +171,27 @@ pub struct Registry {
 impl Registry {
     /// Load the persisted bucket health.
     pub async fn load(store: Arc<SqliteStore>, clock: Arc<dyn Clock>) -> Result<Self, ServerError> {
+        Self::load_with(store, clock).await
+    }
+
+    pub(crate) async fn load_with(
+        store: Arc<dyn HealthStore>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, ServerError> {
         // Fail closed: unreadable health must not read as "everything is fine".
         let mut rows = store.list_cooldowns().await?;
-        // Owners whose run ended while the daemon was down never release: prune.
+        // Only a run that is paused, or interrupted by a restart, can still
+        // be resumed and release its entry. Any other owner (ended while the
+        // daemon was down, resumed in a race, or unknown) would block the
+        // bucket forever: prune it. A lookup error fails the load (closed).
         for r in rows.iter_mut().filter(|r| !r.pause_owners.is_empty()) {
             let mut live = Vec::new();
             for o in &r.pause_owners {
-                match store.get_run(*o).await {
-                    Ok(run) if run.state.is_terminal() => {}
-                    _ => live.push(*o),
+                if matches!(
+                    store.run_state(*o).await?,
+                    Some(RunState::Paused | RunState::Interrupted)
+                ) {
+                    live.push(*o);
                 }
             }
             if live.len() != r.pause_owners.len() {
@@ -161,6 +206,7 @@ impl Registry {
         Ok(Self {
             store,
             clock,
+            writer: tokio::sync::Mutex::new(()),
             records: Mutex::new(rows.into_iter().map(|r| (r.bucket.clone(), r)).collect()),
             usage: Mutex::new(BTreeMap::new()),
         })
@@ -172,6 +218,7 @@ impl Registry {
 
     /// Persist a writer's record. Pause owners are never erased by another
     /// writer: they are carried forward and keep the pause open-ended.
+    /// The caller holds `writer`.
     async fn persist(&self, mut rec: CooldownRecord) -> Result<CooldownRecord, ServerError> {
         let carried = self
             .records()
@@ -189,6 +236,7 @@ impl Registry {
         self.persist_raw(rec).await
     }
 
+    /// Write through, then publish to readers. The caller holds `writer`.
     async fn persist_raw(&self, rec: CooldownRecord) -> Result<CooldownRecord, ServerError> {
         self.store.upsert_cooldown(&rec).await?;
         self.records().insert(rec.bucket.clone(), rec.clone());
@@ -206,6 +254,7 @@ impl Registry {
             .bucket
             .clone()
             .ok_or_else(|| ServerError::internal("incident without a quota bucket"))?;
+        let _writer = self.writer.lock().await;
         let previous = self.records().get(&bucket).cloned();
         let rec = cooldown_for(
             previous.as_ref(),
@@ -221,16 +270,30 @@ impl Registry {
     /// pool; ruling R22): the pre-resilience behaviour, persisted. The bucket
     /// is owned per (bucket, run) and never expires on its own; only the
     /// owners resuming ([`Registry::release_run`]) end it.
+    ///
+    /// A run that is already terminal released its entries and can never
+    /// resume, so nothing is written for it (`Ok(None)`). The check runs under
+    /// the writer lock: a terminal transition followed by `release_run` is
+    /// ordered either before it (skipped here) or after it (released there).
     pub async fn record_pause(
         &self,
         incident: &IncidentReport,
         policy: &ResiliencePolicy,
         run: RunId,
-    ) -> Result<CooldownRecord, ServerError> {
+    ) -> Result<Option<CooldownRecord>, ServerError> {
         let bucket = incident
             .bucket
             .clone()
             .ok_or_else(|| ServerError::internal("incident without a quota bucket"))?;
+        let _writer = self.writer.lock().await;
+        if self
+            .store
+            .run_state(run)
+            .await?
+            .is_some_and(|s| s.is_terminal())
+        {
+            return Ok(None);
+        }
         let previous = self.records().get(&bucket).cloned();
         let mut rec = cooldown_for(
             previous.as_ref(),
@@ -247,16 +310,22 @@ impl Registry {
         if !rec.pause_owners.contains(&run) {
             rec.pause_owners.push(run);
         }
-        self.persist(rec).await
+        self.persist(rec).await.map(Some)
     }
 
-    /// Resuming `run` removes only its own pause entries; a bucket becomes
-    /// healthy when its last owner is gone.
+    /// Resuming (or ending) `run` removes only its own pause entries; a
+    /// bucket becomes healthy when its last owner is gone.
+    ///
+    /// Accepted trade-off: while owners remain, every writer's `until` is
+    /// forced to `None`, so releasing the last owner also discards any real
+    /// cooldown a resilience-on writer merged in meanwhile. The bucket opens
+    /// at once and costs at most one extra failure, which records it again.
     pub async fn release_run(&self, run: RunId) -> Result<(), ServerError> {
+        let _writer = self.writer.lock().await;
         let owned: Vec<CooldownRecord> = self
             .records()
             .values()
-            .filter(|r| r.until.is_none() && r.pause_owners.contains(&run))
+            .filter(|r| r.pause_owners.contains(&run))
             .cloned()
             .collect();
         for mut r in owned {
@@ -302,6 +371,7 @@ impl Registry {
                 format!("approaching limit: used {used:.3} reached handoff point {cap:.3}")
             },
         );
+        let _writer = self.writer.lock().await;
         let previous = self
             .records()
             .get(&bucket)
@@ -327,6 +397,7 @@ impl Registry {
     /// A turn succeeded on `bucket`: an expired cooldown becomes healthy and
     /// its failure count resets. An active cooldown is left alone.
     pub async fn mark_healthy(&self, bucket: &QuotaBucket) -> Result<(), ServerError> {
+        let _writer = self.writer.lock().await;
         let now = self.clock.now();
         let rec = {
             let records = self.records();
@@ -455,6 +526,216 @@ mod tests {
             enabled: true,
             ..Default::default()
         }
+    }
+
+    /// In-memory [`HealthStore`] whose next upsert can be held at a gate, so
+    /// a test decides exactly how two writers interleave.
+    #[derive(Default)]
+    struct GatedStore {
+        rows: std::sync::Mutex<BTreeMap<QuotaBucket, CooldownRecord>>,
+        runs: std::sync::Mutex<BTreeMap<RunId, RunState>>,
+        /// When set, the next upsert parks here until released.
+        gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+        entered: tokio::sync::Notify,
+    }
+
+    impl GatedStore {
+        fn arm(&self) -> Arc<tokio::sync::Notify> {
+            let n = Arc::new(tokio::sync::Notify::new());
+            *self.gate.lock().unwrap() = Some(Arc::clone(&n));
+            n
+        }
+        fn set_run(&self, run: RunId, state: RunState) {
+            self.runs.lock().unwrap().insert(run, state);
+        }
+        fn owners(&self) -> Vec<RunId> {
+            self.rows
+                .lock()
+                .unwrap()
+                .get(&bucket())
+                .map(|r| r.pause_owners.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HealthStore for GatedStore {
+        async fn list_cooldowns(&self) -> Result<Vec<CooldownRecord>, StoreError> {
+            Ok(self.rows.lock().unwrap().values().cloned().collect())
+        }
+        async fn upsert_cooldown(&self, rec: &CooldownRecord) -> Result<(), StoreError> {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let released = gate.notified();
+                self.entered.notify_one();
+                released.await;
+            }
+            self.rows
+                .lock()
+                .unwrap()
+                .insert(rec.bucket.clone(), rec.clone());
+            Ok(())
+        }
+        async fn run_state(&self, run: RunId) -> Result<Option<RunState>, StoreError> {
+            Ok(self.runs.lock().unwrap().get(&run).copied())
+        }
+    }
+
+    fn clock() -> Arc<dyn Clock> {
+        Arc::new(rookery_core::traits::ManualClock::new(at(0)))
+    }
+
+    async fn registry(store: &Arc<GatedStore>) -> Arc<Registry> {
+        let dyn_store: Arc<dyn HealthStore> = Arc::clone(store) as Arc<dyn HealthStore>;
+        Arc::new(Registry::load_with(dyn_store, clock()).await.unwrap())
+    }
+
+    /// Let every spawned task run as far as it can (current-thread runtime).
+    async fn let_others_run() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_in_flight_cannot_resurrect_a_released_owner() {
+        let store = Arc::new(GatedStore::default());
+        let reg = registry(&store).await;
+        let run1 = RunId::new();
+        store.set_run(run1, RunState::Paused);
+        reg.record_pause(
+            &incident(FailureClass::QuotaExhausted, None),
+            &policy(),
+            run1,
+        )
+        .await
+        .unwrap();
+        // A resilience-on writer reads [run1] and parks inside its upsert.
+        let gate = store.arm();
+        let writer = {
+            let reg = Arc::clone(&reg);
+            tokio::spawn(async move {
+                reg.record(&incident(FailureClass::QuotaExhausted, None), &policy())
+                    .await
+                    .unwrap();
+            })
+        };
+        store.entered.notified().await;
+        // Run 1 resumes meanwhile and releases its entry.
+        store.set_run(run1, RunState::Running);
+        let release = {
+            let reg = Arc::clone(&reg);
+            tokio::spawn(async move { reg.release_run(run1).await.unwrap() })
+        };
+        let_others_run().await;
+        gate.notify_one();
+        writer.await.unwrap();
+        release.await.unwrap();
+        assert!(store.owners().is_empty(), "{:?}", store.owners());
+        assert!(reg
+            .cooldowns()
+            .iter()
+            .all(|r| !r.pause_owners.contains(&run1)));
+    }
+
+    #[tokio::test]
+    async fn concurrent_pauses_keep_both_owners() {
+        let store = Arc::new(GatedStore::default());
+        let reg = registry(&store).await;
+        let (run1, run2) = (RunId::new(), RunId::new());
+        store.set_run(run1, RunState::Running);
+        store.set_run(run2, RunState::Running);
+        let gate = store.arm();
+        let first = {
+            let reg = Arc::clone(&reg);
+            tokio::spawn(async move {
+                reg.record_pause(
+                    &incident(FailureClass::QuotaExhausted, None),
+                    &policy(),
+                    run1,
+                )
+                .await
+                .unwrap();
+            })
+        };
+        store.entered.notified().await;
+        let second = {
+            let reg = Arc::clone(&reg);
+            tokio::spawn(async move {
+                reg.record_pause(
+                    &incident(FailureClass::QuotaExhausted, None),
+                    &policy(),
+                    run2,
+                )
+                .await
+                .unwrap();
+            })
+        };
+        let_others_run().await;
+        gate.notify_one();
+        first.await.unwrap();
+        second.await.unwrap();
+        let mut owners = store.owners();
+        owners.sort();
+        let mut want = vec![run1, run2];
+        want.sort();
+        assert_eq!(owners, want);
+        let in_memory = reg.cooldowns()[0].pause_owners.len();
+        assert_eq!(in_memory, 2);
+    }
+
+    #[tokio::test]
+    async fn a_pause_for_a_terminal_run_adds_no_owner() {
+        let store = Arc::new(GatedStore::default());
+        let reg = registry(&store).await;
+        let run = RunId::new();
+        store.set_run(run, RunState::Canceled);
+        let _ = reg
+            .record_pause(
+                &incident(FailureClass::QuotaExhausted, None),
+                &policy(),
+                run,
+            )
+            .await
+            .unwrap();
+        assert!(store.owners().is_empty(), "{:?}", store.owners());
+        assert!(reg.is_available(&bucket()));
+    }
+
+    #[tokio::test]
+    async fn load_keeps_only_owners_whose_run_is_paused_or_interrupted() {
+        let store = Arc::new(GatedStore::default());
+        let (paused, interrupted, running, done, missing) = (
+            RunId::new(),
+            RunId::new(),
+            RunId::new(),
+            RunId::new(),
+            RunId::new(),
+        );
+        store.set_run(paused, RunState::Paused);
+        store.set_run(interrupted, RunState::Interrupted);
+        store.set_run(running, RunState::Running);
+        store.set_run(done, RunState::Completed);
+        let mut rec = cooldown_for(
+            None,
+            &incident(FailureClass::QuotaExhausted, None),
+            bucket(),
+            &policy(),
+            at(0),
+        );
+        rec.until = None;
+        rec.pause_owners = vec![paused, running, done, missing, interrupted];
+        store.upsert_cooldown(&rec).await.unwrap();
+        let _reg = registry(&store).await;
+        assert_eq!(store.owners(), vec![paused, interrupted]);
+
+        // Only live-run owners gone: the bucket opens.
+        let mut rec2 = rec.clone();
+        rec2.pause_owners = vec![running, missing];
+        store.upsert_cooldown(&rec2).await.unwrap();
+        let reg = registry(&store).await;
+        assert!(store.owners().is_empty());
+        assert!(reg.is_available(&bucket()));
     }
 
     #[test]

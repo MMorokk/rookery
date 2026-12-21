@@ -190,6 +190,7 @@ pub struct Scheduler {
     journals: Mutex<HashMap<WorkerId, String>>,
     /// Test seam: stop the driver after persisting this state (simulates a
     /// daemon dying there); halted tasks are not resumed by this process.
+    #[cfg(feature = "test-seams")]
     pub(crate) recovery_halt: Mutex<Option<String>>,
     pub(crate) halted: Mutex<HashSet<TaskId>>,
     /// Wakes the capacity timer early (new waits, freed slots).
@@ -241,6 +242,7 @@ impl Scheduler {
             acks: Mutex::new(HashMap::new()),
             ack_timeout: Mutex::new(Duration::from_secs(30)),
             journals: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-seams")]
             recovery_halt: Mutex::new(None),
             halted: Mutex::new(HashSet::new()),
             wake_notify: Arc::new(tokio::sync::Notify::new()),
@@ -878,6 +880,7 @@ impl Scheduler {
             {
                 // A finished run owns no pause (ruling R22).
                 let _ = self.health.release_run(run_id).await;
+                self.after_pause_release().await;
                 let _ = self
                     .events
                     .emit(
@@ -2907,6 +2910,14 @@ impl Scheduler {
         Ok(updated)
     }
 
+    /// A pause entry was released (run ended, startup prune): reopened buckets
+    /// let quota waits of other running runs go back to the queue, and the
+    /// capacity timer re-evaluates (ruling R22).
+    async fn after_pause_release(self: &Arc<Self>) {
+        self.requeue_unblocked_quota_waits().await;
+        self.wake_notify.notify_one();
+    }
+
     /// After a pause is released, tasks of running runs that waited on a
     /// bucket that is open again go back to the queue (ruling R22).
     async fn requeue_unblocked_quota_waits(self: &Arc<Self>) {
@@ -2953,7 +2964,7 @@ impl Scheduler {
     }
 
     pub async fn stop_run(
-        &self,
+        self: &Arc<Self>,
         run_id: RunId,
         mode: StopMode,
     ) -> Result<(Run, String), ServerError> {
@@ -3045,6 +3056,7 @@ impl Scheduler {
 
         if final_run.state.is_terminal() {
             let _ = self.health.release_run(run_id).await;
+            self.after_pause_release().await;
         }
 
         let msg = match mode {
@@ -3133,7 +3145,7 @@ impl Scheduler {
         })
     }
 
-    pub async fn stop_daemon(&self, mode: StopMode) -> Result<StopReport, ServerError> {
+    pub async fn stop_daemon(self: &Arc<Self>, mode: StopMode) -> Result<StopReport, ServerError> {
         let runs = self.store.list_runs(&RunFilter::default()).await?;
         let mut checkpointed = 0u32;
         let mut terminated = 0u32;
@@ -3171,7 +3183,7 @@ impl Scheduler {
 
     /// Invoked whenever a security scope is revised or revoked: immediately
     /// stops workers and pauses affected cybersecurity runs.
-    pub async fn on_scope_changed(&self, scope_id: ScopeId) -> Result<(), ServerError> {
+    pub async fn on_scope_changed(self: &Arc<Self>, scope_id: ScopeId) -> Result<(), ServerError> {
         let runs = self.store.list_runs(&RunFilter::default()).await?;
         for run in runs {
             if run.state.is_terminal() || run.mode != RunMode::Cybersecurity {
@@ -3195,7 +3207,7 @@ impl Scheduler {
 
     /// Reconcile persisted running processes, active runs, and unacked messages
     /// after a daemon crash/restart. Never kills based on stale PID alone.
-    pub async fn reconcile_on_startup(&self) -> Result<ReconcileReport, ServerError> {
+    pub async fn reconcile_on_startup(self: &Arc<Self>) -> Result<ReconcileReport, ServerError> {
         let now = self.clock.now();
         let mut report = ReconcileReport::default();
 
@@ -3281,6 +3293,10 @@ impl Scheduler {
                 }
             }
         }
+
+        // The health registry pruned stale pause owners when it loaded: let
+        // any wait on a bucket that reopened go back to the queue.
+        self.after_pause_release().await;
 
         Ok(report)
     }
@@ -3473,9 +3489,22 @@ impl Scheduler {
     /// Test seam: make the recovery driver stop right after persisting the
     /// named state (`draining`, `checkpointed`, `reserved`, `restoring`), as if
     /// the daemon died there. `None` clears it.
-    #[doc(hidden)]
+    /// Compiled only with the `test-seams` feature (tests).
+    #[cfg(feature = "test-seams")]
     pub async fn set_recovery_halt(&self, state: Option<&str>) {
         *self.recovery_halt.lock().await = state.map(str::to_owned);
+    }
+
+    /// The armed recovery halt point; always `None` without `test-seams`.
+    pub(crate) async fn halt_point(&self) -> Option<String> {
+        #[cfg(feature = "test-seams")]
+        {
+            self.recovery_halt.lock().await.clone()
+        }
+        #[cfg(not(feature = "test-seams"))]
+        {
+            None
+        }
     }
 
     /// The run's effective resilience policy (defaults: disabled).

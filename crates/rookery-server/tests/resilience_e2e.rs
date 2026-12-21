@@ -1474,6 +1474,69 @@ async fn resume_run_does_not_clear_other_runs_pauses() {
 }
 
 #[tokio::test]
+async fn stopping_the_last_other_owner_requeues_a_resumed_runs_quota_wait() {
+    // Resilience off: both runs own the pause on one account (ruling R22).
+    let h = Harness::start(Setup::new(
+        vec![claude("a", "acct-a", 1, "delay-quota")],
+        None,
+    ))
+    .await;
+    let (run1, ids1) = h.run_tasks(&["first run"], false).await;
+    let (run2, ids2) = h.run_tasks(&["second run"], false).await;
+    for (run, id) in [(run1, ids1[0]), (run2, ids2[0])] {
+        h.wait_task(id, |t| t.state == TaskState::Waiting(WaitReason::Quota))
+            .await;
+        wait_for(Duration::from_secs(5), || async {
+            h.state.store.get_run(run).await.unwrap().state == RunState::Paused
+        })
+        .await;
+    }
+    h.set_mode("a", "ok");
+    // Run 1 resumes, but run 2 still owns the pause: its task waits again.
+    h.state.scheduler.resume_run(run1).await.unwrap();
+    settle().await;
+    assert_eq!(
+        h.task(ids1[0]).await.state,
+        TaskState::Waiting(WaitReason::Quota)
+    );
+    assert_eq!(
+        h.state.store.get_run(run1).await.unwrap().state,
+        RunState::Running
+    );
+    // Stopping run 2 releases the last entry: run 1's task must not stay stuck.
+    h.state
+        .scheduler
+        .stop_run(run2, StopMode::StopWorkers)
+        .await
+        .unwrap();
+    h.wait_run(run1, RunState::Completed).await;
+}
+
+#[tokio::test]
+async fn load_prunes_owners_whose_run_is_not_paused() {
+    let h = Harness::start(Setup::new(vec![claude("a", "acct-a", 1, "quota")], None)).await;
+    let (run1, ids1) = h.run_tasks(&["first run"], false).await;
+    h.wait_task(ids1[0], |t| {
+        t.state == TaskState::Waiting(WaitReason::Quota)
+    })
+    .await;
+    wait_for(Duration::from_secs(5), || async {
+        h.state.store.get_run(run1).await.unwrap().state == RunState::Paused
+    })
+    .await;
+    // A stale owner (a run that does not exist) sits next to the real one.
+    let mut rec = h.state.store.list_cooldowns().await.unwrap()[0].clone();
+    let ghost = RunId::new();
+    rec.pause_owners.push(ghost);
+    h.state.store.upsert_cooldown(&rec).await.unwrap();
+    let (_dir, state) = kill_and_reopen(h, None).await;
+    let owners = state.store.list_cooldowns().await.unwrap()[0]
+        .pause_owners
+        .clone();
+    assert_eq!(owners, vec![run1]);
+}
+
+#[tokio::test]
 async fn pause_owner_survives_other_writers_on_the_bucket() {
     let mut setup = Setup::new(vec![claude("a", "acct-a", 1, "ok")], None);
     setup.manual_clock = true;
@@ -2150,13 +2213,41 @@ async fn restore_never_launches_on_cloud_under_a_local_only_policy() {
         }
     })
     .await;
-    let _ = state.scheduler.resume_run(run).await;
+    // Running again, without dispatching (the driver is driven by hand).
+    state
+        .store
+        .transition_run(
+            run,
+            RunState::Interrupted,
+            RunState::Running,
+            state.clock.now(),
+        )
+        .await
+        .unwrap();
     let outcome = state.scheduler.recovery_driver().resume(ids[0]).await;
-    // Either the recheck quarantines or the policy no longer authorizes the
-    // routes at all and the driver fails closed with an error. Never a launch.
+    // Fail closed: quarantined for review, holds released, an event emitted.
     assert!(
-        matches!(&outcome, Err(_) | Ok(RecoveryOutcome::NeedsReview { .. })),
+        matches!(&outcome, Ok(RecoveryOutcome::NeedsReview { .. })),
         "{outcome:?}"
+    );
+    let rec = state.store.get_recovery(ids[0]).await.unwrap().unwrap();
+    assert!(
+        matches!(rec.state, RecoveryState::NeedsReview { .. }),
+        "{:?}",
+        rec.state
+    );
+    assert!(state
+        .store
+        .list_reservations(run, Some(ReservationState::Held))
+        .await
+        .unwrap()
+        .is_empty());
+    let events = state.store.read_events(0, Some(run), 10_000).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| format!("{:?}", e.kind).contains("recovery needs review")),
+        "{events:#?}"
     );
     settle().await;
     assert!(!dir.path().join("bin/b/count").exists(), "b never started");
