@@ -1439,6 +1439,8 @@ async fn create_run(
         updated_at: now,
         coordinator_generation: 0,
         lead_ack: None,
+        // A run is created to execute: once its plan is approved (ruling R26).
+        execute_on_approval: true,
     };
 
     state.store.insert_run(&run).await?;
@@ -1846,6 +1848,7 @@ async fn create_plan(
             updated_at: now,
             coordinator_generation: 0,
             lead_ack: None,
+            execute_on_approval: false,
         };
         state.store.insert_run(&run).await?;
         let planning = state

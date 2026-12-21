@@ -107,6 +107,8 @@ pub struct DebateParts {
     pub questions: Vec<ClarificationQuestion>,
     /// Stored operator decisions.
     pub decisions: Vec<Decision>,
+    /// The run's plan-review mode: a run-level `On` keeps review mandatory.
+    pub review_mode: PlanReviewMode,
 }
 
 /// A checkpoint of trusted planning state. Only the daemon can create approvals.
@@ -186,11 +188,12 @@ impl Debate {
             findings,
             questions,
             decisions,
+            review_mode,
         } = parts;
         let mut debate = Self::new(
             policy,
             lead,
-            policy.plan_review.mode == PlanReviewMode::On,
+            policy.plan_review.mode == PlanReviewMode::On || review_mode == PlanReviewMode::On,
             policy.limits.max_estimated_api_usd_micros,
             now,
         );

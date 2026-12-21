@@ -117,6 +117,11 @@ pub struct Run {
     /// so a restart keeps the acknowledged lead. Omitted while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_ack: Option<LeadAck>,
+    /// Created to execute its plan once approved (ruling R26); a plan-only
+    /// planning run is not. Durable, so a restart keeps it. Omitted while
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub execute_on_approval: bool,
 }
 
 /// A durable lead acknowledgement.
@@ -174,14 +179,19 @@ mod tests {
             updated_at: t,
             coordinator_generation: 0,
             lead_ack: None,
+            execute_on_approval: false,
         };
         let old = serde_json::to_value(&run).unwrap();
         assert!(old.get("coordinator_generation").is_none());
         assert!(old.get("lead_ack").is_none());
+        assert!(old.get("execute_on_approval").is_none());
         let back: Run = serde_json::from_value(old).unwrap();
         assert_eq!(back, run);
         run.coordinator_generation = 2;
+        run.execute_on_approval = true;
         let new = serde_json::to_value(&run).unwrap();
         assert_eq!(new["coordinator_generation"], 2);
+        assert_eq!(new["execute_on_approval"], true);
+        assert_eq!(serde_json::from_value::<Run>(new).unwrap(), run);
     }
 }

@@ -644,8 +644,13 @@ impl WorkerBroker {
             .store
             .transition_task(task_id, TaskState::PendingReview, target, now)
             .await?;
-        // The review is complete: the next commit is reviewed afresh.
-        gates.remove(&task_id);
+        // The review is complete: the gate is closed (a tombstone, never
+        // removed), so no former reviewer can review a later commit it was
+        // never dispatched for. The next commit opens a new epoch.
+        if let Some(g) = gates.get_mut(&task_id) {
+            g.worker = None;
+            g.replacing = false;
+        }
         drop(gates);
         self.state
             .events

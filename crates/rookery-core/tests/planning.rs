@@ -345,6 +345,7 @@ fn parts(d: &Debate, lead: WorkerId, revisions: Vec<PlanRevision>) -> DebatePart
         findings: d.findings().to_vec(),
         questions: d.questions().to_vec(),
         decisions: d.decisions().to_vec(),
+        review_mode: PlanReviewMode::Off,
     }
 }
 
@@ -409,4 +410,17 @@ fn restored_debate_re_earns_an_unrecorded_review() {
         .is_err());
     r.propose(lead, &draft(0).to_string(), b, &p, false, now())
         .unwrap();
+}
+
+#[test]
+fn restored_debate_keeps_a_run_level_review_override() {
+    // The team policy leaves review off; the run turned it on.
+    let (mut d, lead, b, p) = fixture(PlanReviewMode::Off, false);
+    d.propose(lead, &draft(0).to_string(), b, &p, false, now())
+        .unwrap();
+    let revisions = vec![d.latest().unwrap().clone()];
+    let mut on = parts(&d, lead, revisions);
+    on.review_mode = PlanReviewMode::On;
+    let r = Debate::restore(&p, on, now());
+    assert_eq!(r.plan().state, PlanState::ReviewPending);
 }

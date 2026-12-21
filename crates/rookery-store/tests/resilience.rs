@@ -637,6 +637,7 @@ fn run(id: RunId) -> rookery_core::domain::run::Run {
         updated_at: at(0),
         coordinator_generation: 0,
         lead_ack: None,
+        execute_on_approval: false,
     }
 }
 

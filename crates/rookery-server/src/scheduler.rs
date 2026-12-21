@@ -21,7 +21,7 @@ use rookery_core::{
         worker::{AckLeadRequest, RequestWorkerRequest, RequestWorkerResponse},
     },
     config::{EffectivePolicy, ResiliencePolicy, ResolvedRole, RouteSelection, RuntimeKind},
-    domain::plan::PlanState,
+    domain::plan::{Plan, PlanState},
     domain::{
         approval::{Approval, ApprovalState, ApprovalSubject},
         budget::{Provenance, Reservation, ReservationState, UsageRecord},
@@ -170,6 +170,36 @@ pub(crate) struct ReviewGate {
     /// A replacement holds the current epoch and has not launched yet: a
     /// concurrent replacement or initial dispatch defers to it.
     pub(crate) replacing: bool,
+}
+
+/// Planning state a resumed run carries on with (see
+/// `Scheduler::planning_restore`).
+enum PlanningRestore {
+    /// The plan registry still holds it (the daemon did not restart).
+    Registered,
+    /// Rebuilt from the store; written once the resume wins its CAS.
+    Rebuilt {
+        stored: Plan,
+        debate: Box<Debate>,
+        lead: PlanLead,
+    },
+}
+
+/// A restored plan's lead.
+#[derive(Clone, Copy)]
+enum PlanLead {
+    /// A lead worker existed (acknowledged, or the newest coordinator).
+    Known(WorkerId),
+    /// No lead ever launched: this id is registered and launched.
+    NeverLaunched(WorkerId),
+}
+
+impl PlanLead {
+    fn id(self) -> WorkerId {
+        match self {
+            PlanLead::Known(id) | PlanLead::NeverLaunched(id) => id,
+        }
+    }
 }
 
 /// The current lead of a run and whether it acknowledged the plan state it
@@ -3140,7 +3170,8 @@ impl Scheduler {
         // A run whose plan is not approved yet goes back to planning, never
         // to execution: plan review restarts and a lead's finished turn
         // cannot end it.
-        let target = if self.restore_planning(&run).await? {
+        let restore = self.planning_restore(&run).await?;
+        let target = if restore.is_some() {
             RunState::Planning
         } else {
             RunState::Running
@@ -3152,6 +3183,9 @@ impl Scheduler {
         let tasks = self.store.list_tasks(run_id).await?;
         // Transition first: a lost CAS must not release the pause.
         let updated = self.store.transition_run(run_id, prev, target, now).await?;
+        if let Some(restore) = restore {
+            self.apply_planning_restore(&updated, restore).await;
+        }
         let _ = self.health.release_run(run_id).await;
         for t in tasks {
             let owned = matches!(
@@ -3186,6 +3220,11 @@ impl Scheduler {
 
         self.resume_lead_recoveries(run_id).await;
         if target == RunState::Planning {
+            // A planning run always has a lead: one taking over, or a new one.
+            let driver = Driver::new(Arc::clone(self));
+            tokio::spawn(async move {
+                let _ = driver.ensure_planning_lead(run_id).await;
+            });
             let reviewing = match run.plan_id {
                 Some(plan_id) => self
                     .store
@@ -3222,12 +3261,13 @@ impl Scheduler {
         Ok(updated)
     }
 
-    /// Whether `run` is still planning: its plan has no approval yet. After a
-    /// restart the in-memory plan registry is rebuilt from the store (see
-    /// `Debate::restore`), so the lead and plan review carry on.
-    async fn restore_planning(&self, run: &Run) -> Result<bool, ServerError> {
+    /// The planning state `run` resumes with, when it is still planning: its
+    /// plan has no approval yet and it never executed (a clarification
+    /// during execution resumes `Running`). Nothing is written here; see
+    /// [`Scheduler::apply_planning_restore`].
+    async fn planning_restore(&self, run: &Run) -> Result<Option<PlanningRestore>, ServerError> {
         let Some(plan_id) = run.plan_id else {
-            return Ok(false);
+            return Ok(None);
         };
         let plan = self.store.get_plan(plan_id).await?;
         if !matches!(
@@ -3239,40 +3279,72 @@ impl Scheduler {
                 | PlanState::Revised
                 | PlanState::Ready
         ) {
-            return Ok(false);
+            return Ok(None);
+        }
+        let tasks = self.store.list_tasks(run.id).await?;
+        if tasks.iter().any(|t| t.plan_task.is_some()) {
+            return Ok(None);
         }
         if self.plans.lock().await.debates.contains_key(&plan_id) {
-            return Ok(true);
+            return Ok(Some(PlanningRestore::Registered));
         }
         let policy = self.effective_policy_for_run(run).await?;
+        // The plan's lead: the acknowledged one, else the newest coordinator.
+        // A run whose lead never launched gets a fresh lead id, launched by
+        // `ensure_planning_lead` (as `start_planning` does).
         let lead = match run.lead_ack {
-            Some(ack) => Some(ack.worker),
-            None => self
+            Some(ack) => PlanLead::Known(ack.worker),
+            None => match self
                 .store
                 .list_workers(run.id)
                 .await?
                 .into_iter()
                 .filter(|w| w.role_kind == RoleKind::Coordinator)
                 .max_by_key(|w| w.created_at)
-                .map(|w| w.id),
-        }
-        .unwrap_or_else(WorkerId::new);
-        let now = self.clock.now();
+            {
+                Some(w) => PlanLead::Known(w.id),
+                None => PlanLead::NeverLaunched(WorkerId::new()),
+            },
+        };
         let debate = Debate::restore(
             &policy,
             DebateParts {
                 plan: plan.clone(),
-                lead,
+                lead: lead.id(),
                 revisions: self.store.list_revisions(plan_id).await?,
                 findings: self.store.list_findings(plan_id, None).await?,
                 questions: self.store.list_questions(plan_id, false).await?,
                 decisions: self.store.list_decisions(None, Some(plan_id)).await?,
+                review_mode: run.plan_review,
             },
-            now,
+            self.clock.now(),
         );
+        Ok(Some(PlanningRestore::Rebuilt {
+            stored: plan,
+            debate: Box::new(debate),
+            lead,
+        }))
+    }
+
+    /// Write a rebuilt planning state, after the run's resume CAS won.
+    async fn apply_planning_restore(&self, run: &Run, restore: PlanningRestore) {
+        let PlanningRestore::Rebuilt {
+            stored,
+            debate,
+            lead,
+        } = restore
+        else {
+            return;
+        };
+        let plan_id = stored.id;
         let restored = debate.plan().clone();
-        if restored.state != plan.state {
-            self.store.update_plan(&restored, plan.state).await?;
+        if restored.state != stored.state
+            && self
+                .store
+                .update_plan(&restored, stored.state)
+                .await
+                .is_ok()
+        {
             let _ = self
                 .events
                 .emit(
@@ -3280,19 +3352,18 @@ impl Scheduler {
                     Actor::Daemon,
                     EventKind::PlanStateChanged {
                         plan_id,
-                        from: plan.state,
+                        from: stored.state,
                         to: restored.state,
                     },
                 )
                 .await;
         }
-        // Whether the run executes on approval is not durable: after a
-        // restart an approval never starts execution on its own.
         let mut reg = self.plans.lock().await;
-        reg.debates.entry(plan_id).or_insert(debate);
-        reg.leads.entry(plan_id).or_insert(lead);
-        reg.planning_runs.entry(plan_id).or_insert((run.id, false));
-        Ok(true)
+        reg.debates.entry(plan_id).or_insert(*debate);
+        reg.leads.entry(plan_id).or_insert(lead.id());
+        reg.planning_runs
+            .entry(plan_id)
+            .or_insert((run.id, run.execute_on_approval));
     }
 
     /// Resume the lead recoveries of `run` a restart left in a transient
@@ -4700,17 +4771,6 @@ pub(crate) enum PlannerDispatch {
 
 /// Lead and reviewer replacement (spec 7.3; plan Task 8).
 impl Scheduler {
-    /// Refuse a coordination call from anyone but the run's acknowledged
-    /// lead once the run has replaced its lead (spec 7.3, 7.5): a stale
-    /// coordinator generation, a fenced lead or an unacknowledged
-    /// replacement is a `Conflict`. A run that never replaced its lead keeps
-    /// today's rules. The acknowledgement is durable (`Run::lead_ack`), so a
-    /// restart keeps the acknowledged lead.
-    ///
-    /// For a coordinator the returned guard fences the call: hold it until
-    /// the call's writes are done. A lead replacement bumps the generation
-    /// only under the write side, so a call that passed the check finishes
-    /// before the bump and none passes after it.
     /// The coordination fence of `run` (see `coord_fences`).
     pub(crate) async fn coord_fence(&self, run: RunId) -> Arc<RwLock<()>> {
         Arc::clone(
@@ -4722,6 +4782,17 @@ impl Scheduler {
         )
     }
 
+    /// Refuse a coordination call from anyone but the run's acknowledged
+    /// lead once the run has replaced its lead (spec 7.3, 7.5): a stale
+    /// coordinator generation, a fenced lead or an unacknowledged
+    /// replacement is a `Conflict`. A run that never replaced its lead keeps
+    /// today's rules. The acknowledgement is durable (`Run::lead_ack`), so a
+    /// restart keeps the acknowledged lead.
+    ///
+    /// For a coordinator the returned guard fences the call: hold it until
+    /// the call's writes are done. A lead replacement bumps the generation
+    /// only under the write side, so a call that passed the check finishes
+    /// before the bump and none passes after it.
     pub(crate) async fn check_coordinator(
         &self,
         caller: &WorkerScope,

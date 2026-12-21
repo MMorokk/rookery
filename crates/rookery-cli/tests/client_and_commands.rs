@@ -247,6 +247,7 @@ fn sample_run(id: RunId, state: RunState) -> Run {
         updated_at: ts(),
         coordinator_generation: 0,
         lead_ack: None,
+        execute_on_approval: false,
     }
 }
 

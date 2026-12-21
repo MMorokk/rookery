@@ -657,6 +657,7 @@ impl Harness {
                 updated_at: now,
                 coordinator_generation: 0,
                 lead_ack: None,
+                execute_on_approval: false,
             })
             .await
             .unwrap();
@@ -1131,6 +1132,7 @@ async fn rf15_crash_between_submission_and_receipt_needs_reconciliation() {
             updated_at: now,
             coordinator_generation: 0,
             lead_ack: None,
+            execute_on_approval: false,
         })
         .await
         .unwrap();
@@ -2460,6 +2462,7 @@ mod lead_and_reviewer {
             updated_at: now,
             coordinator_generation: 0,
             lead_ack: None,
+            execute_on_approval: false,
         };
         let run_id = run.id;
         h.state.store.insert_run(&run).await.unwrap();
@@ -3139,6 +3142,7 @@ mod lead_and_reviewer {
                 updated_at: now,
                 coordinator_generation: 0,
                 lead_ack: None,
+                execute_on_approval: false,
             })
             .await
             .unwrap();
@@ -3749,15 +3753,260 @@ mod lead_and_reviewer {
 
         let h = restart(h, run).await;
         h.state.scheduler.resume_run(run).await.unwrap();
+        let t = w1.task_id.unwrap();
         wait_for(Duration::from_secs(20), || async {
-            lead_record(&h.state, run)
-                .await
-                .is_some_and(|r| r.state == RecoveryState::Done)
+            let rec = h.state.store.get_recovery(t).await;
+            rec.is_ok_and(|r| r.is_some_and(|r| r.state == RecoveryState::Done))
         })
         .await;
+        // The acknowledged lead's process is gone with the daemon: exactly
+        // one handover follows (never a replay of the closed record too).
+        let next = live_lead(&h.state, run, &all).await;
         settle().await;
-        assert_eq!(generation(&h.state, run).await, 1);
-        assert_eq!(coordinators(&h.state, run).await, all, "no new handover");
+        assert_eq!(generation(&h.state, run).await, 2);
+        let mut expected = all.clone();
+        expected.push(next.id);
+        assert_eq!(coordinators(&h.state, run).await, expected);
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf02_restart_gives_a_planning_run_a_lead() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "ok"),
+            codex("b", 5, "ok"),
+        ]))
+        .await;
+        let (run, plan) = start_planning(&h, PlanReviewMode::Off).await;
+        let w0 = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, w0.id).await;
+        let h = restart(h, run).await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        // The Draft plan's lead died with the daemon: a new lead takes over.
+        let lead = live_lead(&h.state, run, &[w0.id]).await;
+        let generation = generation(&h.state, run).await;
+        ack(&h.state, &lead, plan, generation).await;
+        assert_eq!(
+            h.state.store.get_run(run).await.unwrap().state,
+            RunState::Planning
+        );
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf02_mid_execution_clarification_resumes_running() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "hold-if:do keep"),
+            codex("b", 5, "ok"),
+        ]))
+        .await;
+        let broker = WorkerBroker::new(h.state.clone());
+        let (run, plan) = start_planning(&h, PlanReviewMode::Off).await;
+        let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, lead.id).await;
+        broker
+            .submit_plan(
+                &scope(&lead, Some(plan)),
+                SubmitPlanRequest {
+                    content: content(&["keep"]),
+                    based_on: RevisionNumber(0),
+                },
+            )
+            .await
+            .unwrap();
+        approve_and_execute(&h, run, plan).await;
+        wait_live(&h, run, RoleKind::Developer, &[]).await;
+        // A clarification during execution: the plan leaves Approved.
+        for to in [
+            PlanState::Executing,
+            PlanState::Revised,
+            PlanState::WaitingClarification,
+        ] {
+            let mut p = h.state.store.get_plan(plan).await.unwrap();
+            let from = p.state;
+            p.state = to;
+            h.state.store.update_plan(&p, from).await.unwrap();
+        }
+        drop(broker);
+        let h = restart(h, run).await;
+        let resumed = h.state.scheduler.resume_run(run).await.unwrap();
+        assert_eq!(resumed.state, RunState::Running);
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf02_a_restored_run_executes_on_approval() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "ok"),
+            codex("b", 5, "ok"),
+        ]))
+        .await;
+        let token = std::fs::read_to_string(h.state.token_path()).unwrap();
+        let req = rookery_core::api::operator::CreateRunRequest {
+            project: ProjectId::new("demo").unwrap(),
+            team: Some(TeamName::new("feature").unwrap()),
+            profile: None,
+            goal: Some("Implement format_cents".into()),
+            plan_id: None,
+            mode: RunMode::Standard,
+            scope: None,
+            plan_review: Some(PlanReviewMode::Auto),
+            dry_run: false,
+        };
+        let (status, body) = operator(&h.state, &token, "/v1/runs", &req).await;
+        assert!(status.is_success(), "{status}: {body}");
+        let created = h
+            .state
+            .store
+            .list_runs(&Default::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(created.state, RunState::Planning);
+        let (run, plan) = (created.id, created.plan_id.unwrap());
+        let w0 = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, w0.id).await;
+
+        let h = restart(h, run).await;
+        let token = std::fs::read_to_string(h.state.token_path()).unwrap();
+        h.state.scheduler.resume_run(run).await.unwrap();
+        let lead = live_lead(&h.state, run, &[w0.id]).await;
+        ack(&h.state, &lead, plan, generation(&h.state, run).await).await;
+        WorkerBroker::new(h.state.clone())
+            .submit_plan(
+                &scope(&lead, Some(plan)),
+                SubmitPlanRequest {
+                    content: content(&["one"]),
+                    based_on: RevisionNumber(0),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            h.state.store.get_plan(plan).await.unwrap().state,
+            PlanState::Ready
+        );
+        let approve = rookery_core::api::operator::ApprovePlanRequest {
+            revision: RevisionNumber(1),
+        };
+        let (status, body) = operator(
+            &h.state,
+            &token,
+            &format!("/v1/plans/{plan}/approve"),
+            &approve,
+        )
+        .await;
+        assert!(status.is_success(), "{status}: {body}");
+        // Created to execute: the approval executes it, as before the restart.
+        assert_eq!(
+            h.state.store.get_run(run).await.unwrap().state,
+            RunState::Running
+        );
+        h.stop(run).await;
+    }
+
+    /// POST `body` to the operator API.
+    async fn operator<T: serde::Serialize>(
+        state: &DaemonState,
+        token: &str,
+        path: &str,
+        body: &T,
+    ) -> (axum::http::StatusCode, String) {
+        use tower::ServiceExt;
+        let resp = state
+            .operator_router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri(path)
+                    .header(axum::http::header::HOST, "127.0.0.1:9999")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {}", token.trim()),
+                    )
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(serde_json::to_vec(body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn rf02_a_failed_restart_handover_is_not_closed() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "ok"),
+            codex("b", 5, "ok"),
+        ]))
+        .await;
+        let (run, _) = start_planning(&h, PlanReviewMode::Off).await;
+        let w0 = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, w0.id).await;
+        let w1 = replace_halted_at_launch(&h.state, run).await;
+        let t = w1.task_id.unwrap();
+        let h = restart(h, run).await;
+        // The new handover fails (injected): the record is not closed.
+        h.state
+            .scheduler
+            .set_recovery_halt(Some("fail-restart-handover"))
+            .await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        settle().await;
+        settle().await;
+        let rec = h.state.store.get_recovery(t).await.unwrap().unwrap();
+        assert_ne!(rec.state, RecoveryState::Done, "never a silent Done");
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf03_a_cancelled_replacement_releases_the_gate() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "hold-if:HOLD"),
+            codex("b", 2, "hold"),
+            with_model(claude("c", "acct-c", 3, "hold"), "model-2"),
+        ]))
+        .await;
+        let (run, ids) = h.run_tasks(&["HOLD implement the change"], false).await;
+        let author = wait_live(&h, run, RoleKind::Developer, &[]).await;
+        let sha = submit_change(&h, &author, ids[0]).await;
+        h.state
+            .scheduler
+            .dispatch_code_reviewer(ids[0], sha.clone())
+            .await
+            .unwrap()
+            .expect("a reviewer");
+        let (entered, _release) = h.state.scheduler.arm_pause("drain").await;
+        let cancelled = {
+            let driver = h.state.scheduler.recovery_driver();
+            let (task, sha) = (ids[0], sha.clone());
+            tokio::spawn(async move {
+                driver
+                    .replace_reviewer(ReviewTarget::Change(task), ReviewVersion::Commit(sha))
+                    .await
+            })
+        };
+        entered.notified().await;
+        cancelled.abort();
+        let _ = cancelled.await;
+        settle().await;
+        let outcome = h
+            .state
+            .scheduler
+            .recovery_driver()
+            .replace_reviewer(ReviewTarget::Change(ids[0]), ReviewVersion::Commit(sha))
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, RecoveryOutcome::Resumed { .. }),
+            "{outcome:?}"
+        );
         h.stop(run).await;
     }
 
@@ -3848,13 +4097,17 @@ mod lead_and_reviewer {
         );
         let all = coordinators(&h.state, run).await;
 
-        // The second restart replays nothing: one handover, one bump.
+        // The second restart replays no closed record: the acknowledged
+        // lead's process is gone, so exactly one handover follows.
         let h = restart(h, run).await;
         h.state.scheduler.resume_run(run).await.unwrap();
+        let w4 = live_lead(&h.state, run, &all).await;
         settle().await;
         settle().await;
-        assert_eq!(generation(&h.state, run).await, 3);
-        assert_eq!(coordinators(&h.state, run).await, all, "no second handover");
+        assert_eq!(generation(&h.state, run).await, 4);
+        let mut expected = all.clone();
+        expected.push(w4.id);
+        assert_eq!(coordinators(&h.state, run).await, expected);
         h.stop(run).await;
     }
 
@@ -4116,6 +4369,30 @@ mod lead_and_reviewer {
             "def format_cents(v):\n    return '%d.%02d' % divmod(v, 100)\n",
         )
         .await;
+        // The earlier reviewer was never dispatched for the new commit: its
+        // verdict on it is refused, even at that commit.
+        let ws = h
+            .state
+            .store
+            .get_workspace(reviewer.workspace.unwrap())
+            .await
+            .unwrap();
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&ws.root)
+            .args(["checkout", "--detach", second.as_str()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stale = broker
+            .submit_review(
+                &scope(&reviewer, None),
+                ids[0],
+                verdict(&second, ReviewVerdict::Approve),
+            )
+            .await;
+        assert!(is_conflict(&stale), "{stale:?}");
+        assert_eq!(h.task(ids[0]).await.state, TaskState::PendingReview);
         let again = h
             .state
             .scheduler

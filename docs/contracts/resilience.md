@@ -250,8 +250,10 @@ non-finite is treated as unknown.
     concurrent replacement is `Superseded` (it never routes), so concurrent
     replacements leave exactly one live reviewer, on a route other than the
     replaced reviewer's.
-  - A completed review clears the gate, and a new commit opens a new epoch:
-    after a `Revise`, the next submitted commit gets its own reviewer.
+  - A completed review closes the gate (a tombstone with no reviewer, never
+    removed), and a new commit opens a new epoch: after a `Revise`, the next
+    submitted commit gets its own reviewer, and a former reviewer's verdict
+    on it is `Conflict`.
   - The replacement is chosen with `planning::independent_reviewer`:
     - never the route, profile or model of any non-reviewer worker that
       ever held the task (every generation and failed-over attempt, and the
@@ -285,11 +287,15 @@ non-finite is treated as unknown.
     gate is rebuilt when the replacement claims the role.
   - A handover whose replacement had already launched:
     - If that generation was acknowledged before the crash, the record is
-      stepped to `Done`; nothing is handed over again.
+      stepped to `Done`; it is never handed over again. It is reported
+      resumed only while the acknowledged lead's process is live; when it
+      is gone a fresh handover follows.
     - Otherwise the replacement the record launched (the task's assigned
-      worker) is drained and must be confirmed gone, its holds are
-      released, and the record is closed (`Done`) before a fresh handover
-      at the next generation, so a later restart never replays it.
+      worker) is drained and must be confirmed gone, and its holds are
+      released, also at the cap. A fresh handover follows at the next
+      generation; the record is closed (`Done`) once that generation is
+      fenced, so a later restart never replays it. If the handover fails,
+      the record is quarantined (`NeedsReview`), never silently `Done`.
     - After `LEAD_RESTART_HANDOVERS` (3) lead generations in a row without
       an acknowledgement, the record is quarantined (`NeedsReview`) with the
       operator hint (`Driver::replace_lead` or stop the run).
@@ -298,13 +304,23 @@ non-finite is treated as unknown.
   - A bumped generation with neither an ack nor a lead recovery (a crash
     between the two) also starts a fresh handover at startup.
   - These recoveries proceed once the operator resumes the run.
-  - `resume_run` returns a run whose plan is not approved yet (`Draft` to
-    `Ready`) to `Planning`, never `Running`. The plan registry is rebuilt
-    from the store (`Debate::restore`): a review in progress is interrupted
-    (nothing of it counts), an approving verdict is not durable so a
-    required review is earned again, and a plan in `ReviewPending` gets a
-    plan reviewer. After a restart an approval does not start execution by
-    itself (whether the run executes on approval is not durable).
+  - `resume_run` returns a run that never executed (no plan task exists)
+    and whose plan is not approved yet (`Draft` to `Ready`) to `Planning`,
+    never `Running`. A clarification during execution resumes `Running`.
+    - The run's resume CAS goes first; only then is the plan registry
+      rebuilt from the store (`Debate::restore`): a review in progress is
+      interrupted (nothing of it counts), an approving verdict is not
+      durable so a required review is earned again, and a run-level
+      `plan_review = on` keeps review mandatory. A plan in `ReviewPending`
+      gets a plan reviewer.
+    - A planning run always gets a lead: with no live coordinator and no
+      open lead recovery (any generation, acknowledged or not), the latest
+      lead is handed over at a new generation, or the registered lead is
+      launched when none ever launched.
+    - `Run.execute_on_approval` (ruling R26; `#[serde(default)]`, omitted
+      while false) is set by `create_run`: approving a restored run's plan
+      executes it as before the restart. A plan-only run is stopped on
+      approval.
   - Code-review gates stay in memory: a code review in progress must be
     dispatched again after a restart.
 - Live gate unverified: real provider CLIs following the `ack_lead`
