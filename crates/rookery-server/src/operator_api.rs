@@ -35,6 +35,7 @@ use rookery_core::{
         },
         Ack, API_VERSION, MAX_REQUEST_BYTES,
     },
+    budget::{preflight, Preflight, PreflightInputs, PreflightRole, UsageVector},
     config::{
         EffectivePolicy, InferenceBackend, LocalFallback, LocalModelConfig, ProfileBinding,
         RouteSelection, RuntimeKind,
@@ -1562,13 +1563,92 @@ async fn build_dry_run_report(
         }
     }
 
+    let preflight = dry_run_preflight(state, policy, &cfg.machine).await;
+
     DryRunReport {
         policy: policy.clone(),
         roles,
         base_commit,
         repository: repo_path.map(|p| p.display().to_string()),
         warnings,
+        preflight: Some(preflight),
     }
+}
+
+/// Preflight inputs for a dry run (spec 8.1): roles and their routes' billing
+/// from trusted config, and per-turn usage measured on this project and
+/// team's earlier runs. Store reads only: no inference, discovery or probing.
+async fn dry_run_preflight(
+    state: &DaemonState,
+    policy: &EffectivePolicy,
+    machine: &rookery_core::config::MachineConfig,
+) -> Preflight {
+    let route_billing = |routes: &[RouteId]| {
+        let configs: Option<Vec<_>> = routes.iter().map(|r| machine.model_routes.get(r)).collect();
+        let Some(first) = configs.as_ref().and_then(|c| c.first().copied()) else {
+            return (None, None);
+        };
+        let all = configs.unwrap_or_default();
+        // Candidates that disagree leave billing or price unknown.
+        let billing = all
+            .iter()
+            .all(|c| c.billing_mode == first.billing_mode)
+            .then_some(first.billing_mode);
+        let price = all
+            .iter()
+            .all(|c| c.api_price == first.api_price)
+            .then(|| first.api_price.clone())
+            .flatten();
+        (billing, price)
+    };
+    let roles = policy
+        .roles
+        .iter()
+        .map(|(name, resolved)| {
+            let (billing, price) = match &resolved.selection {
+                RouteSelection::Fixed { route, .. } => route_billing(std::slice::from_ref(route)),
+                RouteSelection::Auto { candidates } => route_billing(candidates),
+            };
+            PreflightRole {
+                role: name.clone(),
+                // Required reviews stay mandatory (spec 8.2); no role of a
+                // preset is optional work by itself.
+                optional: false,
+                billing,
+                price,
+            }
+        })
+        .collect();
+    let mut prior_turns = Vec::new();
+    let runs = state
+        .store
+        .list_runs(&RunFilter {
+            project: Some(policy.project.clone()),
+            states: Vec::new(),
+            limit: Some(20),
+        })
+        .await
+        .unwrap_or_default();
+    for run in runs.iter().filter(|r| r.team == policy.team) {
+        for u in state.store.list_usage(run.id).await.unwrap_or_default() {
+            if !u.plan_review
+                && !u.cumulative
+                && (u.input_tokens.is_some() || u.output_tokens.is_some())
+            {
+                prior_turns.push(UsageVector::from_record(&u));
+            }
+        }
+    }
+    let resilience = policy.limits.resilience.as_ref().filter(|r| r.enabled);
+    preflight(&PreflightInputs {
+        roles,
+        include_optional: false,
+        context_tokens: None,
+        prior_turns,
+        turns: (1, 3),
+        likely_retries: policy.limits.max_restarts_per_worker,
+        recovery_turns: resilience.map_or(0, |r| r.max_failovers_per_task),
+    })
 }
 
 async fn get_run(

@@ -18,6 +18,7 @@
 #![warn(missing_docs)]
 
 pub mod api;
+pub mod budget;
 pub mod config;
 pub mod digest;
 pub mod domain;

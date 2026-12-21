@@ -454,6 +454,10 @@ pub struct DryRunReport {
     pub repository: Option<String>,
     /// Warnings (unverified routes, missing bindings, ...).
     pub warnings: Vec<String>,
+    /// Projected usage range (spec 8.1), computed locally with no
+    /// inference, discovery or probing. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<crate::budget::Preflight>,
 }
 
 /// `POST /v1/runs` response.

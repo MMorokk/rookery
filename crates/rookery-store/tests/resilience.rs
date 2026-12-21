@@ -126,6 +126,11 @@ fn usage(run: RunId) -> UsageRecord {
         local_compute_ms: None,
         plan_review: false,
         recorded_at: at(40),
+        cached_input_tokens: None,
+        image_units: None,
+        tool_calls: None,
+        quota_units: None,
+        cumulative: false,
     }
 }
 
@@ -754,4 +759,86 @@ async fn lead_ack_is_durable_and_fenced_by_generation() {
             generation: 1
         })
     );
+}
+
+#[tokio::test]
+async fn settle_attempt_once_consumes_observed_releases_rest_and_survives_reopen() {
+    use rookery_core::budget::{plan_settlement, UsageVector, SETTLEMENT_EVENT};
+    use rookery_core::domain::{Money, ReservationState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let run = RunId::new();
+    let budget = BudgetLimits {
+        max_workers: 2,
+        max_spend_usd_micros: 10_000,
+        inference_pools: Default::default(),
+    };
+    let request = |kind| ReservationRequest {
+        run_id: run,
+        task_id: None,
+        route: None,
+        kind,
+    };
+    let slot = db
+        .reserve(&request(ReservationKind::WorkerSlot), &budget, at(1))
+        .await
+        .unwrap();
+    let spend = db
+        .reserve(
+            &request(ReservationKind::Spend {
+                amount: Money::usd_micros(2_000),
+            }),
+            &budget,
+            at(1),
+        )
+        .await
+        .unwrap();
+    let observed = UsageVector {
+        cost_usd_micros: Some(700),
+        ..Default::default()
+    };
+    let plan = plan_settlement(&[slot.clone(), spend.clone()], &observed);
+    let key = UsageKey {
+        attempt: AttemptId::new(),
+        provider_event: SETTLEMENT_EVENT.into(),
+    };
+    assert!(db
+        .settle_attempt_once(&key, &plan.steps, None, at(2))
+        .await
+        .unwrap());
+    let rows = db.list_reservations(run, None).await.unwrap();
+    let find = |id| rows.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(find(slot.id).state, ReservationState::Released);
+    assert_eq!(find(spend.id).state, ReservationState::Consumed);
+    assert_eq!(
+        find(spend.id).kind,
+        ReservationKind::Spend {
+            amount: Money::usd_micros(700)
+        }
+    );
+    let rest: Vec<_> = rows
+        .iter()
+        .filter(|r| r.id != slot.id && r.id != spend.id)
+        .collect();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].state, ReservationState::Released);
+    assert_eq!(
+        rest[0].kind,
+        ReservationKind::Spend {
+            amount: Money::usd_micros(1_300)
+        }
+    );
+
+    // After a restart the same attempt settles nothing again, even with an
+    // estimate to charge.
+    drop(db);
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let charged = usage(run);
+    assert!(!db
+        .settle_attempt_once(&key, &plan.steps, Some(&charged), at(3))
+        .await
+        .unwrap());
+    assert_eq!(db.list_reservations(run, None).await.unwrap().len(), 3);
+    assert!(db.list_usage(run).await.unwrap().is_empty());
 }

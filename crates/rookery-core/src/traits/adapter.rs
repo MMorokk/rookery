@@ -407,6 +407,26 @@ pub struct UsageReport {
     /// (0..=10000), when the harness reports it (spec 7.8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_used_bp: Option<u32>,
+    /// Input tokens served from a provider prompt cache. A share of
+    /// `input_tokens`, never added on top of it (spec 8.1): adapters whose
+    /// protocol reports cache reads separately fold them into
+    /// `input_tokens` first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    /// Image units sent, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_units: Option<u64>,
+    /// Tool calls made, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<u64>,
+    /// Subscription quota units consumed, if reported. Never derived from
+    /// token counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_units: Option<u64>,
+    /// The counters are running totals for the session, not this turn's
+    /// share. The daemon converts them to increments before debiting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cumulative: bool,
 }
 
 /// How a turn ended.

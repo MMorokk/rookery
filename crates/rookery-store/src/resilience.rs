@@ -214,6 +214,82 @@ impl SqliteStore {
         .await
     }
 
+    pub(crate) async fn settle_attempt_once_impl(
+        &self,
+        key: &UsageKey,
+        steps: &[SettlementStep],
+        estimated: Option<&UsageRecord>,
+        at: Timestamp,
+    ) -> StoreResult<bool> {
+        self.write(async |db| {
+            let row_key = format!("{}|{}", key.attempt, key.provider_event);
+            if find::<UsageKeyRow>(db, "usage_key", &row_key)
+                .await?
+                .is_some()
+            {
+                return Ok(false);
+            }
+            let mut owner = estimated.map(|u| u.run_id);
+            for step in steps {
+                let mut r: Reservation = get(db, "reservation", step.reservation).await?;
+                owner.get_or_insert(r.run_id);
+                if r.state != ReservationState::Held {
+                    continue;
+                }
+                r.updated_at = at;
+                match &step.consumed {
+                    Some(kind) => {
+                        r.kind = kind.clone();
+                        r.state = ReservationState::Consumed;
+                    }
+                    None => r.state = ReservationState::Released,
+                }
+                put(db, "reservation", r.id, r.run_id, &r, true).await?;
+                if let (Some(_), Some(rest)) = (&step.consumed, &step.released) {
+                    let remainder = Reservation {
+                        id: ReservationId::new(),
+                        kind: rest.clone(),
+                        state: ReservationState::Released,
+                        created_at: at,
+                        ..r.clone()
+                    };
+                    put(
+                        db,
+                        "reservation",
+                        remainder.id,
+                        remainder.run_id,
+                        &remainder,
+                        false,
+                    )
+                    .await?;
+                }
+            }
+            let Some(owner) = owner else {
+                // Nothing to settle and nothing to charge: no row, so a
+                // later settlement with holds still runs.
+                return Ok(true);
+            };
+            let row = UsageKeyRow {
+                attempt: key.attempt,
+                provider_event: key.provider_event.clone(),
+            };
+            put(db, "usage_key", &row_key, owner, &row, false).await?;
+            if let Some(usage) = estimated {
+                put(
+                    db,
+                    "usage",
+                    ReservationId::new(),
+                    usage.run_id,
+                    usage,
+                    false,
+                )
+                .await?;
+            }
+            Ok(true)
+        })
+        .await
+    }
+
     pub(crate) async fn record_effect_intent_impl(
         &self,
         intent: &EffectIntent,

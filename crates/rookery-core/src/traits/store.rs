@@ -545,6 +545,23 @@ pub trait RuntimeRecordStore: Send + Sync {
     async fn record_usage_once(&self, _usage: &UsageRecord, _key: &UsageKey) -> StoreResult<bool> {
         unsupported()
     }
+    /// Settle an attempt's reservations once, in one transaction, keyed by
+    /// `key` (`provider_event` = `budget::SETTLEMENT_EVENT`). Each step whose
+    /// reservation is still `Held` becomes `Consumed` with the step's amount
+    /// (plus a `Released` row for any remainder) or `Released` whole; a step
+    /// whose reservation is no longer held changes nothing. `estimated` (an
+    /// estimate charged for unreported spend) is recorded in the same
+    /// transaction. `false`, with nothing changed, when the attempt was
+    /// already settled.
+    async fn settle_attempt_once(
+        &self,
+        _key: &UsageKey,
+        _steps: &[crate::budget::SettlementStep],
+        _estimated: Option<&UsageRecord>,
+        _at: Timestamp,
+    ) -> StoreResult<bool> {
+        unsupported()
+    }
     /// Record an intended effect. The same `op` with the same digest returns
     /// the stored record; a different digest is `Conflict`.
     async fn record_effect_intent(&self, _intent: &EffectIntent) -> StoreResult<EffectIntent> {

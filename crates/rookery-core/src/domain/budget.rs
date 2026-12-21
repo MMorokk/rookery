@@ -266,6 +266,24 @@ pub struct UsageRecord {
     pub plan_review: bool,
     /// When recorded.
     pub recorded_at: Timestamp,
+    /// Input tokens served from a prompt cache: a share of `input_tokens`,
+    /// never added to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    /// Image units, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_units: Option<u64>,
+    /// Tool calls, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<u64>,
+    /// Subscription quota units, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_units: Option<u64>,
+    /// The record holds running totals rather than an increment. The daemon
+    /// never writes one: it converts cumulative reports to increments first
+    /// (`budget::incremental`), so ledger sums never double count.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cumulative: bool,
 }
 
 #[cfg(test)]

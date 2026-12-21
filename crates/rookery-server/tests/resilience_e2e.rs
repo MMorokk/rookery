@@ -16,6 +16,8 @@ use std::{
 };
 
 use axum::{routing::get, Json, Router};
+use rookery_core::domain::catalog::ApiPrice;
+use rookery_core::domain::Currency;
 use rookery_core::{
     api::operator::StopMode,
     config::{
@@ -221,6 +223,13 @@ for raw in sys.stdin:
         else:
             time.sleep(1.5)
             m = "ok"
+    if m.startswith("usage-seq:"):
+        out({{"type": "system", "subtype": "init", "session_id": "fixture"}})
+        out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "ok"}}]}}}})
+        for u in json.loads(m[len("usage-seq:"):]):
+            out({{"type": "result", "subtype": "success", "usage": u}})
+        # Exit after the turn, so a restart finds no live process.
+        sys.exit(0)
     if m == "hold":
         continue
     err = error_payload(m)
@@ -345,6 +354,8 @@ struct Setup {
     lead_roles: bool,
     /// The policy's plan review mode (with `lead_roles`; default off).
     plan_review: PlanReviewMode,
+    /// The project's metered spend limit (0: metered spend disabled).
+    max_api_usd_micros: u64,
 }
 
 impl Setup {
@@ -359,6 +370,7 @@ impl Setup {
             manual_clock: false,
             lead_roles: false,
             plan_review: PlanReviewMode::Off,
+            max_api_usd_micros: 0,
         }
     }
 }
@@ -450,7 +462,13 @@ async fn build_config(
                 verified: false,
                 capabilities: caps.clone(),
                 context_limit: Some(64_000),
-                api_price: None,
+                api_price: (spec.billing == BillingMode::Api).then(|| ApiPrice {
+                    currency: Currency::usd(),
+                    input_micros_per_mtok: 1_000_000,
+                    output_micros_per_mtok: 2_000_000,
+                    as_of: "2026-12-01".into(),
+                    provenance: "fixture price".into(),
+                }),
                 task_family_tiers: BTreeMap::new(),
                 allowed_projects: Vec::new(),
             },
@@ -488,7 +506,7 @@ async fn build_config(
         plan_approval: Default::default(),
         max_restarts_per_worker: 1,
         allowed_billing_modes: setup.billing.clone(),
-        max_estimated_api_usd_micros: 0,
+        max_estimated_api_usd_micros: setup.max_api_usd_micros,
         allow_auto_model_escalation: false,
         data_policy: setup.data_policy,
         allow_push: false,
@@ -6468,5 +6486,364 @@ mod rf8b_regate {
             "the journal was kept: {note}"
         );
         h.stop(run).await;
+    }
+}
+
+// ---- Usage telemetry, settlement and preflight (Task 10; EC-05, EC-06) -----
+
+mod usage_settlement {
+    use super::*;
+    use rookery_core::api::operator::{CreateRunRequest, CreateRunResponse};
+    use rookery_core::budget::{usage_event, UsageVector, SETTLEMENT_EVENT};
+    use rookery_core::domain::{Money, Provenance, ReservationKind};
+    use rookery_core::resilience::UsageKey;
+
+    fn metered(name: &'static str, mode: &'static str) -> RouteSpec {
+        RouteSpec {
+            billing: BillingMode::Api,
+            ..claude(name, "acct-metered", 1, mode)
+        }
+    }
+
+    fn metered_setup(mode: &'static str, limit: u64) -> Setup {
+        let mut setup = Setup::new(vec![metered("m", mode)], None);
+        setup.billing = vec![BillingMode::Api];
+        setup.max_api_usd_micros = limit;
+        setup
+    }
+
+    async fn no_holds(state: &DaemonState, run: RunId) {
+        wait_for(Duration::from_secs(20), || async {
+            state
+                .store
+                .list_reservations(run, Some(ReservationState::Held))
+                .await
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+    }
+
+    fn spend_rows(rows: &[rookery_core::domain::Reservation]) -> Vec<(ReservationState, u64)> {
+        let mut out: Vec<_> = rows
+            .iter()
+            .filter_map(|r| match &r.kind {
+                ReservationKind::Spend { amount } => Some((r.state, amount.micros)),
+                _ => None,
+            })
+            .collect();
+        out.sort_by_key(|(_, m)| *m);
+        out
+    }
+
+    #[tokio::test]
+    async fn settlement_consumes_observed_releases_rest() {
+        // The hold is the router's estimate: 1024 input + 512 output tokens
+        // at 1 / 2 USD per million = 2048 micros. The turn reports 700.
+        let h = Harness::start(metered_setup(
+            r#"usage-seq:[{"input_tokens": 40, "output_tokens": 9, "cost_usd_micros": 700}]"#,
+            10_000,
+        ))
+        .await;
+        let (run, ids) = h.run_tasks(&["metered work"], false).await;
+        h.wait_run(run, RunState::Completed).await;
+        no_holds(&h.state, run).await;
+        assert_eq!(h.task(ids[0]).await.state, TaskState::Complete);
+        let rows = h.state.store.list_reservations(run, None).await.unwrap();
+        assert_eq!(
+            spend_rows(&rows),
+            vec![
+                (ReservationState::Consumed, 700),
+                (ReservationState::Released, 1_348)
+            ]
+        );
+        assert!(rows
+            .iter()
+            .filter(|r| r.kind == ReservationKind::WorkerSlot)
+            .all(|r| r.state == ReservationState::Released));
+        // The ledger holds the observed spend once, as reported.
+        let usage = h.state.store.list_usage(run).await.unwrap();
+        let spends: Vec<_> = usage.iter().filter_map(|u| u.spend.clone()).collect();
+        assert_eq!(spends, vec![(Money::usd_micros(700), Provenance::Reported)]);
+    }
+
+    #[tokio::test]
+    async fn unreported_spend_keeps_the_estimate_charged() {
+        let h = Harness::start(metered_setup("ok", 10_000)).await;
+        let (run, _) = h.run_tasks(&["metered work"], false).await;
+        h.wait_run(run, RunState::Completed).await;
+        no_holds(&h.state, run).await;
+        let rows = h.state.store.list_reservations(run, None).await.unwrap();
+        assert_eq!(spend_rows(&rows), vec![(ReservationState::Consumed, 2_048)]);
+        let spends: Vec<_> = h
+            .state
+            .store
+            .list_usage(run)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|u| u.spend)
+            .collect();
+        assert_eq!(
+            spends,
+            vec![(Money::usd_micros(2_048), Provenance::Estimated)]
+        );
+    }
+
+    #[tokio::test]
+    async fn ec05_spend_race_near_the_limit_never_overcommits() {
+        // Two tasks race for a limit that funds one estimate at a time; the
+        // second never starts once observed spend leaves too little room.
+        let h = Harness::start(metered_setup(
+            r#"usage-seq:[{"input_tokens": 40, "output_tokens": 9, "cost_usd_micros": 1500}]"#,
+            3_000,
+        ))
+        .await;
+        let (run, ids) = h.run_tasks(&["first", "second"], false).await;
+        wait_for(Duration::from_secs(20), || async {
+            let a = h.task(ids[0]).await.state;
+            let b = h.task(ids[1]).await.state;
+            (a == TaskState::Complete) ^ (b == TaskState::Complete)
+        })
+        .await;
+        no_holds(&h.state, run).await;
+        settle().await;
+        let spent: u64 = h
+            .state
+            .store
+            .list_usage(run)
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|u| u.spend.as_ref().map(|(m, _)| m.micros))
+            .sum();
+        assert_eq!(spent, 1_500);
+        let started = h.state.store.list_workers(run).await.unwrap().len();
+        assert_eq!(started, 1, "the second task never overcommits the limit");
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn ec05_reservation_race_no_double_debit_across_restart() {
+        // The replacement on account b reports a running total for its
+        // session (a harness that reports cumulative usage).
+        let mut setup = Setup::new(
+            vec![
+                claude("a", "acct-a", 1, "quota"),
+                claude(
+                    "b",
+                    "acct-b",
+                    5,
+                    r#"usage-seq:[{"input_tokens": 250, "output_tokens": 40, "cache_read_input_tokens": 0, "cumulative": true}]"#,
+                ),
+            ],
+            enabled(),
+        );
+        setup.pools = pool(&["a", "b"]);
+        let h = Harness::start(setup).await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        h.wait_run(run, RunState::Completed).await;
+        let rec = h.recovery(ids[0]).await.unwrap();
+        assert_eq!(rec.to_route, Some(route_id("b")));
+        let attempt = h
+            .state
+            .store
+            .attempt_for(ids[0], rec.generation)
+            .await
+            .unwrap()
+            .unwrap();
+        let on_b = |usage: Vec<rookery_core::domain::UsageRecord>| {
+            usage
+                .into_iter()
+                .filter(|u| u.route == Some(route_id("b")))
+                .collect::<Vec<_>>()
+        };
+        wait_for(Duration::from_secs(20), || async {
+            let total =
+                UsageVector::sum_records(&on_b(h.state.store.list_usage(run).await.unwrap()));
+            total.input_tokens == Some(250)
+        })
+        .await;
+        no_holds(&h.state, run).await;
+        settle().await;
+        let usage = on_b(h.state.store.list_usage(run).await.unwrap());
+        assert_eq!(usage.len(), 1, "one turn, one debit");
+        let total = UsageVector::sum_records(&usage);
+        assert_eq!(
+            (total.input_tokens, total.output_tokens),
+            (Some(250), Some(40))
+        );
+        assert!(usage.iter().all(|u| !u.cumulative));
+
+        let reservations = h.state.store.list_reservations(run, None).await.unwrap();
+        let ledger = h.state.store.list_usage(run).await.unwrap();
+        let (dir, state) = kill_and_reopen(h, None).await;
+        // A second restart reconciles again.
+        state.reconcile_on_startup().await.unwrap();
+        // The same running total replayed after the restart is refused, and
+        // so is a second settlement of the attempt.
+        let last = UsageVector {
+            input_tokens: Some(250),
+            output_tokens: Some(40),
+            cached_input_tokens: Some(0),
+            ..Default::default()
+        };
+        let key = UsageKey {
+            attempt: attempt.attempt,
+            provider_event: usage_event(1, &last, true),
+        };
+        assert!(!state
+            .store
+            .record_usage_once(&usage[0], &key)
+            .await
+            .unwrap());
+        let settle_key = UsageKey {
+            attempt: attempt.attempt,
+            provider_event: SETTLEMENT_EVENT.into(),
+        };
+        assert!(!state
+            .store
+            .settle_attempt_once(&settle_key, &[], None, state.clock.now())
+            .await
+            .unwrap());
+        assert_eq!(
+            state.store.list_reservations(run, None).await.unwrap(),
+            reservations
+        );
+        assert_eq!(state.store.list_usage(run).await.unwrap(), ledger);
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn restart_settles_kept_holds_of_a_launched_attempt_once() {
+        let h = Harness::start(claude_codex_setup("quota", "ok")).await;
+        h.state.scheduler.set_recovery_halt(Some("reserved")).await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        h.wait_recovery(ids[0], |s| *s == RecoveryState::Reserved)
+            .await;
+        let (dir, state) = kill_and_reopen(h, None).await;
+        let held = state
+            .store
+            .list_reservations(run, Some(ReservationState::Held))
+            .await
+            .unwrap();
+        assert!(!held.is_empty(), "a reserved attempt keeps its holds");
+        // The dead daemon had marked the attempt launched; its worker is gone.
+        let rec = state.store.get_recovery(ids[0]).await.unwrap().unwrap();
+        let attempt = state
+            .store
+            .attempt_for(ids[0], rec.generation)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .store
+            .mark_attempt_launched(attempt.attempt)
+            .await
+            .unwrap();
+        state.reconcile_on_startup().await.unwrap();
+        assert!(state
+            .store
+            .list_reservations(run, Some(ReservationState::Held))
+            .await
+            .unwrap()
+            .is_empty());
+        let after = state.store.list_reservations(run, None).await.unwrap();
+        state.reconcile_on_startup().await.unwrap();
+        assert_eq!(
+            state.store.list_reservations(run, None).await.unwrap(),
+            after
+        );
+        let settle_key = UsageKey {
+            attempt: attempt.attempt,
+            provider_event: SETTLEMENT_EVENT.into(),
+        };
+        assert!(!state
+            .store
+            .settle_attempt_once(&settle_key, &[], None, state.clock.now())
+            .await
+            .unwrap());
+        drop(dir);
+    }
+
+    async fn operator<T: serde::Serialize>(
+        state: &DaemonState,
+        token: &str,
+        path: &str,
+        body: &T,
+    ) -> (axum::http::StatusCode, String) {
+        use tower::ServiceExt;
+        let resp = state
+            .operator_router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri(path)
+                    .header(axum::http::header::HOST, "127.0.0.1:9999")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {}", token.trim()),
+                    )
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(serde_json::to_vec(body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn ec06_dry_run_makes_zero_inference_calls() {
+        let mut setup = Setup::new(
+            vec![claude("a", "acct-a", 1, "ok"), metered("m", "ok")],
+            None,
+        );
+        setup.billing = vec![BillingMode::Subscription, BillingMode::Api];
+        setup.max_api_usd_micros = 10_000;
+        let h = Harness::start(setup).await;
+        let token = std::fs::read_to_string(h.state.token_path()).unwrap();
+        let req = CreateRunRequest {
+            project: ProjectId::new("demo").unwrap(),
+            team: Some(TeamName::new("feature").unwrap()),
+            profile: None,
+            goal: Some("Implement format_cents".into()),
+            plan_id: None,
+            mode: RunMode::Standard,
+            scope: None,
+            plan_review: None,
+            dry_run: true,
+        };
+        let (status, body) = operator(&h.state, &token, "/v1/runs", &req).await;
+        assert!(status.is_success(), "{status}: {body}");
+        let CreateRunResponse::DryRun { report } = serde_json::from_str(&body).unwrap() else {
+            panic!("not a dry run: {body}");
+        };
+        let p = report.preflight.expect("the dry run carries the preflight");
+        assert_eq!(p.roles, vec![RoleName::new("developer").unwrap()]);
+        // Candidates bill differently: quota and money stay unknown, never
+        // guessed, and the range is still shown for tokens.
+        assert_eq!(p.high.quota_units, None);
+        assert!(p.unknown.contains(&"quota_units".to_owned()));
+        assert!(p.unknown.contains(&"cost_usd_micros".to_owned()));
+        assert!(p.low.input_tokens <= p.high.input_tokens);
+        settle().await;
+        for route in ["a", "m"] {
+            assert!(
+                !h.dir.path().join("bin").join(route).join("count").exists(),
+                "route {route} was invoked by a dry run"
+            );
+        }
+        assert!(h
+            .state
+            .store
+            .list_runs(&Default::default())
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

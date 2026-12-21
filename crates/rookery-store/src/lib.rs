@@ -1,6 +1,7 @@
 //! SQLite repositories. A single connection serializes transactions, including
 //! reads that decide whether a write is legal. The file lock excludes other daemons.
 use async_trait::async_trait;
+use rookery_core::budget::SettlementStep;
 use rookery_core::digest::ContentDigest;
 use rookery_core::domain::approval::{Approval, ApprovalState};
 use rookery_core::domain::budget::{BudgetLimits, Reservation, ReservationState, UsageRecord};
@@ -1485,6 +1486,16 @@ impl RuntimeRecordStore for SqliteStore {
     }
     async fn record_usage_once(&self, usage: &UsageRecord, key: &UsageKey) -> StoreResult<bool> {
         self.record_usage_once_impl(usage, key).await
+    }
+    async fn settle_attempt_once(
+        &self,
+        key: &UsageKey,
+        steps: &[SettlementStep],
+        estimated: Option<&UsageRecord>,
+        at: Timestamp,
+    ) -> StoreResult<bool> {
+        self.settle_attempt_once_impl(key, steps, estimated, at)
+            .await
     }
     async fn record_effect_intent(&self, intent: &EffectIntent) -> StoreResult<EffectIntent> {
         self.record_effect_intent_impl(intent).await

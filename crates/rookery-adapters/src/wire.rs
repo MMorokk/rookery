@@ -1,5 +1,6 @@
 //! Translate only documented structured events. Free text never changes permissions.
 use super::*;
+use rookery_core::domain::budget::Money;
 use AdapterEvent as E;
 
 /// Error type, code and status strings that identify a failure without
@@ -224,15 +225,50 @@ fn quota_used_bp(u: &Value) -> Option<u32> {
         .filter(|f| f.is_finite() && (0.0..=1.0).contains(f))
         .map(|f| (f * 10_000.0).round() as u32)
 }
+/// Normalize a usage object (spec 8.1). `input_tokens` always includes
+/// cached input and `cached_input_tokens` is its cached share, so a cache hit
+/// is never counted twice:
+/// - Anthropic-style `cache_read_input_tokens` / `cache_creation_input_tokens`
+///   and opencode `cache.read` / `cache.write` are reported beside the input
+///   and are folded into it;
+/// - OpenAI-style `cached_input_tokens` is already inside the input.
+///
+/// `cumulative`, `image_units`, `tool_calls`, `quota_units` and
+/// `cost_usd_micros` are the shapes the fake drivers emit. Live gate
+/// unverified: whether real harnesses report cumulative totals, images, tool
+/// counts, quota units or a cost on this event.
+fn usage_report(u: &Value) -> UsageReport {
+    let n = |v: &Value| v.as_u64();
+    let input = n(&u["input_tokens"]).or_else(|| n(&u["input"]));
+    let beside_read = n(&u["cache_read_input_tokens"]).or_else(|| n(&u["cache"]["read"]));
+    let beside_write = n(&u["cache_creation_input_tokens"]).or_else(|| n(&u["cache"]["write"]));
+    let inside =
+        n(&u["cached_input_tokens"]).or_else(|| n(&u["input_tokens_details"]["cached_tokens"]));
+    let input_tokens = if beside_read.is_some() || beside_write.is_some() {
+        input.map(|i| {
+            i.saturating_add(beside_read.unwrap_or(0))
+                .saturating_add(beside_write.unwrap_or(0))
+        })
+    } else {
+        input
+    };
+    UsageReport {
+        input_tokens,
+        output_tokens: n(&u["output_tokens"]).or_else(|| n(&u["output"])),
+        quota_used_bp: quota_used_bp(u),
+        cached_input_tokens: beside_read.or(inside),
+        image_units: n(&u["image_units"]),
+        tool_calls: n(&u["tool_calls"]),
+        quota_units: n(&u["quota_units"]),
+        cumulative: u["cumulative"] == true,
+        cost: n(&u["cost_usd_micros"]).map(Money::usd_micros),
+        ..Default::default()
+    }
+}
 fn complete(u: &Value, outcome: TurnOutcome) -> E {
     E::TurnCompleted {
         outcome,
-        usage: u.is_object().then(|| UsageReport {
-            input_tokens: u["input_tokens"].as_u64().or_else(|| u["input"].as_u64()),
-            output_tokens: u["output_tokens"].as_u64().or_else(|| u["output"].as_u64()),
-            quota_used_bp: quota_used_bp(u),
-            ..Default::default()
-        }),
+        usage: u.is_object().then(|| usage_report(u)),
     }
 }
 pub(crate) fn decode(
@@ -429,5 +465,53 @@ mod tests {
         assert_eq!(usage(json!({"input_tokens": 2})), None);
         assert_eq!(usage(json!({"quota_used_fraction": 1.5})), None);
         assert_eq!(usage(json!({"quota_used_fraction": -0.1})), None);
+    }
+
+    #[test]
+    fn usage_reports_carry_cache_images_tools_quota_and_cumulative_flags() {
+        let report = |u: Value| match complete(&u, TurnOutcome::Completed) {
+            E::TurnCompleted { usage, .. } => usage.unwrap(),
+            _ => unreachable!(),
+        };
+        // Anthropic-style: cache reads and writes are reported beside the
+        // input, so they are folded into it; the cached share is the reads.
+        let r = report(json!({
+            "input_tokens": 10, "output_tokens": 5,
+            "cache_read_input_tokens": 80, "cache_creation_input_tokens": 30
+        }));
+        assert_eq!(r.input_tokens, Some(120));
+        assert_eq!(r.cached_input_tokens, Some(80));
+        assert!(!r.cumulative);
+        // OpenAI-style: the cached tokens are already inside the input.
+        let r = report(json!({"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 1}));
+        assert_eq!(r.input_tokens, Some(100));
+        assert_eq!(r.cached_input_tokens, Some(60));
+        // opencode: `cache.read` / `cache.write` beside `input`.
+        let r = report(json!({"input": 7, "output": 3, "cache": {"read": 50, "write": 0}}));
+        assert_eq!(r.input_tokens, Some(57));
+        assert_eq!(r.cached_input_tokens, Some(50));
+        // Running totals, images, tool calls, quota units and USD cost.
+        let r = report(json!({
+            "input_tokens": 1, "cumulative": true, "image_units": 2,
+            "tool_calls": 3, "quota_units": 4, "cost_usd_micros": 900
+        }));
+        assert!(r.cumulative);
+        assert_eq!(
+            (r.image_units, r.tool_calls, r.quota_units),
+            (Some(2), Some(3), Some(4))
+        );
+        assert_eq!(r.cost, Some(Money::usd_micros(900)));
+        // Nothing reported stays unknown.
+        let r = report(json!({"input_tokens": 1}));
+        assert_eq!(
+            (
+                r.cached_input_tokens,
+                r.image_units,
+                r.tool_calls,
+                r.quota_units,
+                r.cost
+            ),
+            (None, None, None, None, None)
+        );
     }
 }

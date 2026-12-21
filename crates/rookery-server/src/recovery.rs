@@ -671,7 +671,15 @@ impl Driver {
                 }
             }
             let _ = s.store.mark_process_exited(live.process_record_id).await;
-            s.release_reservations(&live.reservations).await;
+            s.settle_live_holds(
+                worker_id,
+                live.run_id,
+                live.task_id,
+                live.settle_key,
+                &live.reservations,
+                &live.observed,
+            )
+            .await;
             Some(live.workspace)
         } else {
             s.auth.revoke_worker(worker_id).await;

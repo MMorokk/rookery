@@ -793,6 +793,7 @@ async fn full_operator_command_surface_and_json_snapshots() {
                                     base_commit: None,
                                     repository: Some("/srv/demo".into()),
                                     warnings: vec![],
+                                    preflight: None,
                                 }),
                             },
                         )
