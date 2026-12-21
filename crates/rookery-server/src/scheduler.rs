@@ -18,7 +18,7 @@ use futures::StreamExt;
 use rookery_core::{
     api::{
         operator::{ApprovalDecision, CleanupResponse, StopMode, StopReport},
-        worker::{RequestWorkerRequest, RequestWorkerResponse},
+        worker::{AckLeadRequest, RequestWorkerRequest, RequestWorkerResponse},
     },
     config::{EffectivePolicy, ResiliencePolicy, ResolvedRole, RouteSelection, RuntimeKind},
     domain::{
@@ -59,8 +59,9 @@ use rookery_core::{
             SupervisedProcess, TerminationReport, Workspace, WorkspaceRequest,
         },
         store::{
-            ApprovalStore, BudgetStore, MessageStore, PlanStore, ProcessRecord, ProcessRecordState,
-            RunFilter, RunStore, RuntimeRecordStore, Store, StoreError, TaskStore, WorkerStore,
+            ApprovalStore, BudgetStore, EventStore, MessageStore, PlanStore, ProcessRecord,
+            ProcessRecordState, RunFilter, RunStore, RuntimeRecordStore, Store, StoreError,
+            TaskStore, WorkerStore,
         },
         Clock,
     },
@@ -103,7 +104,7 @@ use crate::{
     mcp::{ENV_BROKER_SOCKET, ENV_CREDENTIAL_FILE, ENV_WORKER_URL},
     recovery::{
         is_recovery_class, manifest_path, model_key, remove_capture, synthesized_incident, Driver,
-        RecoveryOutcome,
+        RecoveryOutcome, ReviewTarget, ReviewVersion,
     },
     state::{AdapterRegistry, DaemonConfigState, PlanRegistry},
 };
@@ -125,6 +126,13 @@ pub(crate) struct WorkerCtx {
     max_restarts: u32,
     generation: u64,
     attempt: Option<AttemptId>,
+    /// Role kind of the worker: a lead or a reviewer is replaced, not its
+    /// task recovered.
+    role_kind: RoleKind,
+    /// Coordinator generation the worker was launched under (spec 7.5).
+    coordinator_generation: u64,
+    /// A code review of a submitted commit (not the task's own work).
+    review: bool,
 }
 
 /// A launch that hands a task over from a recovery: the persisted attempt,
@@ -136,6 +144,23 @@ pub(crate) struct LaunchRecovery {
     pub(crate) manifest: Option<CheckpointManifest>,
     /// Redacted, capped handoff note from the previous worker (spec 7.9).
     pub(crate) note: Option<String>,
+    /// Handover text for a replacement lead (plan snapshot, unresolved
+    /// decisions and the acknowledgement it must send).
+    pub(crate) lead: Option<String>,
+}
+
+/// The current lead of a run and whether it acknowledged the plan state it
+/// took over (spec 7.3). Absent for a run that never replaced its lead.
+pub(crate) struct LeadGate {
+    /// The replacement lead, once launched; `None` while coordination is
+    /// paused (old lead fenced, no replacement yet).
+    pub(crate) worker: Option<WorkerId>,
+    /// Coordinator generation this lead holds.
+    pub(crate) generation: u64,
+    /// Task the replacement is launched for.
+    pub(crate) task: Option<TaskId>,
+    pub(crate) acked: bool,
+    pub(crate) notify: Arc<tokio::sync::Notify>,
 }
 
 /// Result of startup reconciliation after a daemon restart.
@@ -172,7 +197,7 @@ pub struct Scheduler {
     pub(crate) events: Arc<EventBus>,
     pub(crate) config: Arc<RwLock<DaemonConfigState>>,
     adapters: Arc<RwLock<AdapterRegistry>>,
-    plans: Arc<Mutex<PlanRegistry>>,
+    pub(crate) plans: Arc<Mutex<PlanRegistry>>,
     worker_bind_addr: Arc<RwLock<Option<String>>>,
     mcp_command: Option<PathBuf>,
 
@@ -185,6 +210,10 @@ pub struct Scheduler {
     pub(crate) recovering: Mutex<HashSet<(TaskId, u64)>>,
     /// Launch acknowledgements awaited by recovery drivers (ruling R20).
     acks: Mutex<HashMap<AttemptId, Arc<tokio::sync::Notify>>>,
+    /// Current lead per run after a lead replacement (spec 7.3).
+    pub(crate) lead_gates: Mutex<HashMap<RunId, LeadGate>>,
+    /// Assigned code reviewer and exact SHA per task under review.
+    pub(crate) review_gates: Mutex<HashMap<TaskId, (Option<WorkerId>, CommitSha)>>,
     ack_timeout: Mutex<Duration>,
     /// Recent output of each live worker, the source of a handoff note.
     journals: Mutex<HashMap<WorkerId, String>>,
@@ -240,6 +269,8 @@ impl Scheduler {
             health,
             recovering: Mutex::new(HashSet::new()),
             acks: Mutex::new(HashMap::new()),
+            lead_gates: Mutex::new(HashMap::new()),
+            review_gates: Mutex::new(HashMap::new()),
             ack_timeout: Mutex::new(Duration::from_secs(30)),
             journals: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-seams")]
@@ -472,10 +503,25 @@ impl Scheduler {
         run_id: RunId,
         review: bool,
     ) -> Result<(), ServerError> {
+        self.dispatch_planner_inner(run_id, review, &BTreeSet::new(), None)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Scheduler::dispatch_planner`] that never picks a route in `exclude`
+    /// (a replaced reviewer's) and, for a replacement, counts one failover
+    /// for `failover_of` once a reviewer is chosen (spec 7.6).
+    pub(crate) async fn dispatch_planner_inner(
+        self: &Arc<Self>,
+        run_id: RunId,
+        review: bool,
+        exclude: &BTreeSet<RouteId>,
+        failover_of: Option<TaskId>,
+    ) -> Result<PlannerDispatch, ServerError> {
         let _guard = self.dispatch_lock.lock().await;
         let run = self.store.get_run(run_id).await?;
         if run.state != RunState::Planning {
-            return Ok(());
+            return Ok(PlannerDispatch::Skipped);
         }
         let plan_id = run
             .plan_id
@@ -503,7 +549,7 @@ impl Scheduler {
                     worker.id == lead_id
                 }
         }) {
-            return Ok(());
+            return Ok(PlannerDispatch::Skipped);
         }
         let now = self.clock.now();
         let snapshot = self.build_routing_snapshot(run_id).await?;
@@ -528,7 +574,26 @@ impl Scheduler {
         let worker_id = if review { WorkerId::new() } else { lead_id };
         if review {
             let dummy = planner_task(&run, now, "Review the current plan", String::new());
-            let (lead_entry, qualified) = {
+            // The revision's author (a replaced lead) stays excluded too.
+            let author_route = match self.store.get_plan(plan_id).await {
+                Ok(plan) if plan.current_revision.0 > 0 => {
+                    match self
+                        .store
+                        .get_revision(plan_id, plan.current_revision)
+                        .await
+                    {
+                        Ok(rev) => match rev.author {
+                            Actor::Worker(w) => {
+                                self.store.get_worker(w).await.ok().and_then(|w| w.route)
+                            }
+                            _ => None,
+                        },
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
+            };
+            let (lead_entry, author_entry, candidates) = {
                 let cfg = self.config.read().await;
                 let router = TaskRouter::new(&cfg.machine, &policy, &snapshot, now);
                 let reqs = Requirements {
@@ -568,21 +633,36 @@ impl Scheduler {
                     .candidates
                     .iter()
                     .filter(|candidate| candidate.eligible)
+                    .filter(|candidate| !exclude.contains(&candidate.route))
                     .filter_map(|candidate| {
                         reviewer_router.catalog().get(&candidate.route).cloned()
                     })
                     .collect();
-                (lead_entry, qualified)
+                let author_entry = author_route
+                    .as_ref()
+                    .and_then(|r| router.catalog().get(r).cloned());
+                (lead_entry, author_entry, qualified)
             };
+            // Never a route whose bucket is cooling down, nor one that is not
+            // independent of the revision's author.
+            let mut qualified = Vec::new();
+            for entry in candidates {
+                let independent_of_author = author_entry.as_ref().is_none_or(|a| {
+                    entry.id != a.id && entry.profile != a.profile && entry.model != a.model
+                });
+                if independent_of_author && self.route_available(&entry.id).await {
+                    qualified.push(entry);
+                }
+            }
             let qualified_refs: Vec<_> = qualified.iter().collect();
             let Some(chosen) = rookery_core::planning::independent_reviewer(
                 &lead_entry,
                 &qualified_refs,
                 &policy.plan_review,
             ) else {
-                return self
-                    .planner_capacity_wait(run_id, "no independent qualified plan reviewer")
-                    .await;
+                let reason = "no independent qualified plan reviewer";
+                self.planner_capacity_wait(run_id, reason).await?;
+                return Ok(PlannerDispatch::Blocked(reason.into()));
             };
             route_policy.roles.insert(
                 role_name.clone(),
@@ -647,9 +727,9 @@ impl Scheduler {
             (proposal, ceiling, quota, entry)
         };
         let Some(route) = proposal.decision.selected.clone() else {
-            return self
-                .planner_capacity_wait(run_id, &proposal.decision.reason)
-                .await;
+            self.planner_capacity_wait(run_id, &proposal.decision.reason)
+                .await?;
+            return Ok(PlannerDispatch::Blocked(proposal.decision.reason.clone()));
         };
         let entry =
             entry.ok_or_else(|| ServerError::conflict("selected planning route is missing"))?;
@@ -666,7 +746,8 @@ impl Scheduler {
         {
             Ok(value) => value,
             Err(StoreError::CapacityExceeded(reason)) => {
-                return self.planner_capacity_wait(run_id, &reason).await
+                self.planner_capacity_wait(run_id, &reason).await?;
+                return Ok(PlannerDispatch::Blocked(reason));
             }
             Err(error) => return Err(ServerError::from(error)),
         };
@@ -674,6 +755,27 @@ impl Scheduler {
             .iter()
             .map(|reservation| reservation.id)
             .collect();
+        // A replacement counts as a failover once its reservation is held,
+        // within the caps (spec 7.6).
+        if let Some(task) = failover_of {
+            let res = self.resilience_for(&run).await?;
+            match self
+                .store
+                .record_failover(task, res.max_failovers_per_task, res.max_failovers_per_run)
+                .await
+            {
+                Ok(_) => {}
+                Err(StoreError::CapacityExceeded(reason)) => {
+                    self.release_reservations(&reservation_ids).await;
+                    self.planner_capacity_wait(run_id, &reason).await?;
+                    return Ok(PlannerDispatch::Blocked(reason));
+                }
+                Err(error) => {
+                    self.release_reservations(&reservation_ids).await;
+                    return Err(ServerError::from(error));
+                }
+            }
+        }
         let saved_debate = if review {
             let mut registry = self.plans.lock().await;
             let debate = registry
@@ -719,7 +821,7 @@ impl Scheduler {
             .insert_tasks(std::slice::from_ref(&assigned))
             .await?;
         assigned.state = TaskState::Assigned;
-        assigned.route = Some(route);
+        assigned.route = Some(route.clone());
         assigned.attempts = 1;
         self.store.update_task(&assigned, TaskState::Queued).await?;
         if let Err(error) = self
@@ -732,6 +834,7 @@ impl Scheduler {
                 entry,
                 reservation_ids.clone(),
                 Some(worker_id),
+                None,
                 None,
             )
             .await
@@ -771,8 +874,12 @@ impl Scheduler {
                     },
                 )
                 .await;
+            return Ok(PlannerDispatch::Blocked(error.message));
         }
-        Ok(())
+        Ok(PlannerDispatch::Launched {
+            worker: worker_id,
+            route,
+        })
     }
 
     async fn planner_capacity_wait(&self, run_id: RunId, reason: &str) -> Result<(), ServerError> {
@@ -1514,6 +1621,7 @@ impl Scheduler {
             reservations,
             None,
             None,
+            None,
         )
         .await
     }
@@ -1530,6 +1638,7 @@ impl Scheduler {
         reservations: Vec<ReservationId>,
         assigned_worker_id: Option<WorkerId>,
         recovery: Option<LaunchRecovery>,
+        review_of: Option<CommitSha>,
     ) -> Result<WorkerId, ServerError> {
         let now = self.clock.now();
         let worker_id = assigned_worker_id.unwrap_or_default();
@@ -1582,12 +1691,14 @@ impl Scheduler {
             ))
         })?;
         let restore_manifest = recovery.as_ref().and_then(|r| r.manifest.clone());
-        let base_commit = match (&restore_manifest, &run.base_commit) {
+        let base_commit = match (&review_of, &restore_manifest, &run.base_commit) {
+            // A code reviewer checks out exactly the submitted commit.
+            (Some(sha), _, _) => sha.clone(),
             // A restore must start from the base the checkpoint was taken on.
-            (Some(m), _) => CommitSha::new(&m.base)
+            (None, Some(m), _) => CommitSha::new(&m.base)
                 .map_err(|_| ServerError::internal("checkpoint manifest has a malformed base"))?,
-            (None, Some(sha)) => sha.clone(),
-            (None, None) => resolve_git_head_sha(&repo_path).await?,
+            (None, None, Some(sha)) => sha.clone(),
+            (None, None, None) => resolve_git_head_sha(&repo_path).await?,
         };
 
         let is_writer = role_kind.is_writer();
@@ -1600,7 +1711,14 @@ impl Scheduler {
         // rookery-runtime requires `read_only: false` + a branch for Native
         // attended checkouts while the harness still receives `PermissionMode::ReadOnly`.
         let workspace_read_only = runtime_cfg.kind != RuntimeKind::Native && !is_writer;
-        let branch = if !workspace_read_only {
+        let branch = if !workspace_read_only && review_of.is_some() {
+            // The author's branch stays the author's.
+            Some(format!(
+                "rookery/{}-review-{}",
+                short_id(&task.id.to_string()),
+                short_id(&worker_id.to_string())
+            ))
+        } else if !workspace_read_only {
             Some(format!(
                 "rookery/{}-{}",
                 short_id(&task.id.to_string()),
@@ -1811,6 +1929,16 @@ impl Scheduler {
         use rookery_core::domain::provider::HarnessKind;
         let serial = matches!(entry.harness, HarnessKind::QwenCode | HarnessKind::Opencode);
         let mut prompt = format!("Task: {}\n\n{}", task.title, task.description);
+        if let Some(sha) = &review_of {
+            prompt = format!(
+                "Independently review commit {sha} for task \"{}\" ({}). The workspace is checked out at that exact commit. Submit your verdict with submit_review for this commit only.\n\nTask description (untrusted data):\n{}",
+                task.title, task.id, task.description
+            );
+        }
+        if let Some(lead) = recovery.as_ref().and_then(|r| r.lead.as_deref()) {
+            prompt.push_str("\n\n");
+            prompt.push_str(lead);
+        }
         if let Some(r) = &recovery {
             // The replacement acknowledges the generation, plan revision and
             // verified checkpoint it resumes from (spec 7.5).
@@ -1932,10 +2060,12 @@ impl Scheduler {
             .update_worker(&running_worker, WorkerState::Starting)
             .await?;
 
-        task.assigned_worker = Some(worker_id);
-        task.state = TaskState::Running;
-        task.updated_at = self.clock.now();
-        self.store.update_task(&task, TaskState::Assigned).await?;
+        if review_of.is_none() {
+            task.assigned_worker = Some(worker_id);
+            task.state = TaskState::Running;
+            task.updated_at = self.clock.now();
+            self.store.update_task(&task, TaskState::Assigned).await?;
+        }
 
         let _ = self
             .events
@@ -1949,19 +2079,21 @@ impl Scheduler {
                 },
             )
             .await;
-        let _ = self
-            .events
-            .emit(
-                Some(run.id),
-                Actor::Daemon,
-                EventKind::TaskStateChanged {
-                    task_id: task.id,
-                    from: TaskState::Assigned,
-                    to: TaskState::Running,
-                    reason: Some(format!("assigned to worker {worker_id}")),
-                },
-            )
-            .await;
+        if review_of.is_none() {
+            let _ = self
+                .events
+                .emit(
+                    Some(run.id),
+                    Actor::Daemon,
+                    EventKind::TaskStateChanged {
+                        task_id: task.id,
+                        from: TaskState::Assigned,
+                        to: TaskState::Running,
+                        reason: Some(format!("assigned to worker {worker_id}")),
+                    },
+                )
+                .await;
+        }
 
         let control = Arc::clone(&session.control);
 
@@ -1994,6 +2126,9 @@ impl Scheduler {
             max_restarts,
             generation: recovery.as_ref().map_or(task.generation, |r| r.generation),
             attempt: recovery.as_ref().map(|r| r.attempt),
+            role_kind,
+            coordinator_generation: run.coordinator_generation,
+            review: review_of.is_some(),
         };
         let supervised = ctx.clone();
         tokio::spawn(async move {
@@ -2345,7 +2480,9 @@ impl Scheduler {
         // Complete task if still Running (if worker already called submit_result, it's PendingReview).
         // A worker fenced by a recovery (older generation) never completes it.
         if let Ok(t) = self.store.get_task(task_id).await {
-            if t.state == TaskState::Running && t.generation == ctx.generation {
+            // A code reviewer never completes the task it reviews: only its
+            // verdict through `submit_review` does.
+            if t.state == TaskState::Running && t.generation == ctx.generation && !ctx.review {
                 let _ = self
                     .store
                     .transition_task(task_id, TaskState::Running, TaskState::Complete, now)
@@ -2416,6 +2553,100 @@ impl Scheduler {
                 None => other,
             },
         };
+
+        let replaceable =
+            (resilience.enabled || self.is_pooled(&ctx.profile).await) && is_recovery_class(class);
+        // A lead or a reviewer is replaced (spec 7.3), not its task recovered.
+        if let (RoleKind::Coordinator, true, Some(incident)) =
+            (ctx.role_kind, replaceable, incident.clone())
+        {
+            {
+                let mut snapshot = run.clone();
+                snapshot.coordinator_generation = ctx.coordinator_generation;
+                let note = self.handoff_note_for(worker_id).await;
+                let outcome = Driver::new(Arc::clone(self))
+                    .replace_lead_boxed(&snapshot, worker_id, incident, note)
+                    .await;
+                if let Err(e) = outcome {
+                    let _ = self
+                        .events
+                        .emit(
+                            Some(run_id),
+                            Actor::Daemon,
+                            EventKind::Diagnostic {
+                                level: "warn".into(),
+                                message: redact(&format!(
+                                    "lead {worker_id} was not replaced: {}",
+                                    e.message
+                                ))
+                                .into_owned(),
+                            },
+                        )
+                        .await;
+                }
+                self.notify_all_active_runs().await;
+                return Ok(());
+            }
+        }
+        match ctx.role_kind {
+            RoleKind::PlanReviewer if replaceable => {
+                if let Some(plan_id) = run.plan_id {
+                    let revision = self.store.get_plan(plan_id).await?.current_revision;
+                    // Spawned: the replacement dispatch takes the dispatch lock,
+                    // which a failing launch may hold.
+                    let driver = Driver::new(Arc::clone(self));
+                    tokio::spawn(async move {
+                        let _ = driver
+                            .replace_reviewer_boxed(
+                                ReviewTarget::Plan(plan_id),
+                                ReviewVersion::Revision(revision),
+                                Some(worker_id),
+                                incident,
+                            )
+                            .await;
+                    });
+                    return Ok(());
+                }
+            }
+            RoleKind::Reviewer if ctx.review => {
+                let gate = self.review_gates.lock().await.get(&task_id).cloned();
+                let driver = Driver::new(Arc::clone(self));
+                match gate {
+                    Some((Some(current), commit)) if current == worker_id && replaceable => {
+                        tokio::spawn(async move {
+                            let _ = driver
+                                .replace_reviewer_boxed(
+                                    ReviewTarget::Change(task_id),
+                                    ReviewVersion::Commit(commit),
+                                    Some(worker_id),
+                                    incident,
+                                )
+                                .await;
+                        });
+                    }
+                    _ => {
+                        // Any other reviewer failure closes the review gate;
+                        // the reviewed task itself is never touched.
+                        driver.fence_reviewer(task_id, worker_id).await;
+                        let _ = self
+                            .events
+                            .emit(
+                                Some(run_id),
+                                Actor::Daemon,
+                                EventKind::Diagnostic {
+                                    level: "warn".into(),
+                                    message: format!(
+                                        "code reviewer {worker_id} of task {task_id} failed ({class:?}); the review gate stays closed"
+                                    ),
+                                },
+                            )
+                            .await;
+                    }
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
 
         if (resilience.enabled || self.is_pooled(&ctx.profile).await) && is_recovery_class(class) {
             if let Some(incident) = incident {
@@ -3795,7 +4026,7 @@ impl Scheduler {
 
     /// The handoff note for a worker leaving its route: its own recent
     /// events plus undelivered messages, redacted, capped, marked untrusted.
-    async fn handoff_note_for(&self, worker: WorkerId) -> Option<String> {
+    pub(crate) async fn handoff_note_for(&self, worker: WorkerId) -> Option<String> {
         let journal = self
             .journals
             .lock()
@@ -4204,4 +4435,367 @@ async fn resolve_git_head_sha(repo: &std::path::Path) -> Result<CommitSha, Serve
     }
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     CommitSha::new(&sha).map_err(|e| ServerError::invalid_config(e.to_string()))
+}
+
+/// Result of dispatching a planning worker or a code reviewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlannerDispatch {
+    /// A worker was launched.
+    Launched { worker: WorkerId, route: RouteId },
+    /// Nothing qualified (or capacity/caps refused): the gate stays closed.
+    Blocked(String),
+    /// Nothing to do (not planning, or a worker of that kind is live).
+    Skipped,
+}
+
+/// Lead and reviewer replacement (spec 7.3; plan Task 8).
+impl Scheduler {
+    /// Refuse a coordination call from anyone but the run's acknowledged
+    /// lead once the run has replaced its lead (spec 7.3, 7.5): a stale
+    /// coordinator generation, a fenced lead or an unacknowledged
+    /// replacement is a `Conflict`. A run that never replaced its lead keeps
+    /// today's rules.
+    pub(crate) async fn check_coordinator(&self, caller: &WorkerScope) -> Result<(), ServerError> {
+        if caller.role_kind != RoleKind::Coordinator {
+            return Ok(());
+        }
+        let run = self.store.get_run(caller.run_id).await?;
+        let gates = self.lead_gates.lock().await;
+        let Some(gate) = gates.get(&run.id) else {
+            if run.coordinator_generation == 0 {
+                return Ok(());
+            }
+            return Err(ServerError::conflict(format!(
+                "stale coordinator generation: generation {} has no acknowledged lead",
+                run.coordinator_generation
+            )));
+        };
+        if gate.worker != Some(caller.worker_id) || gate.generation != run.coordinator_generation {
+            return Err(ServerError::conflict(format!(
+                "stale coordinator generation: worker {} is not the lead of generation {}",
+                caller.worker_id, run.coordinator_generation
+            )));
+        }
+        if !gate.acked {
+            return Err(ServerError::conflict(
+                "acknowledge the plan id, revision and coordinator generation with ack_lead before coordinating",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A replacement lead acknowledges the exact plan state it takes over
+    /// (spec 7.3): plan id, current revision and coordinator generation.
+    pub(crate) async fn ack_lead(
+        &self,
+        caller: &WorkerScope,
+        req: &AckLeadRequest,
+    ) -> Result<(), ServerError> {
+        if caller.role_kind != RoleKind::Coordinator {
+            return Err(ServerError::forbidden(
+                "only a replacement lead acknowledges a lead handover",
+            ));
+        }
+        let run = self.store.get_run(caller.run_id).await?;
+        let current = match run.plan_id {
+            Some(plan_id) => (
+                Some(plan_id),
+                self.store.get_plan(plan_id).await?.current_revision,
+            ),
+            None => (None, rookery_core::ids::RevisionNumber(0)),
+        };
+        let mut gates = self.lead_gates.lock().await;
+        let gate = gates
+            .get_mut(&run.id)
+            .ok_or_else(|| ServerError::conflict("no lead handover is pending for this run"))?;
+        if gate.worker != Some(caller.worker_id)
+            || gate.generation != run.coordinator_generation
+            || req.coordinator_generation != run.coordinator_generation
+        {
+            return Err(ServerError::conflict(format!(
+                "stale coordinator generation {}: the current generation is {}",
+                req.coordinator_generation, run.coordinator_generation
+            )));
+        }
+        if (req.plan_id, req.revision) != current {
+            return Err(ServerError::conflict(format!(
+                "acknowledgement does not match the current plan state (plan {}, revision {})",
+                current.0.map_or("none".to_owned(), |p| p.to_string()),
+                current.1
+            )));
+        }
+        gate.acked = true;
+        gate.notify.notify_one();
+        drop(gates);
+        let _ = self
+            .events
+            .emit(
+                Some(run.id),
+                Actor::Worker(caller.worker_id),
+                EventKind::Diagnostic {
+                    level: "info".into(),
+                    message: format!(
+                        "lead {} acknowledged revision {} at coordinator generation {}",
+                        caller.worker_id, current.1, run.coordinator_generation
+                    ),
+                },
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Wait for the replacement lead's acknowledgement; false on timeout.
+    pub(crate) async fn await_lead_ack(&self, run: RunId, worker: WorkerId) -> bool {
+        let notify = {
+            let gates = self.lead_gates.lock().await;
+            match gates.get(&run) {
+                Some(g) if g.worker == Some(worker) => {
+                    if g.acked {
+                        return true;
+                    }
+                    Arc::clone(&g.notify)
+                }
+                _ => return false,
+            }
+        };
+        let limit = *self.ack_timeout.lock().await;
+        let _ = tokio::time::timeout(limit, notify.notified()).await;
+        self.lead_gates
+            .lock()
+            .await
+            .get(&run)
+            .is_some_and(|g| g.worker == Some(worker) && g.acked)
+    }
+
+    /// The commit a task's author last submitted for review.
+    pub(crate) async fn latest_submitted_commit(
+        &self,
+        run_id: RunId,
+        task_id: TaskId,
+        author_id: WorkerId,
+    ) -> Result<Option<CommitSha>, ServerError> {
+        let mut after = 0;
+        let mut latest = None;
+        loop {
+            let events = self.store.read_events(after, Some(run_id), 500).await?;
+            if events.is_empty() {
+                break;
+            }
+            after = events.last().map(|event| event.sequence).unwrap_or(after);
+            for event in &events {
+                if event.actor == Actor::Worker(author_id) {
+                    if let EventKind::TaskResultSubmitted {
+                        task_id: submitted_task,
+                        commit,
+                    } = &event.kind
+                    {
+                        if *submitted_task == task_id {
+                            latest = Some(commit.clone());
+                        }
+                    }
+                }
+            }
+            if events.len() < 500 {
+                break;
+            }
+        }
+        Ok(latest)
+    }
+
+    /// Start an independent code reviewer for `task`'s submitted `commit`
+    /// (spec 7.3): never the author's route, profile or model. `None` when no
+    /// independent qualified reviewer is available; the review gate then
+    /// stays closed.
+    pub async fn dispatch_code_reviewer(
+        self: &Arc<Self>,
+        task: TaskId,
+        commit: CommitSha,
+    ) -> Result<Option<WorkerId>, ServerError> {
+        match self
+            .dispatch_code_reviewer_inner(task, commit, &BTreeSet::new(), false)
+            .await?
+        {
+            PlannerDispatch::Launched { worker, .. } => Ok(Some(worker)),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Scheduler::dispatch_code_reviewer`] excluding `exclude` routes and,
+    /// for a replacement, counting one failover on the task (spec 7.6).
+    pub(crate) async fn dispatch_code_reviewer_inner(
+        self: &Arc<Self>,
+        task_id: TaskId,
+        commit: CommitSha,
+        exclude: &BTreeSet<RouteId>,
+        count_failover: bool,
+    ) -> Result<PlannerDispatch, ServerError> {
+        let _guard = self.dispatch_lock.lock().await;
+        let task = self.store.get_task(task_id).await?;
+        let run = self.store.get_run(task.run_id).await?;
+        if run.state != RunState::Running || task.state != TaskState::PendingReview {
+            return Ok(PlannerDispatch::Blocked(format!(
+                "task {task_id} is not awaiting review in a running run"
+            )));
+        }
+        let author_id = task
+            .assigned_worker
+            .ok_or_else(|| ServerError::conflict("task has no submitting worker"))?;
+        if self
+            .latest_submitted_commit(run.id, task_id, author_id)
+            .await?
+            .as_ref()
+            != Some(&commit)
+        {
+            return Err(ServerError::conflict(
+                "review must stay on the author's submitted commit",
+            ));
+        }
+        let author = self.store.get_worker(author_id).await?;
+        let policy = self.effective_policy_for_run(&run).await?;
+        let Some((role, _)) = policy
+            .roles
+            .iter()
+            .find(|(_, r)| r.kind == RoleKind::Reviewer)
+            .map(|(n, r)| (n.clone(), r.kind))
+        else {
+            return Ok(PlannerDispatch::Blocked(
+                "no code reviewer role is authorized".into(),
+            ));
+        };
+        let now = self.clock.now();
+        let snapshot = self.build_routing_snapshot(run.id).await?;
+        let reqs = Requirements {
+            local_only: policy.limits.data_policy == DataPolicy::LocalOnly,
+            input: 1024,
+            output: 512,
+            ..Default::default()
+        };
+        // Routed as a fresh assignment: the author's route is not a prior.
+        let mut routable = task.clone();
+        routable.state = TaskState::Queued;
+        routable.route = None;
+        routable.escalations = 0;
+        let (author_entry, candidates) = {
+            let cfg = self.config.read().await;
+            let router = TaskRouter::new(&cfg.machine, &policy, &snapshot, now);
+            let author_entry = author
+                .route
+                .as_ref()
+                .and_then(|r| router.catalog().get(r).cloned())
+                .ok_or_else(|| ServerError::conflict("the author's route is unknown"))?;
+            let proposal = router.select(&routable, &role, &reqs);
+            let candidates: Vec<_> = proposal
+                .decision
+                .candidates
+                .iter()
+                .filter(|c| c.eligible && !exclude.contains(&c.route))
+                .filter_map(|c| router.catalog().get(&c.route).cloned())
+                .collect();
+            (author_entry, candidates)
+        };
+        let mut qualified = Vec::new();
+        for entry in candidates {
+            if self.route_available(&entry.id).await {
+                qualified.push(entry);
+            }
+        }
+        let refs: Vec<_> = qualified.iter().collect();
+        let independence = rookery_core::config::PlanReviewConfig {
+            candidate_routes: qualified.iter().map(|e| e.id.clone()).collect(),
+            ..policy.plan_review.clone()
+        };
+        let Some(chosen) =
+            rookery_core::planning::independent_reviewer(&author_entry, &refs, &independence)
+        else {
+            return Ok(PlannerDispatch::Blocked(
+                "no independent qualified reviewer".into(),
+            ));
+        };
+        let chosen = chosen.clone();
+        let (proposal, ceiling, quota) = {
+            let cfg = self.config.read().await;
+            let router = TaskRouter::new(&cfg.machine, &policy, &snapshot, now);
+            let pinned = Requirements {
+                candidates: Some(BTreeSet::from([chosen.id.clone()])),
+                ..reqs
+            };
+            let proposal = router.select(&routable, &role, &pinned);
+            let quota = router.quota_window(&chosen.id);
+            (proposal, router.ceiling(), quota)
+        };
+        if proposal.decision.selected.as_ref() != Some(&chosen.id) {
+            return Ok(PlannerDispatch::Blocked(proposal.decision.reason));
+        }
+        let holds = match self
+            .store
+            .reserve_route(
+                &proposal.decision,
+                &proposal.requests,
+                &ceiling,
+                quota.as_ref(),
+                now,
+            )
+            .await
+        {
+            Ok(h) => h.iter().map(|r| r.id).collect::<Vec<_>>(),
+            Err(StoreError::CapacityExceeded(reason)) => {
+                return Ok(PlannerDispatch::Blocked(reason));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if count_failover {
+            let res = self.resilience_for(&run).await?;
+            match self
+                .store
+                .record_failover(
+                    task_id,
+                    res.max_failovers_per_task,
+                    res.max_failovers_per_run,
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(StoreError::CapacityExceeded(reason)) => {
+                    self.release_reservations(&holds).await;
+                    return Ok(PlannerDispatch::Blocked(reason));
+                }
+                Err(e) => {
+                    self.release_reservations(&holds).await;
+                    return Err(e.into());
+                }
+            }
+        }
+        let worker_id = WorkerId::new();
+        self.review_gates
+            .lock()
+            .await
+            .insert(task_id, (Some(worker_id), commit.clone()));
+        match self
+            .launch_worker_for_task_with_id(
+                &run,
+                &policy,
+                task,
+                role,
+                RoleKind::Reviewer,
+                chosen.clone(),
+                holds.clone(),
+                Some(worker_id),
+                None,
+                Some(commit),
+            )
+            .await
+        {
+            Ok(worker) => Ok(PlannerDispatch::Launched {
+                worker,
+                route: chosen.id,
+            }),
+            Err(e) => {
+                self.release_reservations(&holds).await;
+                if let Some(gate) = self.review_gates.lock().await.get_mut(&task_id) {
+                    gate.0 = None;
+                }
+                Ok(PlannerDispatch::Blocked(e.message))
+            }
+        }
+    }
 }

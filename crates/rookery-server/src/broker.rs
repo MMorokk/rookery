@@ -398,6 +398,7 @@ impl WorkerBroker {
                 "only the coordinator/lead role may request additional workers",
             ));
         }
+        self.state.scheduler.check_coordinator(caller).await?;
         self.state
             .scheduler
             .handle_worker_request(caller, req)
@@ -545,6 +546,14 @@ impl WorkerBroker {
             return Err(ServerError::forbidden(
                 "review credential is not scoped to this task",
             ));
+        }
+        // Once a reviewer was replaced, only the current one may review.
+        if let Some((current, _)) = self.state.scheduler.review_gates.lock().await.get(&task_id) {
+            if *current != Some(caller.worker_id) {
+                return Err(ServerError::conflict(
+                    "stale reviewer: this review was handed to another reviewer",
+                ));
+            }
         }
         if task.assigned_worker == Some(caller.worker_id) {
             return Err(ServerError::forbidden(
@@ -748,6 +757,7 @@ impl WorkerBroker {
                 "only the assigned lead may submit plan revisions",
             ));
         }
+        self.state.scheduler.check_coordinator(caller).await?;
         let plan_id = Self::require_plan_id(caller)?;
         let mut plan = self.state.store.get_plan(plan_id).await?;
         if req.based_on != plan.current_revision {
@@ -996,6 +1006,7 @@ impl WorkerBroker {
                 "only the assigned lead may respond to plan review findings",
             ));
         }
+        self.state.scheduler.check_coordinator(caller).await?;
         let plan_id = Self::require_plan_id(caller)?;
         let response = redact(req.response.trim()).into_owned();
         if response.is_empty() {
@@ -1034,6 +1045,7 @@ impl WorkerBroker {
                 "only the assigned lead may request clarifications",
             ));
         }
+        self.state.scheduler.check_coordinator(caller).await?;
         if req.questions.is_empty() {
             return Err(ServerError::bad_request(
                 "at least one clarification question is required",
@@ -1219,6 +1231,20 @@ async fn verify_current_commit(
         ));
     }
     Ok(())
+}
+
+impl WorkerBroker {
+    /// `ack_lead(plan_id, revision, coordinator_generation)`: a replacement
+    /// lead acknowledges the exact plan state it takes over before any
+    /// coordination (spec 7.3). A mismatch is a `Conflict`.
+    pub async fn ack_lead(
+        &self,
+        caller: &WorkerScope,
+        req: rookery_core::api::worker::AckLeadRequest,
+    ) -> Result<Ack, ServerError> {
+        self.state.scheduler.ack_lead(caller, &req).await?;
+        Ok(Ack { ok: true })
+    }
 }
 
 #[cfg(test)]
