@@ -2544,7 +2544,12 @@ impl Scheduler {
                         .await;
                 }
                 AdapterEvent::Exited { code } => {
-                    self.journals.lock().await.remove(&worker_id);
+                    // A worker that ended while its provider approval is
+                    // pending keeps its journal: the operator's decision hands
+                    // its work over with the note.
+                    if !self.provider_approval_pending(worker_id, task_id).await {
+                        self.journals.lock().await.remove(&worker_id);
+                    }
                     if let Some(live) = self.live_workers.lock().await.remove(&worker_id) {
                         let _ = self.store.mark_process_exited(live.process_record_id).await;
                         if let Some(h) = live.broker_task {
@@ -2971,6 +2976,63 @@ impl Scheduler {
                                 },
                             )
                             .await;
+                    } else if !t.state.is_terminal() && ctx.role_kind == RoleKind::Coordinator {
+                        // A planning task is never requeued (a writer would
+                        // take it): the lead is handed over.
+                        let mut snapshot = run.clone();
+                        snapshot.coordinator_generation = ctx.coordinator_generation;
+                        let note = self.handoff_note_for(worker_id).await;
+                        let sched = Arc::clone(self);
+                        // No bucket: a crash says nothing about capacity, so
+                        // no cooldown is recorded; the replacement still
+                        // counts against the lead cap.
+                        let incident = IncidentReport::new(
+                            class,
+                            None,
+                            now,
+                            None,
+                            ResetSource::Unknown,
+                            Confidence::Heuristic,
+                            &clean_msg,
+                        );
+                        tokio::spawn(async move {
+                            let driver = Driver::new(Arc::clone(&sched));
+                            if let Err(e) = driver
+                                .replace_lead_boxed(&snapshot, worker_id, incident, note)
+                                .await
+                            {
+                                let _ = sched
+                                    .events
+                                    .emit(
+                                        Some(snapshot.id),
+                                        Actor::Daemon,
+                                        EventKind::Diagnostic {
+                                            level: "warn".into(),
+                                            message: redact(&format!(
+                                                "lead {worker_id} was not replaced: {}",
+                                                e.message
+                                            ))
+                                            .into_owned(),
+                                        },
+                                    )
+                                    .await;
+                            }
+                        });
+                    } else if !t.state.is_terminal() && ctx.role_kind == RoleKind::PlanReviewer {
+                        // Nor is a review task: it is closed and the review
+                        // dispatched again.
+                        self.close_review_task(
+                            task_id,
+                            "plan reviewer failed; review dispatched again",
+                        )
+                        .await;
+                        let sched = Arc::clone(self);
+                        let incident = incident.clone();
+                        tokio::spawn(async move {
+                            sched
+                                .redispatch_plan_review(run_id, worker_id, incident)
+                                .await;
+                        });
                     } else if !t.state.is_terminal() {
                         let prev = t.state;
                         // Bounded restart: allow up to `max_restarts` replacements (1 initial + max_restarts retries).
@@ -3079,63 +3141,51 @@ impl Scheduler {
             };
             let _ = ctrl.respond_approval(request_id, response).await;
         }
+        let Ok(worker) = self.store.get_worker(worker_id).await else {
+            return;
+        };
         // After a restart the pending map is empty: the worker names its task.
         let task_id = match task_id {
-            None if !live => self
-                .store
-                .get_worker(worker_id)
-                .await
-                .ok()
-                .and_then(|w| w.task_id),
+            None if !live => worker.task_id,
             other => other,
         };
-        if let Some(tid) = task_id {
-            if let Ok(t) = self.store.get_task(tid).await {
-                if t.state == TaskState::Waiting(WaitReason::Approval) {
-                    if live {
-                        let _ = self
-                            .store
-                            .transition_task(
-                                tid,
-                                TaskState::Waiting(WaitReason::Approval),
-                                TaskState::Running,
-                                self.clock.now(),
-                            )
-                            .await;
-                    } else if t.assigned_worker == Some(worker_id)
-                        && self
-                            .move_unassigned(
-                                tid,
-                                TaskState::Waiting(WaitReason::Approval),
-                                TaskState::Queued,
-                            )
-                            .await
-                            .is_ok()
-                    {
-                        // The worker that asked is gone: the decided task
-                        // goes back to the queue rather than to a worker
-                        // that can no longer run it.
-                        let _ = self
-                            .events
-                            .emit(
-                                Some(t.run_id),
-                                Actor::Daemon,
-                                EventKind::TaskStateChanged {
-                                    task_id: tid,
-                                    from: TaskState::Waiting(WaitReason::Approval),
-                                    to: TaskState::Queued,
-                                    reason: Some(
-                                        "provider approval decided after its worker ended; task requeued"
-                                            .into(),
-                                    ),
-                                },
-                            )
-                            .await;
-                        self.notify_run(t.run_id);
-                    }
-                }
-            }
+        let Some(tid) = task_id else {
+            return;
+        };
+        let Ok(t) = self.store.get_task(tid).await else {
+            return;
+        };
+        if t.state != TaskState::Waiting(WaitReason::Approval)
+            || t.assigned_worker != Some(worker_id)
+        {
+            return;
         }
+        if live {
+            let _ = self
+                .store
+                .transition_task(
+                    tid,
+                    TaskState::Waiting(WaitReason::Approval),
+                    TaskState::Running,
+                    self.clock.now(),
+                )
+                .await;
+            // Liveness was read before the awaits above: a worker that ended
+            // meanwhile must not leave the task Running with nobody on it.
+            if self.live_workers.lock().await.contains_key(&worker_id) {
+                return;
+            }
+            match self.store.get_task(tid).await {
+                Ok(t) if t.state == TaskState::Running && t.assigned_worker == Some(worker_id) => {
+                    self.continue_after_gone(worker, t);
+                }
+                _ => {}
+            }
+            return;
+        }
+        // The worker that asked is gone: its task continues by role, through
+        // the fenced transaction (never a plain requeue).
+        self.continue_after_gone(worker, t);
     }
 
     /// Wake an idle worker when a durable message arrives in its inbox.
@@ -3597,12 +3647,20 @@ impl Scheduler {
         }
     }
 
-    /// Checkpoint stop of `run_id`: every live worker running its own task
-    /// (not a lead, plan reviewer or code reviewer: those are restored by
-    /// their own handover paths) is drained through the recovery driver, so
-    /// its task keeps its work and continues on resume instead of staying
-    /// `Running` with no worker (ruling R28, spec 7.9). Returns
-    /// `(checkpointed, stopped)` worker counts.
+    /// Checkpoint stop of `run_id`: every live worker running its own task is
+    /// handed over before the rest stop, so no task stays `Running` with no
+    /// worker (ruling R28, spec 7.9):
+    /// - a task worker is drained through the recovery driver: its task keeps
+    ///   its work and continues on resume;
+    /// - a lead mid-turn in an executing run is handed over (it captures
+    ///   nothing); during planning the resume's planning restore hands it
+    ///   over instead;
+    /// - a plan reviewer's task is closed: the resume interrupts the review
+    ///   and dispatches a new reviewer.
+    ///
+    /// A code reviewer is not its task's assigned worker and a task waiting
+    /// for a provider approval keeps that wait. Returns `(checkpointed,
+    /// stopped)` worker counts.
     async fn checkpoint_running_tasks(self: &Arc<Self>, run_id: RunId) -> (u32, u32) {
         let live: Vec<(WorkerId, TaskId)> = self
             .live_workers
@@ -3617,17 +3675,9 @@ impl Scheduler {
             let Ok(worker) = self.store.get_worker(worker_id).await else {
                 continue;
             };
-            if matches!(
-                worker.role_kind,
-                RoleKind::Coordinator | RoleKind::PlanReviewer
-            ) {
-                continue;
-            }
             let Ok(task) = self.store.get_task(task_id).await else {
                 continue;
             };
-            // A code reviewer is not its task's assigned worker; a task
-            // waiting for a provider approval keeps that wait.
             if task.assigned_worker != Some(worker_id)
                 || !matches!(task.state, TaskState::Running | TaskState::Assigned)
             {
@@ -3639,16 +3689,57 @@ impl Scheduler {
             ) {
                 continue;
             }
-            let note = self.handoff_note_for(worker_id).await;
-            let outcome = Driver::checkpoint_stop(Arc::clone(self), &task, &worker, note).await;
+            let outcome = match worker.role_kind {
+                RoleKind::PlanReviewer => {
+                    // Nothing of the partial review counts: the plan goes back
+                    // to ReviewPending on the same revision (also when its
+                    // debate stays registered in this daemon).
+                    self.interrupt_plan_review(run_id, worker_id).await;
+                    self.close_review_task(
+                        task_id,
+                        "checkpoint stop interrupted the plan review; it is dispatched again on resume",
+                    )
+                    .await;
+                    continue;
+                }
+                RoleKind::Coordinator => {
+                    let Ok(run) = self.store.get_run(run_id).await else {
+                        continue;
+                    };
+                    let planning = match run.plan_id {
+                        Some(plan) => self
+                            .store
+                            .get_plan(plan)
+                            .await
+                            .is_ok_and(|p| p.state.awaits_approval()),
+                        None => false,
+                    };
+                    if planning {
+                        continue;
+                    }
+                    let note = self.handoff_note_for(worker_id).await;
+                    Driver::hand_over_lead(
+                        Arc::clone(self),
+                        &run,
+                        &worker,
+                        note,
+                        crate::recovery::CHECKPOINT_STOP,
+                    )
+                    .await
+                }
+                _ => {
+                    let note = self.handoff_note_for(worker_id).await;
+                    Driver::checkpoint_stop(Arc::clone(self), &task, &worker, note).await
+                }
+            };
             match outcome {
                 Ok(RecoveryOutcome::Waiting { .. }) => {
                     checkpointed += 1;
                     stopped += 1;
                 }
-                // Another handler owns the task; its worker, if still live,
-                // is stopped below like any other.
-                Ok(RecoveryOutcome::Superseded) => {}
+                // Another handler owns the task, or the drain did not run
+                // (test halt): a worker still live is stopped below.
+                Ok(RecoveryOutcome::Superseded | RecoveryOutcome::Halted) => {}
                 Ok(_) => stopped += 1,
                 Err(e) => {
                     let _ = self
@@ -4067,6 +4158,25 @@ impl Scheduler {
         ) {
             return;
         }
+        // A provider approval the operator has not decided yet keeps the
+        // wait, also after a hard crash: the decision continues the task.
+        if task.state == TaskState::Waiting(WaitReason::Approval) {
+            let pending = self
+                .store
+                .list_approvals(Some(ApprovalState::Pending), Some(task.run_id))
+                .await
+                .is_ok_and(|approvals| {
+                    approvals.iter().any(|a| {
+                        matches!(
+                            a.subject,
+                            ApprovalSubject::ProviderRequest { worker_id: w, .. } if w == worker_id
+                        )
+                    })
+                });
+            if pending {
+                return;
+            }
+        }
         let max_restarts = match self.store.get_run(task.run_id).await {
             Ok(run) => self
                 .effective_policy_for_run(&run)
@@ -4129,6 +4239,155 @@ impl Scheduler {
         t.updated_at = self.clock.now();
         self.store.update_task(&t, from).await?;
         Ok(t)
+    }
+
+    /// Continue `task` after its worker ended while the operator decided on
+    /// its provider approval, by the worker's role (never a requeue: a
+    /// planning task must never reach a writer, and a task's work is handed
+    /// over through the fenced transaction, which also verifies the old
+    /// process is gone):
+    /// - a lead is handed over;
+    /// - a plan reviewer's task is closed and the review dispatched again;
+    /// - any other worker's task is handed over with its checkpoint and note.
+    ///
+    /// Runs in the background: a launch waits for its acknowledgement.
+    fn continue_after_gone(self: &Arc<Self>, worker: Worker, task: Task) {
+        let sched = Arc::clone(self);
+        tokio::spawn(async move {
+            let why = "provider approval decided after its worker ended";
+            let outcome = match worker.role_kind {
+                RoleKind::Coordinator => match sched.store.get_run(task.run_id).await {
+                    Ok(run) if !run.state.is_terminal() => {
+                        let note = sched.handoff_note_for(worker.id).await;
+                        Driver::hand_over_lead(Arc::clone(&sched), &run, &worker, note, why)
+                            .await
+                            .map(|_| ())
+                    }
+                    _ => Ok(()),
+                },
+                RoleKind::PlanReviewer => {
+                    sched.close_review_task(task.id, why).await;
+                    sched
+                        .redispatch_plan_review(task.run_id, worker.id, None)
+                        .await;
+                    Ok(())
+                }
+                _ => {
+                    let note = sched.handoff_note_for(worker.id).await;
+                    Driver::hand_over(Arc::clone(&sched), &task, &worker, note, why)
+                        .await
+                        .map(|_| ())
+                }
+            };
+            if let Err(e) = outcome {
+                let _ = sched
+                    .events
+                    .emit(
+                        Some(task.run_id),
+                        Actor::Daemon,
+                        EventKind::Diagnostic {
+                            level: "warn".into(),
+                            message: redact(&format!(
+                                "task {} could not continue after its worker ended: {}",
+                                task.id, e.message
+                            ))
+                            .into_owned(),
+                        },
+                    )
+                    .await;
+            }
+            sched.notify_run(task.run_id);
+        });
+    }
+
+    /// Replace a plan reviewer that ended (the review is interrupted, nothing
+    /// of it counts) on the plan's current revision.
+    async fn redispatch_plan_review(
+        self: &Arc<Self>,
+        run_id: RunId,
+        old: WorkerId,
+        incident: Option<IncidentReport>,
+    ) {
+        let Ok(run) = self.store.get_run(run_id).await else {
+            return;
+        };
+        let Some(plan_id) = run.plan_id else {
+            return;
+        };
+        let Ok(plan) = self.store.get_plan(plan_id).await else {
+            return;
+        };
+        let _ = Driver::new(Arc::clone(self))
+            .replace_reviewer_boxed(
+                ReviewTarget::Plan(plan_id),
+                ReviewVersion::Revision(plan.current_revision),
+                Some(old),
+                incident,
+            )
+            .await;
+    }
+
+    /// Interrupt `reviewer`'s plan review in the registered debate and
+    /// persist the plan state (`Debate::interrupt_review`): its verdict is
+    /// refused from now on and the review is not counted.
+    async fn interrupt_plan_review(&self, run_id: RunId, reviewer: WorkerId) {
+        let Ok(run) = self.store.get_run(run_id).await else {
+            return;
+        };
+        let Some(plan_id) = run.plan_id else {
+            return;
+        };
+        let mut reg = self.plans.lock().await;
+        let Some(debate) = reg.debates.get_mut(&plan_id) else {
+            return;
+        };
+        let saved = debate.clone();
+        if debate.interrupt_review(reviewer, self.clock.now()).is_err() {
+            return;
+        }
+        let Ok(mut stored) = self.store.get_plan(plan_id).await else {
+            *debate = saved;
+            return;
+        };
+        let expected = stored.state;
+        stored.state = debate.plan().state;
+        stored.review_rounds = debate.plan().review_rounds;
+        stored.updated_at = debate.plan().updated_at;
+        if self.store.update_plan(&stored, expected).await.is_err() {
+            *debate = saved;
+        }
+    }
+
+    /// Close a plan reviewer's task whose review was interrupted: nothing of
+    /// the review counts, a new reviewer gets its own task, and this one must
+    /// not keep the run from completing.
+    pub(crate) async fn close_review_task(&self, task_id: TaskId, reason: &str) {
+        let Ok(t) = self.store.get_task(task_id).await else {
+            return;
+        };
+        if t.state.is_terminal() {
+            return;
+        }
+        if self
+            .store
+            .transition_task(task_id, t.state, TaskState::Canceled, self.clock.now())
+            .await
+            .is_ok()
+        {
+            let _ = self
+                .events
+                .emit(
+                    Some(t.run_id),
+                    Actor::Daemon,
+                    EventKind::TaskStateChanged {
+                        task_id,
+                        from: t.state,
+                        to: TaskState::Canceled,
+                        reason: Some(reason.into()),
+                    },
+                )
+                .await;
+        }
     }
 
     /// Whether `worker` has a provider approval of `task` still pending.

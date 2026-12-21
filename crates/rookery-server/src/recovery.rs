@@ -109,53 +109,62 @@ fn state_name(state: &RecoveryState) -> &'static str {
 /// Drives one task's recovery. Cheap to construct.
 pub struct Driver {
     sched: Arc<Scheduler>,
-    /// State a drained worker ends in: `Failed` after an incident, `Exited`
-    /// after an operator's checkpoint stop.
-    drained: WorkerState,
 }
+
+/// Evidence of a checkpoint-stop handover.
+pub(crate) const CHECKPOINT_STOP: &str =
+    "checkpoint stop: the operator stopped the run; the work is checkpointed and continues on resume";
 
 impl Driver {
     pub(crate) fn new(sched: Arc<Scheduler>) -> Self {
-        Self {
-            sched,
-            drained: WorkerState::Failed,
-        }
+        Self { sched }
     }
 
     /// Checkpoint a running worker's task because the operator stopped its
-    /// run with a checkpoint (ruling R28, spec 7.9). The task goes through
-    /// the fenced transaction like any handoff: the generation is bumped (the
-    /// old worker can never write again), the worker is stopped and verified
-    /// gone, and its workspace is captured with its handoff note. The record
-    /// then stays `Checkpointed` (or `NeedsReview` when the capture is
-    /// refused) and holds no slots; the run's resume continues it on the same
-    /// route when available, else through failover. No cooldown is recorded:
-    /// a checkpoint stop says nothing about the route's capacity.
+    /// run with a checkpoint (ruling R28, spec 7.9). See [`Driver::hand_over`].
     pub(crate) fn checkpoint_stop<'a>(
         sched: Arc<Scheduler>,
         task: &'a Task,
         worker: &'a Worker,
         note: Option<String>,
     ) -> BoxedOutcome<'a> {
-        // Boxed: a stop is also reachable from inside a recovery (test seam).
-        Box::pin(Self::checkpoint_stop_inner(sched, task, worker, note))
+        Self::hand_over(sched, task, worker, note, CHECKPOINT_STOP)
     }
 
-    async fn checkpoint_stop_inner(
+    /// Hand `task`'s work over from `worker` without an observed provider
+    /// failure (an operator's checkpoint stop, or a provider-approval
+    /// decision that arrives after its worker ended). The task goes through
+    /// the fenced transaction like any handoff: the generation is bumped (the
+    /// old worker can never write again), the worker is stopped and verified
+    /// gone through the runtime, and its workspace is captured with its
+    /// handoff note. A refused capture is `NeedsReview`. While the run is not
+    /// running the record stays `Checkpointed`, holding no slots; otherwise
+    /// (and on resume) it continues on the same route when available, else
+    /// through failover. No cooldown is recorded: nothing is known about the
+    /// route's capacity. The incident class is `Canceled`, so the drained
+    /// worker ends `Exited`.
+    pub(crate) fn hand_over<'a>(
+        sched: Arc<Scheduler>,
+        task: &'a Task,
+        worker: &'a Worker,
+        note: Option<String>,
+        evidence: &'a str,
+    ) -> BoxedOutcome<'a> {
+        // Boxed: a stop is also reachable from inside a recovery (test seam).
+        Box::pin(Self::hand_over_inner(sched, task, worker, note, evidence))
+    }
+
+    async fn hand_over_inner(
         sched: Arc<Scheduler>,
         task: &Task,
         worker: &Worker,
         note: Option<String>,
+        evidence: &str,
     ) -> Result<RecoveryOutcome, ServerError> {
-        let driver = Self {
-            sched,
-            drained: WorkerState::Exited,
-        };
+        let driver = Self::new(sched);
         let s = &driver.sched;
         let Some(from_route) = task.route.clone().or_else(|| worker.route.clone()) else {
-            return Err(ServerError::conflict(
-                "task has no route to checkpoint from",
-            ));
+            return Err(ServerError::conflict("task has no route to hand over from"));
         };
         let incident = IncidentReport::new(
             FailureClass::Canceled,
@@ -164,7 +173,7 @@ impl Driver {
             None,
             ResetSource::Unknown,
             Confidence::Typed,
-            "checkpoint stop: the operator stopped the run; the work is checkpointed and continues on resume",
+            evidence,
         );
         let rec = RecoveryRecord {
             task: task.id,
@@ -182,6 +191,45 @@ impl Driver {
             updated_at: s.clock.now(),
         };
         driver.begin(task, rec, false).await
+    }
+
+    /// Hand the lead over without an observed provider failure (a checkpoint
+    /// stop with the lead mid-turn, or its provider-approval decision after
+    /// it ended): requested, so not capped and no health record. While the
+    /// run is stopped the handover waits checkpointed; the resume continues
+    /// it. `Superseded` when `lead` is no longer the run's lead.
+    pub(crate) fn hand_over_lead<'a>(
+        sched: Arc<Scheduler>,
+        run: &'a Run,
+        lead: &'a Worker,
+        note: Option<String>,
+        evidence: &'a str,
+    ) -> BoxedOutcome<'a> {
+        Box::pin(async move {
+            let driver = Self::new(sched);
+            let s = &driver.sched;
+            // A fenced earlier lead is not handed over again: its
+            // replacement already coordinates.
+            if driver.current_lead(run).await?.id != lead.id {
+                return Ok(RecoveryOutcome::Superseded);
+            }
+            let route = lead
+                .route
+                .clone()
+                .ok_or_else(|| ServerError::conflict("the lead has no route"))?;
+            let incident = IncidentReport::new(
+                FailureClass::Canceled,
+                s.route_bucket(&route).await,
+                s.clock.now(),
+                None,
+                ResetSource::Unknown,
+                Confidence::Typed,
+                evidence,
+            );
+            driver
+                .replace_lead_dyn(run, lead.id, incident, note, false, None)
+                .await
+        })
     }
 
     /// Start recovering `task` after `incident`. `task.generation` must be the
@@ -514,7 +562,15 @@ impl Driver {
             )
             .await;
 
-        let workspace = match self.drain(&task).await {
+        // A handover nobody observed fail (checkpoint stop, approval
+        // decided after the worker ended) leaves its worker `Exited`, also
+        // when a restarted daemon resumes the drain.
+        let stopped = if rec.incident.class == FailureClass::Canceled {
+            WorkerState::Exited
+        } else {
+            WorkerState::Failed
+        };
+        let workspace = match self.drain(&task, stopped).await {
             // A lead edits no files: its state is the plan, which the daemon
             // holds (spec 7.3). Nothing to capture.
             Ok(_) if rec.role_kind == Some(RoleKind::Coordinator) => None,
@@ -570,15 +626,23 @@ impl Driver {
 
     /// Stop the old worker and verify through the runtime that its process
     /// tree is gone. Returns its workspace when one exists.
-    async fn drain(&self, task: &Task) -> Result<Option<Workspace>, String> {
+    async fn drain(&self, task: &Task, stopped: WorkerState) -> Result<Option<Workspace>, String> {
         let Some(worker_id) = task.assigned_worker else {
             return Ok(None);
         };
-        self.drain_worker(worker_id).await
+        self.drain_worker_as(worker_id, stopped).await
     }
 
-    /// [`Driver::drain`] for a known worker id.
+    /// [`Driver::drain`] for a known worker id, which ends `Failed`.
     async fn drain_worker(&self, worker_id: WorkerId) -> Result<Option<Workspace>, String> {
+        self.drain_worker_as(worker_id, WorkerState::Failed).await
+    }
+
+    async fn drain_worker_as(
+        &self,
+        worker_id: WorkerId,
+        stopped: WorkerState,
+    ) -> Result<Option<Workspace>, String> {
         let s = &self.sched;
         s.pause_at("drain").await;
         let live = s.live_workers.lock().await.remove(&worker_id);
@@ -636,7 +700,7 @@ impl Driver {
                 None => None,
             }
         };
-        s.mark_worker_terminal(worker_id, self.drained, now).await;
+        s.mark_worker_terminal(worker_id, stopped, now).await;
         Ok(workspace)
     }
 
@@ -2582,6 +2646,10 @@ impl Driver {
                 let reason = format!("plan review gate blocked: {reason}");
                 self.emit_run(run_id, &reason).await;
                 return Ok(RecoveryOutcome::NeedsReview { reason });
+            }
+            if let Some(t) = worker.task_id {
+                s.close_review_task(t, "plan review interrupted; a replacement reviews again")
+                    .await;
             }
         } else if plan.state != rookery_core::domain::plan::PlanState::ReviewPending {
             return Err(ServerError::conflict("no plan review is in progress"));

@@ -349,14 +349,23 @@ non-finite is treated as unknown.
 
 - `stop_run(Checkpoint)` (also `stop_daemon(Checkpoint)`) hands over every
   live worker that runs its own task in `Running` or `Assigned` before it
-  stops the rest. Leads, plan reviewers and code reviewers keep their own
-  handover paths. A task waiting for a provider approval keeps that wait.
+  stops the rest, so no task stays `Running` with no worker. A code
+  reviewer is not its task's assigned worker; a task waiting for a
+  provider approval keeps that wait.
+  - A lead mid-turn in an executing run is handed over (requested: no
+    cap, no health record; a fenced earlier lead is not). During planning
+    the resume's planning restore gives the run its lead instead.
+  - A plan reviewer mid-review has its review interrupted (the plan goes
+    back to `ReviewPending` on the same revision) and its task `Canceled`;
+    a new reviewer with its own task reviews again on resume.
   - Each such task goes through the recovery transaction
     (`Driver::checkpoint_stop`). Its incident is `Canceled` with the
     evidence "checkpoint stop", and no cooldown is recorded. The role and
     role kind of the stopped worker are kept for the continuation.
   - The generation is bumped, so the old worker can never write again. The
-    worker is stopped, verified gone and marked `Exited`. Its workspace is
+    worker is stopped, verified gone and marked `Exited` (derived from the
+    `Canceled` incident, so also when a restarted daemon resumes the
+    drain). Its workspace is
     captured with its handoff note, and the record stays `Checkpointed`,
     holding no slots, while the run is not `Running`.
   - A refused capture (secret-shaped content: `Dirty`, or an unverifiable
@@ -379,8 +388,19 @@ non-finite is treated as unknown.
   parked task. A provider-approval wait keeps its worker id, so a plan
   approval never requeues it.
 - A worker that ends while its provider approval is pending leaves the
-  task in `Waiting { Approval }`; it is not retried. When the operator
-  decides and that worker is gone (also after a restart), the task goes
-  back to the queue with no assigned worker.
+  task in `Waiting { Approval }`; it is not retried, also not by restart
+  reconciliation while the persisted approval is still `Pending`. Its
+  journal is kept for the handoff note.
+- When the operator decides and that worker is gone (not live, also after
+  a restart, or ended between the decision and the task's return to
+  `Running`), the task continues by the worker's role, never by a plain
+  requeue: a lead is handed over; a plan reviewer's task is closed and the
+  review dispatched again; any other task goes through the fenced
+  transaction like a checkpoint stop (evidence "provider approval decided
+  after its worker ended": generation bumped, process verified gone,
+  workspace captured with the note).
+- A bounded retry (`RetryThenFallback`) never requeues a lead's or plan
+  reviewer's task (a writer would take it): the lead is handed over, and
+  the review task is closed and the review dispatched again.
 - Live gate unverified: real provider CLIs resuming from a checkpoint
   after an operator stop.
