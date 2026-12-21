@@ -344,3 +344,43 @@ non-finite is treated as unknown.
     dispatched again after a restart.
 - Live gate unverified: real provider CLIs following the `ack_lead`
   instruction.
+
+## Checkpoint stop and requeues (rulings R28, R29)
+
+- `stop_run(Checkpoint)` (also `stop_daemon(Checkpoint)`) hands over every
+  live worker that runs its own task in `Running` or `Assigned` before it
+  stops the rest. Leads, plan reviewers and code reviewers keep their own
+  handover paths. A task waiting for a provider approval keeps that wait.
+  - Each such task goes through the recovery transaction
+    (`Driver::checkpoint_stop`). Its incident is `Canceled` with the
+    evidence "checkpoint stop", and no cooldown is recorded. The role and
+    role kind of the stopped worker are kept for the continuation.
+  - The generation is bumped, so the old worker can never write again. The
+    worker is stopped, verified gone and marked `Exited`. Its workspace is
+    captured with its handoff note, and the record stays `Checkpointed`,
+    holding no slots, while the run is not `Running`.
+  - A refused capture (secret-shaped content: `Dirty`, or an unverifiable
+    checkout) is `NeedsReview` with the task in
+    `Waiting { Clarification }`. The workspace stays as it was, and no
+    continuation launches.
+- On resume (in process or after a restart), the dispatch pass resumes
+  each record. The same route is used when it is available, otherwise the
+  failover rules apply (tier 2 with a pool, tier 3 with
+  `resilience.enabled`; otherwise the task waits for capacity). A switch of
+  route counts one failover. The continuation gets the checkpoint and the
+  note, and its first event acknowledges it (R20).
+- A writer recovery reserves a route only while the run's current plan
+  revision permits writers, like any writer dispatch. While a reopened
+  plan awaits approval, the record stays where it is (nothing persisted),
+  and the dispatch pass after the approval resumes it.
+- A task requeued with no live process (bounded retry, quota or
+  local-compute wait, resume) and a queued task parked by the plan gate
+  carry no `assigned_worker`. A re-approved plan therefore releases the
+  parked task. A provider-approval wait keeps its worker id, so a plan
+  approval never requeues it.
+- A worker that ends while its provider approval is pending leaves the
+  task in `Waiting { Approval }`; it is not retried. When the operator
+  decides and that worker is gone (also after a restart), the task goes
+  back to the queue with no assigned worker.
+- Live gate unverified: real provider CLIs resuming from a checkpoint
+  after an operator stop.
