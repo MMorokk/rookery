@@ -2617,6 +2617,7 @@ dependencies = [
  "rookery-adapters",
  "rookery-core",
  "rookery-runtime",
+ "rookery-server",
  "rookery-store",
  "rust-embed",
  "serde",
