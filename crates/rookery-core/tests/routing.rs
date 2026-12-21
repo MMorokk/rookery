@@ -233,8 +233,10 @@ fn escalation_requires_checkpoint_evidence_permission_and_remaining_budget() {
     f.req.escalation.as_mut().unwrap().checkpoint.clear();
     f.expect(None);
     f.escalate(FailureClass::ContextOverflow);
+    // An unreconciled spend overrun stops metered routes only (ruling R31):
+    // this escalation is not metered, so it is not gated on spending.
     f.snapshot.overrun = true;
-    f.expect(None);
+    assert!(!f.select().decision.reason.contains("reconcile spending"));
     f.snapshot.overrun = false;
     f.req.escalation.as_mut().unwrap().count = 1;
     f.task.escalations = 1;
@@ -269,6 +271,12 @@ fn unknown_paid_cost_rejected_estimated_spend_distinct_from_observed() {
     );
     f.snapshot.spent = 50;
     f.expect(None);
+    // An overrun blocks the metered route even with room left.
+    f.snapshot.spent = 0;
+    f.snapshot.overrun = true;
+    f.expect(None);
+    f.snapshot.overrun = false;
+    f.expect(Some(MID));
 }
 #[test]
 fn held_machine_wide_compute_and_run_worker_slots_survive_snapshot_replay() {

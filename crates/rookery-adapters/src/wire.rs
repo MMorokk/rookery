@@ -265,6 +265,21 @@ fn usage_report(u: &Value) -> UsageReport {
         ..Default::default()
     }
 }
+/// Claude Code's `total_cost_usd` (USD, beside `usage` on a result) as the
+/// session's running cost. Live gate unverified: whether it is the session
+/// total or the turn's share in streaming-input mode; treating it as a
+/// running total never double counts. A usage-level cost wins.
+fn with_session_cost(e: &mut E, total: &Value) {
+    let Some(usd) = total.as_f64().filter(|f| f.is_finite() && *f >= 0.0) else {
+        return;
+    };
+    if let E::TurnCompleted { usage: Some(u), .. } = e {
+        if u.cost.is_none() {
+            u.cost = Some(Money::usd_micros((usd * 1_000_000.0).round() as u64));
+            u.cost_cumulative = true;
+        }
+    }
+}
 fn complete(u: &Value, outcome: TurnOutcome) -> E {
     E::TurnCompleted {
         outcome,
@@ -369,7 +384,11 @@ pub(crate) fn decode(
             if v["subtype"] != "success" {
                 return Err(fail(h, v, now, incident));
             }
-            complete(&v["usage"], TurnOutcome::Completed)
+            let mut e = complete(&v["usage"], TurnOutcome::Completed);
+            if h == H::ClaudeCode {
+                with_session_cost(&mut e, &v["total_cost_usd"]);
+            }
+            e
         }
         (H::ClaudeCode | H::QwenCode, "assistant" | "user") => {
             for block in v["message"]["content"]
@@ -465,6 +484,27 @@ mod tests {
         assert_eq!(usage(json!({"input_tokens": 2})), None);
         assert_eq!(usage(json!({"quota_used_fraction": 1.5})), None);
         assert_eq!(usage(json!({"quota_used_fraction": -0.1})), None);
+    }
+
+    #[test]
+    fn claude_result_total_cost_is_a_cumulative_session_cost() {
+        // Live gate unverified: Claude Code reports `total_cost_usd` beside
+        // `usage` on its result; treated as the session's running total.
+        let events = decode(
+            H::ClaudeCode,
+            PermissionMode::WorkspaceWrite,
+            &json!({"type": "result", "subtype": "success", "total_cost_usd": 0.012345,
+                    "usage": {"input_tokens": 3, "output_tokens": 1}}),
+            Timestamp::now_utc(),
+            &mut None,
+        )
+        .unwrap();
+        let E::TurnCompleted { usage: Some(u), .. } = &events[0] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(u.cost, Some(Money::usd_micros(12_345)));
+        assert!(u.cost_cumulative);
+        assert!(!u.cumulative, "token counters stay per turn");
     }
 
     #[test]

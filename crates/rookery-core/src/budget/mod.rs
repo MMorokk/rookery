@@ -11,7 +11,9 @@ mod settlement;
 pub use preflight::{
     preflight, protected_reserve, Preflight, PreflightInputs, PreflightRole, ReserveDecision,
 };
-pub use settlement::{plan_settlement, Settlement, SettlementStep, SETTLEMENT_EVENT};
+pub use settlement::{
+    plan_settlement, plan_settlement_priced, Settlement, SettlementStep, SETTLEMENT_EVENT,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -260,22 +262,57 @@ pub fn incremental(
     cumulative: bool,
     recorded: &UsageVector,
 ) -> Option<UsageVector> {
-    if !cumulative {
-        return Some(*report);
-    }
-    let delta = UsageVector::from_fn(|d| {
-        report
-            .get(d)
-            .map(|total| total.saturating_sub(recorded.get(d).unwrap_or(0)))
+    incremental_by(report, recorded, |_| cumulative).delta
+}
+
+/// The increment a report adds, dimension by dimension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Increment {
+    /// What to debit; `None` when nothing is new (a replayed total).
+    pub delta: Option<UsageVector>,
+    /// A running total fell below what was already recorded: the counter
+    /// restarted, so its new value is debited whole.
+    pub reset: bool,
+}
+
+/// Like [`incremental`], with a per-dimension choice of which dimensions
+/// are running totals (`cumulative(d)`) and with counter-reset detection.
+/// `recorded` is the last running total seen for the session (or the sum
+/// debited so far, which is the same thing for an unreset counter).
+pub fn incremental_by(
+    report: &UsageVector,
+    recorded: &UsageVector,
+    cumulative: impl Fn(Dimension) -> bool,
+) -> Increment {
+    let reset = Dimension::ALL.into_iter().any(|d| {
+        cumulative(d) && matches!((report.get(d), recorded.get(d)), (Some(r), Some(p)) if r < p)
     });
-    (!delta.is_empty()).then_some(delta)
+    let delta = UsageVector::from_fn(|d| {
+        let value = report.get(d)?;
+        Some(if cumulative(d) && !reset {
+            value.saturating_sub(recorded.get(d).unwrap_or(0))
+        } else {
+            value
+        })
+    });
+    let any_cumulative = Dimension::ALL.into_iter().any(&cumulative);
+    Increment {
+        delta: (!any_cumulative || reset || !delta.is_empty()).then_some(delta),
+        reset,
+    }
 }
 
 /// The `UsageKey::provider_event` of a usage report. An incremental report
 /// is keyed by its turn within the attempt. A cumulative report is keyed by
-/// its running totals, so the same total replayed (after a restart or by a
-/// harness) maps to the same key and is debited once.
-pub fn usage_event(turn: u64, report: &UsageVector, cumulative: bool) -> String {
+/// its provider session and running totals, so the same total replayed
+/// (after a restart or by a harness) maps to the same key and is debited
+/// once.
+pub fn usage_event(
+    turn: u64,
+    report: &UsageVector,
+    cumulative: bool,
+    session: Option<&str>,
+) -> String {
     if !cumulative {
         return format!("turn-{turn}");
     }
@@ -287,15 +324,16 @@ pub fn usage_event(turn: u64, report: &UsageVector, cumulative: bool) -> String 
                 .map_or_else(|| "-".to_owned(), |x| x.to_string())
         })
         .collect();
-    format!("cumulative-{}", parts.join("."))
+    format!("cumulative-{}-{}", session.unwrap_or("-"), parts.join("."))
 }
 
-/// Per-turn token estimate for a reservation: never below the defaults and
-/// never below the largest turn measured so far, so a hold covers what a
-/// comparable turn actually used. Clamped to `u32`.
+/// Per-turn token estimate for sizing a metered hold (never the context
+/// requirement): never below the defaults and never below the largest turn
+/// measured so far, counting uncached input only (cache reads are billed
+/// apart from fresh input). Clamped to `u32`.
 pub fn turn_estimate(measured_turns: &[UsageVector]) -> (u32, u32) {
     let clamp = |x: u64| u32::try_from(x).unwrap_or(u32::MAX);
-    let largest = |f: fn(&UsageVector) -> Option<u64>, floor: u32| {
+    let largest = |f: &dyn Fn(&UsageVector) -> Option<u64>, floor: u32| {
         measured_turns
             .iter()
             .filter_map(f)
@@ -303,7 +341,34 @@ pub fn turn_estimate(measured_turns: &[UsageVector]) -> (u32, u32) {
             .fold(floor, u32::max)
     };
     (
-        largest(|v| v.input_tokens, DEFAULT_TURN_INPUT_TOKENS),
-        largest(|v| v.output_tokens, DEFAULT_TURN_OUTPUT_TOKENS),
+        largest(
+            &|v| {
+                v.input_tokens
+                    .map(|i| i.saturating_sub(v.cached_input_tokens.unwrap_or(0)))
+            },
+            DEFAULT_TURN_INPUT_TOKENS,
+        ),
+        largest(&|v| v.output_tokens, DEFAULT_TURN_OUTPUT_TOKENS),
     )
+}
+
+/// Spend still held for a run's in-flight launches: each held USD spend
+/// hold counts only what its launch has not yet recorded (`recorded(id)`),
+/// so a launch whose spend is in the ledger before its hold settles is not
+/// counted twice.
+pub fn outstanding_spend(
+    held: &[crate::domain::budget::Reservation],
+    recorded: impl Fn(crate::ids::ReservationId) -> u64,
+) -> u64 {
+    held.iter()
+        .filter(|r| r.state == crate::domain::budget::ReservationState::Held)
+        .filter_map(|r| match &r.kind {
+            crate::domain::budget::ReservationKind::Spend { amount }
+                if amount.currency == Currency::usd() =>
+            {
+                Some(amount.micros.saturating_sub(recorded(r.id)))
+            }
+            _ => None,
+        })
+        .fold(0u64, u64::saturating_add)
 }

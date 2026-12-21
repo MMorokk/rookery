@@ -151,6 +151,7 @@ def error_payload(m):
     if m == "ambiguous":
         return {{"message": "request denied"}}
     return None
+turn_no = 0
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw:
@@ -223,6 +224,23 @@ for raw in sys.stdin:
         else:
             time.sleep(1.5)
             m = "ok"
+    if m.startswith("cum-turns:"):
+        items = json.loads(m[len("cum-turns:"):])
+        k = turn_no
+        turn_no += 1
+        if k == 0:
+            # Long enough for a test to queue a message for a second turn.
+            time.sleep(1.5)
+            out({{"type": "system", "subtype": "init", "session_id": "fixture"}})
+        item = items[min(k, len(items) - 1)]
+        if item == "quota":
+            out({{"type": "error", "error": {{"message": "quota exhausted"}}}})
+            sys.exit(0)
+        out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "ok"}}]}}}})
+        out({{"type": "result", "subtype": "success", "usage": item}})
+        if k >= len(items) - 1:
+            sys.exit(0)
+        continue
     if m.startswith("usage-seq:"):
         out({{"type": "system", "subtype": "init", "session_id": "fixture"}})
         out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "ok"}}]}}}})
@@ -6690,7 +6708,7 @@ mod usage_settlement {
         };
         let key = UsageKey {
             attempt: attempt.attempt,
-            provider_event: usage_event(1, &last, true),
+            provider_event: usage_event(1, &last, true, Some("fixture")),
         };
         assert!(!state
             .store
@@ -6845,5 +6863,201 @@ mod usage_settlement {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    // ---- Fix round 1 (Task 10 review) ---------------------------------------
+
+    async fn ledger_for(state: &DaemonState, run: RunId) -> Vec<rookery_core::domain::UsageRecord> {
+        state.store.list_usage(run).await.unwrap()
+    }
+
+    fn tokens(rows: &[rookery_core::domain::UsageRecord]) -> Vec<(Option<u64>, Option<u64>)> {
+        rows.iter()
+            .filter(|u| u.input_tokens.is_some())
+            .map(|u| (u.input_tokens, u.output_tokens))
+            .collect()
+    }
+
+    async fn queue_second_turn(h: &Harness, run: RunId, task: TaskId, route: &str) {
+        let worker = wait_for_worker(h, run, route).await;
+        h.state
+            .store
+            .enqueue_message(
+                &NewMessage {
+                    run_id: run,
+                    sender: Actor::Operator,
+                    recipient: worker.id,
+                    task_id: Some(task),
+                    correlation_id: None,
+                    idempotency_key: IdempotencyKey(format!("second-turn-{task}")),
+                    kind: MessageKind::Operator,
+                    body: "continue".into(),
+                },
+                h.state.clock.now(),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn measured_turn_larger_than_context_still_routes_next_task() {
+        // A whole turn loop (with cache reads) can report more input than any
+        // one request could carry. It sizes holds, never the context check.
+        let h = Harness::start(Setup::new(
+            vec![claude(
+                "a",
+                "acct-a",
+                1,
+                r#"usage-seq:[{"input_tokens": 90000, "cache_read_input_tokens": 50000, "output_tokens": 10}]"#,
+            )],
+            None,
+        ))
+        .await;
+        let (run, ids) = h.run_tasks(&["first", "second"], true).await;
+        h.wait_run(run, RunState::Completed).await;
+        assert_eq!(h.task(ids[1]).await.state, TaskState::Complete);
+    }
+
+    #[tokio::test]
+    async fn unreported_cost_with_tokens_charges_tokens_times_price() {
+        // 1000 input at 1 USD/Mtok + 500 output at 2 USD/Mtok = 2000 micros,
+        // charged as an estimate within the 2048 hold.
+        let h = Harness::start(metered_setup(
+            r#"usage-seq:[{"input_tokens": 1000, "output_tokens": 500}]"#,
+            10_000,
+        ))
+        .await;
+        let (run, _) = h.run_tasks(&["metered work"], false).await;
+        h.wait_run(run, RunState::Completed).await;
+        no_holds(&h.state, run).await;
+        let rows = h.state.store.list_reservations(run, None).await.unwrap();
+        assert_eq!(
+            spend_rows(&rows),
+            vec![
+                (ReservationState::Released, 48),
+                (ReservationState::Consumed, 2_000)
+            ]
+        );
+        let estimated: Vec<_> = ledger_for(&h.state, run)
+            .await
+            .into_iter()
+            .filter(|u| matches!(u.spend, Some((_, Provenance::Estimated))))
+            .collect();
+        assert_eq!(estimated.len(), 1);
+        assert_eq!(
+            estimated[0].spend,
+            Some((Money::usd_micros(2_000), Provenance::Estimated))
+        );
+        assert!(estimated[0].attempt.is_some(), "estimates are reconcilable");
+    }
+
+    #[tokio::test]
+    async fn capped_api_spend_never_blocks_a_subscription_route() {
+        // The metered route overshoots the run's API limit; the next task
+        // still runs on the subscription route.
+        let mut setup = Setup::new(
+            vec![
+                metered(
+                    "m",
+                    r#"usage-seq:[{"input_tokens": 40, "output_tokens": 9, "cost_usd_micros": 5000}]"#,
+                ),
+                claude("a", "acct-a", 5, "ok"),
+            ],
+            None,
+        );
+        setup.billing = vec![BillingMode::Api, BillingMode::Subscription];
+        setup.max_api_usd_micros = 3_000;
+        let h = Harness::start(setup).await;
+        let (run, ids) = h.run_tasks(&["first", "second"], true).await;
+        h.wait_run(run, RunState::Completed).await;
+        assert_eq!(h.task(ids[0]).await.route, Some(route_id("m")));
+        assert_eq!(h.task(ids[1]).await.route, Some(route_id("a")));
+    }
+
+    #[tokio::test]
+    async fn cumulative_reports_debit_increments_across_turns_and_a_resumed_session() {
+        // Account a reports a running session total, then hits its quota; the
+        // same provider session continues on pool member b, whose first report
+        // is the session total so far. Only the growth is debited.
+        let mut setup = Setup::new(
+            vec![
+                claude(
+                    "a",
+                    "acct-a",
+                    1,
+                    r#"cum-turns:[{"input_tokens": 100, "output_tokens": 10, "cumulative": true}, "quota"]"#,
+                ),
+                claude(
+                    "b",
+                    "acct-b",
+                    5,
+                    r#"usage-seq:[{"input_tokens": 250, "output_tokens": 40, "cumulative": true}]"#,
+                ),
+            ],
+            enabled(),
+        );
+        setup.pools = pool(&["a", "b"]);
+        let h = Harness::start(setup).await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        queue_second_turn(&h, run, ids[0], "a").await;
+        h.wait_run(run, RunState::Completed).await;
+        settle().await;
+        let rows = ledger_for(&h.state, run).await;
+        assert_eq!(
+            tokens(&rows),
+            vec![(Some(100), Some(10)), (Some(150), Some(30))]
+        );
+    }
+
+    #[tokio::test]
+    async fn cumulative_replay_within_a_launch_debits_once() {
+        let h = Harness::start(Setup::new(
+            vec![claude(
+                "a",
+                "acct-a",
+                1,
+                r#"cum-turns:[{"input_tokens": 100, "output_tokens": 10, "cumulative": true}, {"input_tokens": 100, "output_tokens": 10, "cumulative": true}]"#,
+            )],
+            None,
+        ))
+        .await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        queue_second_turn(&h, run, ids[0], "a").await;
+        h.wait_run(run, RunState::Completed).await;
+        settle().await;
+        assert_eq!(
+            tokens(&ledger_for(&h.state, run).await),
+            vec![(Some(100), Some(10))]
+        );
+    }
+
+    #[tokio::test]
+    async fn cumulative_counter_reset_is_debited_and_reported() {
+        let h = Harness::start(Setup::new(
+            vec![claude(
+                "a",
+                "acct-a",
+                1,
+                r#"cum-turns:[{"input_tokens": 300, "output_tokens": 30, "cumulative": true}, {"input_tokens": 50, "output_tokens": 5, "cumulative": true}]"#,
+            )],
+            None,
+        ))
+        .await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        queue_second_turn(&h, run, ids[0], "a").await;
+        h.wait_run(run, RunState::Completed).await;
+        settle().await;
+        assert_eq!(
+            tokens(&ledger_for(&h.state, run).await),
+            vec![(Some(300), Some(30)), (Some(50), Some(5))]
+        );
+        assert!(
+            h.messages(run)
+                .await
+                .iter()
+                .any(|m| m.contains("counter reset")),
+            "{:#?}",
+            h.messages(run).await
+        );
     }
 }

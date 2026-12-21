@@ -339,7 +339,8 @@ impl Router<'_> {
         let mut pooled = Vec::new();
         let mut others = Vec::new();
         for entry in self.catalog.values() {
-            let amount = estimate(entry, reqs.input, reqs.output);
+            let (hold_in, hold_out) = reqs.hold.unwrap_or((reqs.input, reqs.output));
+            let amount = estimate(entry, hold_in, hold_out);
             let band = entry.tier_for(family);
             let rejection =
                 match self.qualify(entry, task, req.role, reqs, class, amount.clone(), &hook) {
@@ -377,11 +378,7 @@ impl Router<'_> {
             reason.push_str(&format!(", strict pin {pin}"));
         }
         let mut winner: Option<(&Candidate<'_>, SwitchTier)> = None;
-        if self.snapshot.overrun
-            || self.snapshot.spent > self.policy.limits.max_estimated_api_usd_micros
-        {
-            reason.push_str(", reconcile spending before dispatch");
-        } else if !pooled.is_empty() {
+        if !pooled.is_empty() {
             let (name, pool) = pool.expect("pooled candidates imply a pool");
             let priority = |c: &Candidate<'_>| {
                 pool.members

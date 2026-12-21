@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::UsageVector;
 use crate::domain::budget::{Currency, Money, Reservation, ReservationKind, ReservationState};
+use crate::domain::catalog::ApiPrice;
 use crate::ids::ReservationId;
 
 /// The `UsageKey::provider_event` that marks an attempt's settlement. A
@@ -48,8 +49,26 @@ pub struct Settlement {
 ///   units consume the whole hold.
 /// - Holds that are no longer `Held` are skipped: never settled twice.
 pub fn plan_settlement(holds: &[Reservation], observed: &UsageVector) -> Settlement {
+    plan_settlement_priced(holds, observed, None)
+}
+
+/// [`plan_settlement`] for a metered route with a verified price. When no
+/// cost was reported but the tokens were, the cost is estimated as tokens x
+/// price (all input at the input price, cached included: conservative) and
+/// charged as an estimate: consumed up to the hold, the rest released.
+/// Only when the tokens are unknown too is the whole hold charged.
+pub fn plan_settlement_priced(
+    holds: &[Reservation],
+    observed: &UsageVector,
+    price: Option<&ApiPrice>,
+) -> Settlement {
     let mut out = Settlement::default();
-    let mut cost_left = observed.cost_usd_micros;
+    let estimated = observed
+        .cost_usd_micros
+        .is_none()
+        .then(|| estimate_cost(observed, price?))
+        .flatten();
+    let mut cost_left = observed.cost_usd_micros.or(estimated);
     let mut quota_left = observed.quota_units;
     let mut held_spend = 0u64;
     for r in holds.iter().filter(|r| r.state == ReservationState::Held) {
@@ -97,10 +116,24 @@ pub fn plan_settlement(holds: &[Reservation], observed: &UsageVector) -> Settlem
             released,
         });
     }
-    if let Some(cost) = observed.cost_usd_micros {
+    if let Some(cost) = observed.cost_usd_micros.or(estimated) {
         out.overshoot_usd_micros = cost.saturating_sub(held_spend);
     }
+    if let Some(micros) = estimated.filter(|_| held_spend > 0) {
+        out.unobserved_spend = Some(Money::usd_micros(micros));
+    }
     out
+}
+
+/// Tokens x verified USD price, rounded up; `None` if either token count is
+/// unknown or the price is not in USD.
+pub fn estimate_cost(observed: &UsageVector, price: &ApiPrice) -> Option<u64> {
+    if price.currency != Currency::usd() {
+        return None;
+    }
+    let total = u128::from(observed.input_tokens?) * u128::from(price.input_micros_per_mtok)
+        + u128::from(observed.output_tokens?) * u128::from(price.output_micros_per_mtok);
+    u64::try_from(total.div_ceil(1_000_000)).ok()
 }
 
 /// Consume `used` of a hold of `held`; the remainder is released.

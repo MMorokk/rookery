@@ -10,7 +10,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::provider::BillingMode;
-use crate::ids::{LocalModelRef, ReservationId, RouteId, RunId, TaskId, WorkerId};
+use crate::ids::{
+    AttemptId, LocalModelRef, ReservationId, RouteId, RunId, SessionId, TaskId, WorkerId,
+};
 use crate::timestamp::Timestamp;
 
 /// ISO 4217 currency code (three upper-case ASCII letters).
@@ -284,6 +286,18 @@ pub struct UsageRecord {
     /// (`budget::incremental`), so ledger sums never double count.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cumulative: bool,
+    /// Settlement key of the launch that produced the record (the recovery
+    /// attempt, or the launch's process-derived key), so estimates can be
+    /// reconciled per attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<AttemptId>,
+    /// Provider session the usage was reported in, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// The session's running totals as reported with this increment (the
+    /// persisted high-water mark of a cumulative counter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_totals: Option<crate::budget::UsageVector>,
 }
 
 #[cfg(test)]

@@ -117,6 +117,10 @@ pub struct Requirements {
     pub input: u32,
     /// Upper bound on output tokens.
     pub output: u32,
+    /// Tokens a turn is expected to bill, used only to size a metered
+    /// spend hold (measured turns may exceed any one request). `None`:
+    /// `input` and `output`. Never used for the context check.
+    pub hold: Option<(u32, u32)>,
     /// Optional task deadline.
     pub deadline: Option<Timestamp>,
     /// Optional maximum tier.
@@ -288,6 +292,13 @@ impl<'a> Router<'a> {
         }
         match entry.billing_mode {
             BillingMode::Api => {
+                // An unreconciled overrun or an exceeded API limit stops metered
+                // routes only; subscription and local routes keep working.
+                if self.snapshot.overrun
+                    || self.snapshot.spent > self.policy.limits.max_estimated_api_usd_micros
+                {
+                    return Err("reconcile spending before dispatch".into());
+                }
                 let amount = amount.ok_or("metered cost unknown, approval required")?;
                 if !PolicyEngine::new(self.policy, self.machine)
                     .check_spend(entry.billing_mode, Some(amount), self.snapshot.spent)
@@ -546,7 +557,8 @@ impl<'a> Router<'a> {
         };
         let mut candidates = Vec::new();
         for entry in self.catalog.values() {
-            let amount = estimate(entry, req.input, req.output);
+            let (hold_in, hold_out) = req.hold.unwrap_or((req.input, req.output));
+            let amount = estimate(entry, hold_in, hold_out);
             let rejection =
                 match self.qualify(entry, task, role, req, class, amount.clone(), &|_| Ok(())) {
                     Ok(c) => {
@@ -587,11 +599,6 @@ impl<'a> Router<'a> {
         }
         if task.state != TaskState::Queued {
             gate = Err("task must be queued");
-        }
-        if self.snapshot.overrun
-            || self.snapshot.spent > self.policy.limits.max_estimated_api_usd_micros
-        {
-            gate = Err("reconcile spending before dispatch");
         }
         if req.signals.tool_sufficient {
             gate = Err("use deterministic tool without inference");

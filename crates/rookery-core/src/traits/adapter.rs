@@ -427,6 +427,10 @@ pub struct UsageReport {
     /// share. The daemon converts them to increments before debiting.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cumulative: bool,
+    /// `cost` alone is a running session total (e.g. Claude Code's
+    /// `total_cost_usd`) while the token counters are per turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_cumulative: bool,
 }
 
 /// How a turn ended.

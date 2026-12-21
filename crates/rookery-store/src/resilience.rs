@@ -230,12 +230,17 @@ impl SqliteStore {
                 return Ok(false);
             }
             let mut owner = estimated.map(|u| u.run_id);
+            let mut moved_spend = false;
             for step in steps {
                 let mut r: Reservation = get(db, "reservation", step.reservation).await?;
                 owner.get_or_insert(r.run_id);
                 if r.state != ReservationState::Held {
                     continue;
                 }
+                moved_spend |= matches!(
+                    r.kind,
+                    rookery_core::domain::budget::ReservationKind::Spend { .. }
+                );
                 r.updated_at = at;
                 match &step.consumed {
                     Some(kind) => {
@@ -274,7 +279,8 @@ impl SqliteStore {
                 provider_event: key.provider_event.clone(),
             };
             put(db, "usage_key", &row_key, owner, &row, false).await?;
-            if let Some(usage) = estimated {
+            // The estimate is charged only for spend this settlement moved.
+            if let Some(usage) = estimated.filter(|_| moved_spend) {
                 put(
                     db,
                     "usage",

@@ -428,58 +428,74 @@ non-finite is treated as unknown.
 
 ## Usage telemetry, settlement and preflight (spec 8.1, 8.2; EC-05, EC-06, EC-13)
 
-- `UsageReport` and `UsageRecord` gain `cached_input_tokens`, `image_units`,
-  `tool_calls`, `quota_units` (all `Option<u64>`) and `cumulative: bool`.
-  All are `#[serde(default)]` and omitted while unset/false, so existing
-  reports, ledger rows and their JSON are byte-identical.
+- `UsageReport` gains `cached_input_tokens`, `image_units`, `tool_calls`,
+  `quota_units` (`Option<u64>`), `cumulative` and `cost_cumulative` (bool).
+  `UsageRecord` gains the same counters, `cumulative`, `attempt:
+  Option<AttemptId>`, `session_id: Option<SessionId>` and `session_totals:
+  Option<UsageVector>`. All are `#[serde(default)]` and omitted while
+  unset/false, so existing reports, ledger rows and their JSON are
+  byte-identical.
 - `input_tokens` always includes cached input; `cached_input_tokens` is its
-  cached share and is never added again (`UsageVector::billable_tokens` is
-  input + output). Adapters fold separately reported cache reads/writes
-  (Anthropic `cache_read_input_tokens` / `cache_creation_input_tokens`,
-  opencode `cache.read` / `cache.write`) into `input_tokens`; OpenAI-style
-  `cached_input_tokens` is already inside it. `cumulative`, `image_units`,
-  `tool_calls`, `quota_units` and `cost_usd_micros` on a usage object are
-  the fake-driver shapes. Live gate unverified: whether real harnesses report
-  cumulative totals, cache, image, tool or quota counts or a cost there.
-- `rookery_core::budget` (pure: no inference, network or store):
-  `UsageVector` (eight dimensions, `None` = unknown), `incremental(report,
-  cumulative, recorded)`, `usage_event(turn, report, cumulative)`,
-  `plan_settlement(holds, observed)`, `preflight(inputs)`,
-  `protected_reserve(remaining, liabilities, mandatory)`, `turn_estimate`.
-- Debiting: each reported turn is recorded through `record_usage_once` keyed
-  by the launch's settle key (the recovery attempt, or a fresh `AttemptId`
-  per ordinary launch). An incremental report is keyed `turn-<n>`. A
-  cumulative report is converted to the growth over what the launch already
-  debited and keyed by its running totals (`cumulative-…`), so the same
-  total replayed debits nothing. The daemon never writes a `cumulative`
-  record. Spend is recorded for `BillingMode::Api` routes only.
-- Settlement, once per launch (turn success, exit, drain or stop): slots are
-  released; a USD spend hold is `Consumed` with the observed cost up to the
-  hold and a separate `Released` row holds the remainder; a quota hold
-  consumes the reported quota units up to the hold. Unknown cost consumes
-  the whole spend hold and records the estimate as a usage row with
-  `Provenance::Estimated` (unknown is never free). Observed spend beyond the
-  hold is reported as a `warn` diagnostic. A store failure releases the
-  holds rather than leaving them held.
-- Restart: kept holds of a launched attempt (`hold_in_flight`) whose process
-  (`launch_key = attempt:<id>`) is no longer running are settled once,
-  against the ledger rows of the workers that attempt launched. An attempt
-  whose process is still alive, or that never launched, keeps its holds.
-- `Snapshot.overrun` is true when the run's recorded spend plus its held
-  spend exceeds `max_estimated_api_usd_micros`. Admission keeps that sum
-  within the limit, so only observed spend beyond the estimates reaches it;
-  dispatch stops until the in-flight holds settle.
-- Reservations size a turn by `turn_estimate`: 1024 input / 512 output, or
-  the largest turn the run has measured, whichever is larger.
+  cached share and is never added again. Adapters fold separately reported
+  cache reads/writes (Anthropic `cache_read_input_tokens` /
+  `cache_creation_input_tokens`, opencode `cache.read` / `cache.write`) into
+  `input_tokens`; OpenAI-style `cached_input_tokens` is already inside it.
+  Claude Code's `total_cost_usd` on a result becomes `cost` with
+  `cost_cumulative = true` (the session's running cost). Codex app-server
+  notifications carry no cost; its token notifications are not wired.
+  `cumulative`, `image_units`, `tool_calls`, `quota_units` and
+  `cost_usd_micros` on a usage object are the fake-driver shapes. Live gate
+  unverified: all of these real-harness shapes.
+- `rookery_core::budget` (pure): `UsageVector` (eight dimensions, `None` =
+  unknown), `incremental` / `incremental_by` (per-dimension running totals,
+  counter-reset detection), `usage_event`, `plan_settlement` /
+  `plan_settlement_priced`, `outstanding_spend`, `preflight`,
+  `protected_reserve`, `turn_estimate`.
+- Debiting: each reported turn goes through `record_usage_once` keyed by the
+  launch's settle key: the recovery attempt, or `AttemptId::from_uuid` of
+  the launch's process record id (persisted as `Worker.process`). Rows carry
+  that key in `attempt`. Running totals are per **provider session**: a
+  launch seeds its baseline, when its session starts, from the latest
+  `session_totals` recorded for the same task and session (zero for a new
+  session), so a resumed or in-session-switched session debits only its
+  growth. Each cumulative row persists the session's totals as its
+  high-water mark. A total that falls below the baseline is a counter
+  reset: the new value is debited whole and a `warn` diagnostic is emitted.
+  A cumulative report is keyed by session and totals, so a replay debits
+  nothing. Without a known session the baseline is what the launch debited.
+  The daemon never writes a `cumulative` row. Spend is recorded for
+  `BillingMode::Api` routes only.
+- Settlement, once per launch (turn success, exit, drain, stop, restart):
+  slots are released; a USD spend hold is `Consumed` with the observed cost
+  up to the hold and a separate `Released` row holds the remainder; a quota
+  hold consumes the reported quota units up to the hold. An unreported cost
+  is estimated as tokens x the route's verified price (all input at the
+  input price) and charged as a `Provenance::Estimated` row carrying the
+  attempt; only when tokens are unknown too is the whole hold charged. The
+  estimate is written only if a spend hold actually moved out of `Held` in
+  the same transaction. Observed spend beyond the hold is a `warn`
+  diagnostic. A store failure is logged (redacted) and releases the holds.
+- Restart: every held reservation of a task is settled under the same rule,
+  except those of a committed recovery attempt that never launched (kept for
+  its recovery). A launched attempt settles under its attempt id against its
+  own worker's rows; an ordinary launch under its process-derived key. A
+  worker process still alive at restart is unsupervised, so its holds are
+  settled then too; usage it reports later is not observed.
+- Spend gate: an unreconciled overrun or `spent > max_estimated_api_usd_micros`
+  rejects metered (API) candidates only; subscription and local routes keep
+  routing. `Snapshot.overrun` is recorded spend plus outstanding held spend
+  above the limit, where a launch's hold counts only the part its recorded
+  spend has not used (no double count before the hold settles).
+- Sizing: the context requirement stays the 1024/512 constant.
+  `Requirements.hold` (additive, `None` = `input`/`output`) sizes the
+  metered hold from `turn_estimate`: the largest measured turn's uncached
+  input and output, never below the defaults.
 - `DryRunReport.preflight: Option<Preflight>` (omitted when absent): roles,
   low/high range, a separate recovery allowance, unknown dimensions and
-  omitted optional work. Inputs are trusted config (route billing and
-  verified price; candidates that disagree leave billing unknown) and
-  per-turn usage from the same project and team's last 20 runs. No role of a
-  preset is optional by itself. Quota is known only from measured quota
-  reports and money only for metered routes with a verified USD price.
+  omitted optional work, from trusted config and the same project and
+  team's last 20 runs. No role of a preset is optional by itself.
 - `ReserveDecision`: per dimension, `remaining − liabilities − mandatory`.
-  An unknown remaining budget imposes no limit (no verified pressure) and is
-  listed as unknown; a known budget with unknown liabilities or mandatory
-  work leaves optional work nothing; a shortfall lists the dimension and
-  `may_spend` is false for any optional work.
+  An unknown remaining budget imposes no limit and is listed as unknown; a
+  known budget with unknown liabilities or mandatory work leaves optional
+  work nothing; a shortfall makes `may_spend` false. For a subscription
+  account `remaining` must be measured against `effective_cap()`.

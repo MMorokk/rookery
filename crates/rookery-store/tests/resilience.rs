@@ -131,6 +131,9 @@ fn usage(run: RunId) -> UsageRecord {
         tool_calls: None,
         quota_units: None,
         cumulative: false,
+        attempt: None,
+        session_id: None,
+        session_totals: None,
     }
 }
 
@@ -841,4 +844,61 @@ async fn settle_attempt_once_consumes_observed_releases_rest_and_survives_reopen
         .unwrap());
     assert_eq!(db.list_reservations(run, None).await.unwrap().len(), 3);
     assert!(db.list_usage(run).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn settlement_writes_the_estimate_only_when_a_spend_hold_moves() {
+    use rookery_core::budget::{SettlementStep, SETTLEMENT_EVENT};
+    use rookery_core::domain::{Money, Provenance};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteStore::open(dir.path()).await.unwrap();
+    let run = RunId::new();
+    let budget = BudgetLimits {
+        max_workers: 2,
+        max_spend_usd_micros: 10_000,
+        inference_pools: Default::default(),
+    };
+    let spend = db
+        .reserve(
+            &ReservationRequest {
+                run_id: run,
+                task_id: None,
+                route: None,
+                kind: ReservationKind::Spend {
+                    amount: Money::usd_micros(2_000),
+                },
+            },
+            &budget,
+            at(1),
+        )
+        .await
+        .unwrap();
+    // Something else released the hold first.
+    db.settle_reservation(
+        spend.id,
+        rookery_core::domain::ReservationState::Released,
+        at(2),
+    )
+    .await
+    .unwrap();
+    let mut estimate = usage(run);
+    estimate.spend = Some((Money::usd_micros(2_000), Provenance::Estimated));
+    let key = UsageKey {
+        attempt: AttemptId::new(),
+        provider_event: SETTLEMENT_EVENT.into(),
+    };
+    let steps = [SettlementStep {
+        reservation: spend.id,
+        consumed: Some(spend.kind.clone()),
+        released: None,
+    }];
+    assert!(db
+        .settle_attempt_once(&key, &steps, Some(&estimate), at(3))
+        .await
+        .unwrap());
+    assert!(
+        db.list_usage(run).await.unwrap().is_empty(),
+        "no spend moved, so nothing is charged"
+    );
 }

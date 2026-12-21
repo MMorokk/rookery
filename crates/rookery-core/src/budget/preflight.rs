@@ -215,6 +215,10 @@ impl ReserveDecision {
 /// reported). A dimension with a known budget but unknown liabilities or
 /// mandatory estimate leaves optional work nothing: what must be protected
 /// cannot be measured.
+///
+/// For a subscription account, `remaining` must be measured against the
+/// operator cap (`ProfileBinding::effective_cap()`, spec 7.8), never against
+/// the provider limit.
 pub fn protected_reserve(
     remaining: &UsageVector,
     liabilities: &UsageVector,

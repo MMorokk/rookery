@@ -21,7 +21,9 @@ use rookery_core::{
         worker::{AckLeadRequest, RequestWorkerRequest, RequestWorkerResponse},
     },
     budget::{
-        incremental, plan_settlement, turn_estimate, usage_event, UsageVector, SETTLEMENT_EVENT,
+        incremental_by, outstanding_spend, plan_settlement_priced, turn_estimate, usage_event,
+        Dimension, UsageVector, DEFAULT_TURN_INPUT_TOKENS, DEFAULT_TURN_OUTPUT_TOKENS,
+        SETTLEMENT_EVENT,
     },
     config::{EffectivePolicy, ResiliencePolicy, ResolvedRole, RouteSelection, RuntimeKind},
     domain::plan::{Plan, PlanState},
@@ -248,6 +250,11 @@ pub(crate) struct LiveWorker {
     pub(crate) settle_key: AttemptId,
     /// Usage debited for this launch so far (incremental sum).
     pub(crate) observed: UsageVector,
+    /// Provider session the launch reports in, once known.
+    pub(crate) session: Option<rookery_core::ids::SessionId>,
+    /// Last running totals of that session (seeded from the ledger, so a
+    /// resumed session only debits its growth).
+    pub(crate) totals: Option<UsageVector>,
     pub(crate) broker_task: Option<tokio::task::JoinHandle<()>>,
     #[cfg(unix)]
     _broker_listener: Option<Arc<tokio::net::UnixListener>>,
@@ -699,8 +706,9 @@ impl Scheduler {
                 let router = TaskRouter::new(&cfg.machine, &policy, &snapshot, now);
                 let reqs = Requirements {
                     local_only: policy.limits.data_policy == DataPolicy::LocalOnly,
-                    input: est_input,
-                    output: est_output,
+                    input: DEFAULT_TURN_INPUT_TOKENS,
+                    output: DEFAULT_TURN_OUTPUT_TOKENS,
+                    hold: Some((est_input, est_output)),
                     ..Default::default()
                 };
                 let lead = self.store.get_worker(lead_id).await?;
@@ -809,8 +817,9 @@ impl Scheduler {
             let router = TaskRouter::new(&cfg.machine, &route_policy, &snapshot, now);
             let reqs = Requirements {
                 local_only: policy.limits.data_policy == DataPolicy::LocalOnly,
-                input: est_input,
-                output: est_output,
+                input: DEFAULT_TURN_INPUT_TOKENS,
+                output: DEFAULT_TURN_OUTPUT_TOKENS,
+                hold: Some((est_input, est_output)),
                 ..Default::default()
             };
             let proposal = router.select(&dummy, &role_name, &reqs);
@@ -1264,8 +1273,9 @@ impl Scheduler {
                 let router = TaskRouter::new(&cfg.machine, &policy, &snapshot, now);
                 let reqs = Requirements {
                     local_only: policy.limits.data_policy == DataPolicy::LocalOnly,
-                    input: est_input,
-                    output: est_output,
+                    input: DEFAULT_TURN_INPUT_TOKENS,
+                    output: DEFAULT_TURN_OUTPUT_TOKENS,
+                    hold: Some((est_input, est_output)),
                     ..Default::default()
                 };
                 let proposal = router.select(&routable_task, &default_role_name, &reqs);
@@ -1680,8 +1690,9 @@ impl Scheduler {
         let reqs = Requirements {
             pin,
             local_only: policy.limits.data_policy == DataPolicy::LocalOnly,
-            input: est_input,
-            output: est_output,
+            input: DEFAULT_TURN_INPUT_TOKENS,
+            output: DEFAULT_TURN_OUTPUT_TOKENS,
+            hold: Some((est_input, est_output)),
             ..Default::default()
         };
         let proposal = router.select(&new_task, &req.role, &reqs);
@@ -2257,7 +2268,12 @@ impl Scheduler {
         }
 
         let control = Arc::clone(&session.control);
-        let settle_key = recovery.as_ref().map_or_else(AttemptId::new, |r| r.attempt);
+        // The recovery attempt, or a key derived from this launch's persisted
+        // process record, so a restart can settle it under the same key.
+        let settle_key = recovery.as_ref().map_or_else(
+            || AttemptId::from_uuid(*proc_record_id.as_uuid()),
+            |r| r.attempt,
+        );
 
         self.live_workers.lock().await.insert(
             worker_id,
@@ -2272,6 +2288,8 @@ impl Scheduler {
                 reservations,
                 settle_key,
                 observed: UsageVector::default(),
+                session: None,
+                totals: None,
                 broker_task,
                 #[cfg(unix)]
                 _broker_listener: broker_listener,
@@ -2359,6 +2377,9 @@ impl Scheduler {
                     model,
                     account_label,
                 } => {
+                    if let Some(sid) = &session_id {
+                        self.seed_session_totals(&ctx, sid.clone()).await;
+                    }
                     if let Ok(mut w) = self.store.get_worker(worker_id).await {
                         let expected = w.state;
                         if session_id.is_some() {
@@ -4269,20 +4290,19 @@ impl Scheduler {
                     .await
                 {
                     let mut ids = Vec::new();
-                    let mut kept: BTreeMap<TaskId, Vec<ReservationId>> = BTreeMap::new();
+                    let mut by_task: BTreeMap<TaskId, Vec<ReservationId>> = BTreeMap::new();
                     for r in held {
-                        if !self.hold_in_flight(r.task_id).await {
-                            ids.push(r.id);
-                        } else if let Some(task) = r.task_id {
-                            kept.entry(task).or_default().push(r.id);
+                        match r.task_id {
+                            Some(task) => by_task.entry(task).or_default().push(r.id),
+                            None => ids.push(r.id),
                         }
                     }
                     self.release_reservations(&ids).await;
-                    // A launched attempt whose worker died with the daemon owes
-                    // its usage: settle its kept holds once, from the ledger.
-                    for (task, holds) in kept {
-                        self.settle_launched_after_restart(run.id, task, &holds)
-                            .await;
+                    // Every launch the previous daemon supervised is settled once,
+                    // under the same rule as a normal exit; a committed attempt
+                    // that never launched keeps its holds for its recovery.
+                    for (task, holds) in by_task {
+                        self.settle_after_restart(run.id, task, &holds).await;
                     }
                 }
             }
@@ -4749,18 +4769,30 @@ impl Scheduler {
             .filter_map(|u| u.spend.as_ref().map(|(m, _)| m.micros))
             .fold(0u64, u64::saturating_add);
 
-        // Observed spend beyond the estimates can leave the run's holds
-        // unfundable: admission keeps spent + held within the limit, so
-        // exceeding it means an overrun. Dispatch stops until the in-flight
-        // holds settle (spec 8.1 "retain a reserve until reconciled").
-        let held_spend: u64 = held
-            .iter()
-            .filter(|r| r.run_id == run_id && r.state == ReservationState::Held)
-            .filter_map(|r| match &r.kind {
-                ReservationKind::Spend { amount } => Some(amount.micros),
-                _ => None,
+        // Admission keeps recorded spend plus held spend within the limit, so
+        // exceeding it means observed spend overran the estimates; metered
+        // dispatch stops until the in-flight holds settle (spec 8.1 "retain
+        // a reserve until reconciled"). A launch's hold counts only the part
+        // its recorded spend has not used, so its spend is not counted twice
+        // in the window before the hold settles.
+        let recorded_by_hold: HashMap<ReservationId, u64> = self
+            .live_workers
+            .lock()
+            .await
+            .values()
+            .filter(|l| l.run_id == run_id)
+            .flat_map(|l| {
+                let used = l.observed.cost_usd_micros.unwrap_or(0);
+                l.reservations.iter().map(move |id| (*id, used))
             })
-            .fold(0u64, u64::saturating_add);
+            .collect();
+        let own: Vec<Reservation> = held
+            .iter()
+            .filter(|r| r.run_id == run_id)
+            .cloned()
+            .collect();
+        let held_spend =
+            outstanding_spend(&own, |id| recorded_by_hold.get(&id).copied().unwrap_or(0));
         let limit = self
             .run_policies
             .lock()
@@ -5218,60 +5250,75 @@ impl Scheduler {
             || state.is_some_and(|r| r.generation == t.generation && !r.state.is_terminal())
     }
 
-    /// After a restart: the kept holds of a launched attempt whose process is
-    /// gone are settled once, against the usage its worker recorded. An
-    /// attempt whose process is still alive keeps its holds; a committed but
-    /// unlaunched attempt keeps them for the recovery driver.
-    async fn settle_launched_after_restart(
-        &self,
-        run_id: RunId,
-        task: TaskId,
-        holds: &[ReservationId],
-    ) {
+    /// After a restart, settle a task's held reservations once (spec 8.1),
+    /// under the same rule as a normal exit: observed usage from the ledger,
+    /// estimated cost for unreported spend.
+    ///
+    /// - A committed recovery attempt that never launched keeps its holds:
+    ///   its recovery resumes with them.
+    /// - A launched attempt is settled under its attempt id, against the
+    ///   rows of the worker it launched.
+    /// - An ordinary launch is settled under the key derived from its
+    ///   worker's process record, the key its live settlement uses.
+    /// - Nothing launched: the holds are released.
+    ///
+    /// A worker process still alive at restart is no longer supervised (the
+    /// daemon never reattaches it), so its holds are settled now as well;
+    /// usage it reports later cannot be observed. Holds are never kept
+    /// indefinitely for it.
+    async fn settle_after_restart(&self, run_id: RunId, task: TaskId, holds: &[ReservationId]) {
         let Ok(t) = self.store.get_task(task).await else {
+            self.release_reservations(holds).await;
             return;
         };
-        let Ok(Some(attempt)) = self.store.attempt_for(task, t.generation).await else {
-            return;
-        };
-        if !attempt.launched {
-            return;
-        }
-        let launch_key = format!("attempt:{}", attempt.attempt);
-        let Ok(running) = self.store.list_running_processes().await else {
-            return;
-        };
-        if running.iter().any(|p| p.launch_key == launch_key) {
-            return;
-        }
-        let workers: Vec<WorkerId> = self
+        let attempt = self
             .store
-            .list_workers(run_id)
+            .attempt_for(task, t.generation)
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|w| {
-                w.task_id == Some(task)
-                    && w.route.as_ref() == Some(&attempt.route)
-                    && w.created_at >= attempt.intent_committed_at
-            })
-            .map(|w| w.id)
-            .collect();
+            .ok()
+            .flatten();
+        if attempt.as_ref().is_some_and(|a| !a.launched) && self.hold_in_flight(Some(task)).await {
+            return;
+        }
+        let workers = self.store.list_workers(run_id).await.unwrap_or_default();
+        let assigned = t
+            .assigned_worker
+            .and_then(|id| workers.iter().find(|w| w.id == id));
+        let process_key = |w: &Worker| w.process.map(|p| AttemptId::from_uuid(*p.as_uuid()));
+        let (key, worker) = match attempt.filter(|a| a.launched) {
+            Some(a) => {
+                let launched = workers
+                    .iter()
+                    .filter(|w| {
+                        w.task_id == Some(task)
+                            && w.route.as_ref() == Some(&a.route)
+                            && w.created_at >= a.intent_committed_at
+                    })
+                    .min_by_key(|w| w.created_at);
+                match (assigned, launched) {
+                    // A later ordinary launch on the same generation.
+                    (Some(w), Some(l)) if w.created_at > l.created_at && w.process.is_some() => {
+                        (process_key(w).unwrap_or(a.attempt), Some(w))
+                    }
+                    _ => (a.attempt, launched),
+                }
+            }
+            None => match assigned.and_then(|w| process_key(w).map(|k| (k, w))) {
+                Some((k, w)) => (k, Some(w)),
+                None => {
+                    self.release_reservations(holds).await;
+                    return;
+                }
+            },
+        };
+        let worker_id = worker.map(|w| w.id);
         let usage = self.store.list_usage(run_id).await.unwrap_or_default();
-        let observed = UsageVector::sum_records(
-            usage
-                .iter()
-                .filter(|u| u.worker_id.is_some_and(|w| workers.contains(&w))),
-        );
-        self.settle_attempt(
-            run_id,
-            Some(task),
-            workers.first().copied(),
-            attempt.attempt,
-            holds,
-            &observed,
-        )
-        .await;
+        let observed = UsageVector::sum_records(usage.iter().filter(|u| match u.attempt {
+            Some(k) => k == key,
+            None => worker_id.is_some() && u.worker_id == worker_id,
+        }));
+        self.settle_attempt(run_id, Some(task), worker_id, key, holds, &observed)
+            .await;
     }
 
     /// Persist a checkpoint manifest (0600, temp file + rename).
@@ -5495,30 +5542,83 @@ impl Scheduler {
         }
     }
 
-    /// Debit one reported turn once (spec 8.1). A cumulative report is
-    /// converted to the increment over what this launch already debited, and
-    /// keyed by its running totals so a replay debits nothing. Spend is
-    /// recorded for metered (API) routes only: subscription usage is never
-    /// money.
+    /// Seed a launch's running totals for its provider session from the
+    /// ledger: the latest totals recorded for this task in that session (a
+    /// resumed or in-session-switched session), or zero for a new one.
+    async fn seed_session_totals(&self, ctx: &WorkerCtx, session: rookery_core::ids::SessionId) {
+        let seeded = self
+            .store
+            .list_usage(ctx.run_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .filter(|u| u.task_id == Some(ctx.task_id) && u.session_id.as_ref() == Some(&session))
+            .find_map(|u| u.session_totals)
+            .unwrap_or_default();
+        if let Some(live) = self.live_workers.lock().await.get_mut(&ctx.worker_id) {
+            live.session = Some(session);
+            live.totals = Some(seeded);
+        }
+    }
+
+    /// Debit one reported turn once (spec 8.1). Running totals (a
+    /// cumulative report, or a session cost such as Claude Code's
+    /// `total_cost_usd`) are converted to the growth over the session's last
+    /// totals, which are persisted with each record, so a resumed session
+    /// and a replay debit nothing twice. A counter that falls is a reset: its
+    /// new value is debited and a diagnostic emitted. Spend is recorded for
+    /// metered (API) routes only: subscription usage is never money.
     async fn record_turn_usage(&self, ctx: &WorkerCtx, turn: u64, u: &UsageReport, now: Timestamp) {
         let reported = UsageVector::from_report(u);
-        let recorded = self
+        let (recorded, session) = self
             .live_workers
             .lock()
             .await
             .get(&ctx.worker_id)
-            .map(|l| l.observed)
+            .map(|l| (l.totals.unwrap_or(l.observed), l.session.clone()))
             .unwrap_or_default();
-        let Some(delta) = incremental(&reported, u.cumulative, &recorded) else {
+        let cost_cumulative = u.cumulative || u.cost_cumulative;
+        let cumulative = |d: Dimension| match d {
+            Dimension::CostUsdMicros => cost_cumulative,
+            _ => u.cumulative,
+        };
+        let step = incremental_by(&reported, &recorded, cumulative);
+        if step.reset {
+            let _ = self
+                .events
+                .emit(
+                    Some(ctx.run_id),
+                    Actor::Daemon,
+                    EventKind::Diagnostic {
+                        level: "warn".into(),
+                        message: format!(
+                            "cumulative usage counter reset on worker {}: the new count is debited whole",
+                            ctx.worker_id
+                        ),
+                    },
+                )
+                .await;
+        }
+        let Some(delta) = step.delta else {
             return;
         };
         let spend = if ctx.billing_mode != BillingMode::Api {
             None
-        } else if u.cumulative {
+        } else if cost_cumulative {
             delta.cost_usd_micros.map(Money::usd_micros)
         } else {
             u.cost.clone()
         };
+        let totals = (u.cumulative || cost_cumulative).then(|| {
+            UsageVector::from_fn(|d| {
+                if cumulative(d) {
+                    reported.get(d).or(recorded.get(d))
+                } else {
+                    None
+                }
+            })
+        });
         let record = UsageRecord {
             run_id: ctx.run_id,
             task_id: Some(ctx.task_id),
@@ -5537,16 +5637,27 @@ impl Scheduler {
             tool_calls: delta.tool_calls,
             quota_units: delta.quota_units,
             cumulative: false,
+            attempt: Some(ctx.settle_key),
+            session_id: session.clone(),
+            session_totals: totals.filter(|_| session.is_some()),
         };
         let key = UsageKey {
             attempt: ctx.settle_key,
-            provider_event: usage_event(turn, &reported, u.cumulative),
+            provider_event: usage_event(
+                turn,
+                &reported,
+                u.cumulative,
+                session.as_ref().map(|s| s.0.as_str()),
+            ),
         };
         if let Ok(true) = self.store.record_usage_once(&record, &key).await {
             if let Some(live) = self.live_workers.lock().await.get_mut(&ctx.worker_id) {
                 live.observed = live
                     .observed
                     .plus_observed(&UsageVector::from_record(&record));
+                if let (Some(t), Some(_)) = (totals, &live.session) {
+                    live.totals = Some(t);
+                }
             }
         }
     }
@@ -5594,15 +5705,29 @@ impl Scheduler {
                 return;
             }
         };
-        let plan = plan_settlement(&holds, observed);
+        let spend_route = holds
+            .iter()
+            .find(|r| matches!(r.kind, ReservationKind::Spend { .. }))
+            .and_then(|r| r.route.clone());
+        // Unreported cost is estimated from observed tokens at the route's
+        // verified price; only unknown tokens charge the whole hold.
+        let price = match &spend_route {
+            Some(route) => self
+                .config
+                .read()
+                .await
+                .machine
+                .model_routes
+                .get(route)
+                .and_then(|r| r.api_price.clone()),
+            None => None,
+        };
+        let plan = plan_settlement_priced(&holds, observed, price.as_ref());
         let estimated = plan.unobserved_spend.clone().map(|m| UsageRecord {
             run_id,
             task_id,
             worker_id,
-            route: holds
-                .iter()
-                .find(|r| matches!(r.kind, ReservationKind::Spend { .. }))
-                .and_then(|r| r.route.clone()),
+            route: spend_route.clone(),
             billing_mode: BillingMode::Api,
             input_tokens: None,
             output_tokens: None,
@@ -5616,6 +5741,9 @@ impl Scheduler {
             tool_calls: None,
             quota_units: None,
             cumulative: false,
+            attempt: Some(key),
+            session_id: None,
+            session_totals: None,
         });
         let settle_key = UsageKey {
             attempt: key,
@@ -5647,7 +5775,25 @@ impl Scheduler {
             // Already settled (a replay): only a hold this settlement never
             // covered can still be held; release it.
             Ok(false) => self.release_reservations(ids).await,
-            Err(_) => self.release_reservations(ids).await,
+            Err(e) => {
+                let message = redact(&format!(
+                    "settlement of attempt {key} failed ({e}); releasing its holds unsettled"
+                ))
+                .into_owned();
+                tracing::warn!(run = %run_id, "{message}");
+                let _ = self
+                    .events
+                    .emit(
+                        Some(run_id),
+                        Actor::Daemon,
+                        EventKind::Diagnostic {
+                            level: "warn".into(),
+                            message,
+                        },
+                    )
+                    .await;
+                self.release_reservations(ids).await;
+            }
         }
     }
 
@@ -6074,8 +6220,9 @@ impl Scheduler {
         let (est_input, est_output) = self.turn_estimate(run.id).await;
         let reqs = Requirements {
             local_only: policy.limits.data_policy == DataPolicy::LocalOnly,
-            input: est_input,
-            output: est_output,
+            input: DEFAULT_TURN_INPUT_TOKENS,
+            output: DEFAULT_TURN_OUTPUT_TOKENS,
+            hold: Some((est_input, est_output)),
             ..Default::default()
         };
         // Routed as a fresh assignment (the author's route is not a prior)

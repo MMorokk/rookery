@@ -337,3 +337,74 @@ fn turn_estimate_never_undercuts_measured_turns() {
         "clamped"
     );
 }
+
+// ---- Fix round 1 -----------------------------------------------------------
+
+#[test]
+fn unreported_cost_is_estimated_from_observed_tokens_and_price() {
+    use rookery_core::budget::plan_settlement_priced;
+    let money = hold(spend(2_048));
+    let observed = tokens(1_000, 500);
+    let s = plan_settlement_priced(std::slice::from_ref(&money), &observed, Some(&price()));
+    // 1000 * 1 + 500 * 4 USD per million tokens.
+    assert_eq!(s.unobserved_spend, Some(Money::usd_micros(3_000)));
+    assert_eq!(s.steps[0].consumed, Some(spend(2_048)));
+    assert_eq!(s.overshoot_usd_micros, 952);
+    let s = plan_settlement_priced(
+        std::slice::from_ref(&money),
+        &tokens(100, 100),
+        Some(&price()),
+    );
+    assert_eq!(s.unobserved_spend, Some(Money::usd_micros(500)));
+    assert_eq!(s.steps[0].consumed, Some(spend(500)));
+    assert_eq!(s.steps[0].released, Some(spend(1_548)));
+    // Tokens unknown: the whole hold stays charged.
+    let s = plan_settlement_priced(
+        std::slice::from_ref(&money),
+        &UsageVector::default(),
+        Some(&price()),
+    );
+    assert_eq!(s.unobserved_spend, Some(Money::usd_micros(2_048)));
+}
+
+#[test]
+fn cumulative_counter_reset_is_detected_and_debits_the_new_count() {
+    use rookery_core::budget::incremental_by;
+    let before = tokens(300, 30);
+    let step = incremental_by(&tokens(50, 5), &before, |_| true);
+    assert!(step.reset);
+    assert_eq!(step.delta, Some(tokens(50, 5)));
+    let step = incremental_by(&tokens(350, 35), &before, |_| true);
+    assert!(!step.reset);
+    assert_eq!(step.delta, Some(tokens(50, 5)));
+    // Only the cost is a running total: tokens pass through.
+    let report = UsageVector {
+        cost_usd_micros: Some(900),
+        ..tokens(10, 1)
+    };
+    let seen = UsageVector {
+        cost_usd_micros: Some(600),
+        ..Default::default()
+    };
+    let step = incremental_by(&report, &seen, |d| d == Dimension::CostUsdMicros);
+    assert_eq!(
+        step.delta,
+        Some(UsageVector {
+            cost_usd_micros: Some(300),
+            ..tokens(10, 1)
+        })
+    );
+}
+
+#[test]
+fn outstanding_spend_excludes_what_an_attempt_already_recorded() {
+    use rookery_core::budget::outstanding_spend;
+    let a = hold(spend(2_000));
+    let b = hold(spend(1_000));
+    let recorded = |id| if id == a.id { 1_500 } else { 0 };
+    assert_eq!(
+        outstanding_spend(&[a.clone(), b.clone()], recorded),
+        500 + 1_000
+    );
+    assert_eq!(outstanding_spend(&[a], |_| 5_000), 0);
+}
