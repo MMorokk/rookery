@@ -105,7 +105,8 @@ fn init_repo(dir: &Path) -> (PathBuf, CommitSha) {
 /// `progress-hold` (a progress marker, then the turn holds), `delay-crash`
 /// (1.5 s, then exit status 3), `approve-exit` (Codex: ask for a provider
 /// approval after a progress marker, then exit), `approve-hold` (the same,
-/// then hold) and
+/// then hold), `approve-answer-exit` (the same, then exit status 3 on the
+/// operator's answer) and
 /// `fail-once:<mode>` (the first process start only). Every received line is
 /// appended to `received` next to the executable.
 fn install_fake(dir: &Path, harness: &str, mode: &str) -> PathBuf {
@@ -161,6 +162,9 @@ for raw in sys.stdin:
     if h == "codex":
         rid = v.get("id")
         method = v.get("method")
+        if rid == 77 and method is None and mode == "approve-answer-exit":
+            # The answer to its provider request: exit at once.
+            sys.exit(3)
         if method == "initialize":
             out({{"id": rid, "result": {{"userAgent": "fixture"}}}})
             continue
@@ -193,11 +197,11 @@ for raw in sys.stdin:
     if m == "delay-crash":
         time.sleep(1.5)
         sys.exit(3)
-    if m in ("approve-exit", "approve-hold"):
+    if m in ("approve-exit", "approve-hold", "approve-answer-exit"):
         if h == "codex":
             out({{"method": "item/agentMessage/delta", "params": {{"delta": "PROGRESS-MARKER halfway"}}}})
             out({{"id": 77, "method": "item/commandExecution/requestApproval", "params": {{"threadId": "fixture", "turnId": "t", "command": "make install"}}}})
-        if m == "approve-hold":
+        if m in ("approve-hold", "approve-answer-exit"):
             continue
         time.sleep(0.5)
         sys.exit(0)
@@ -339,6 +343,8 @@ struct Setup {
     manual_clock: bool,
     /// Add lead, plan-reviewer and code-reviewer roles (Task 8).
     lead_roles: bool,
+    /// The policy's plan review mode (with `lead_roles`; default off).
+    plan_review: PlanReviewMode,
 }
 
 impl Setup {
@@ -352,6 +358,7 @@ impl Setup {
             max_minutes: 30,
             manual_clock: false,
             lead_roles: false,
+            plan_review: PlanReviewMode::Off,
         }
     }
 }
@@ -526,6 +533,7 @@ async fn build_config(
         }
     }
     let plan_review = setup.lead_roles.then(|| PlanReviewConfig {
+        mode: setup.plan_review,
         candidate_routes: routes.clone(),
         ..Default::default()
     });
@@ -5651,11 +5659,13 @@ mod lead_and_reviewer {
     #[tokio::test]
     async fn rf8b_checkpoint_stop_with_the_plan_reviewer_mid_turn_reviews_again() {
         // The first plan reviewer (on b, independent of the lead) holds.
-        let h = Harness::start(lead_setup(vec![
+        // The policy requires the review, so the approved plan executes.
+        let mut setup = lead_setup(vec![
             claude("a", "acct-a", 1, "ok"),
             codex("b", 5, "fail-once:hold"),
-        ]))
-        .await;
+        ]);
+        setup.plan_review = PlanReviewMode::On;
+        let h = Harness::start(setup).await;
         let broker = WorkerBroker::new(h.state.clone());
         let (run, plan) = start_planning(&h, PlanReviewMode::On).await;
         let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
@@ -5690,7 +5700,6 @@ mod lead_and_reviewer {
             )
             .await
             .unwrap();
-        drop(broker);
         assert_eq!(
             h.task(review_task).await.state,
             TaskState::Canceled,
@@ -5701,8 +5710,98 @@ mod lead_and_reviewer {
             h.state.store.get_plan(plan).await.unwrap().state,
             PlanState::Ready
         );
+        // The stopped lead was handed over on resume; its replacement
+        // acknowledges the plan, and the run executes to completion.
+        let new_lead = live_of(&h.state, run, RoleKind::Coordinator, &[lead.id]).await;
+        broker
+            .ack_lead(
+                &scope(&new_lead, Some(plan)),
+                AckLeadRequest {
+                    plan_id: Some(plan),
+                    revision: RevisionNumber(1),
+                    coordinator_generation: 1,
+                },
+            )
+            .await
+            .unwrap();
+        drop(broker);
+        approve_and_execute(&h, run, plan).await;
+        h.wait_run(run, RunState::Completed).await;
         no_writer_on(&h.state, run, review_task).await;
-        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf8b_plan_reviewer_decision_after_restart_reviews_again() {
+        // The plan reviewer waits for a provider approval; the daemon
+        // restarts; then the operator decides.
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "ok"),
+            codex("b", 5, "fail-once:approve-hold"),
+        ]))
+        .await;
+        let broker = WorkerBroker::new(h.state.clone());
+        let (run, plan) = start_planning(&h, PlanReviewMode::On).await;
+        let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, lead.id).await;
+        broker
+            .submit_plan(
+                &scope(&lead, Some(plan)),
+                SubmitPlanRequest {
+                    content: content(&["one"]),
+                    based_on: RevisionNumber(0),
+                },
+            )
+            .await
+            .unwrap();
+        drop(broker);
+        let reviewer = live_of(&h.state, run, RoleKind::PlanReviewer, &[]).await;
+        let review_task = reviewer.task_id.unwrap();
+        h.wait_task(review_task, |t| {
+            t.state == TaskState::Waiting(WaitReason::Approval)
+        })
+        .await;
+        let (worker_id, request_id) = pending_provider_approval(&h.state, run).await;
+        let (_dir, state) = reopen_now(h, run).await;
+        // Decided before the run resumes, then resumed.
+        state
+            .scheduler
+            .resolve_provider_approval(
+                worker_id,
+                request_id,
+                rookery_core::api::operator::ApprovalDecision::Grant,
+                None,
+            )
+            .await;
+        settle().await;
+        state.scheduler.resume_run(run).await.unwrap();
+        let again = live_of(&state, run, RoleKind::PlanReviewer, &[reviewer.id]).await;
+        let broker = WorkerBroker::new(state.clone());
+        broker
+            .submit_plan_review(
+                &scope(&again, Some(plan)),
+                plan_verdict(1, ReviewVerdict::Approve),
+            )
+            .await
+            .unwrap();
+        drop(broker);
+        wait_for(Duration::from_secs(20), || async {
+            state
+                .store
+                .get_plan(plan)
+                .await
+                .is_ok_and(|p| p.state == PlanState::Ready)
+        })
+        .await;
+        wait_for(Duration::from_secs(20), || async {
+            state
+                .store
+                .get_task(review_task)
+                .await
+                .is_ok_and(|t| t.state.is_terminal())
+        })
+        .await;
+        no_writer_on(&state, run, review_task).await;
+        let _ = state.scheduler.stop_run(run, StopMode::StopWorkers).await;
     }
 }
 
@@ -6051,6 +6150,140 @@ mod rf8b_regate {
         assert!(note.contains("PROGRESS-MARKER"), "{note}");
         let prompt = received(&h, "b");
         assert!(prompt.contains("HANDOFF NOTE") && prompt.contains("PROGRESS-MARKER"));
+        h.stop(run).await;
+    }
+
+    /// The pending provider approval of `run`: (worker, request).
+    async fn pending_request(
+        h: &Harness,
+        run: RunId,
+    ) -> (WorkerId, rookery_core::ids::ProviderRequestId) {
+        h.state
+            .store
+            .list_approvals(Some(ApprovalState::Pending), Some(run))
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a.subject {
+                ApprovalSubject::ProviderRequest {
+                    worker_id,
+                    request_id,
+                    ..
+                } => Some((worker_id, request_id)),
+                _ => None,
+            })
+            .expect("the pending provider approval")
+    }
+
+    #[tokio::test]
+    async fn rf8b_exit_during_the_decision_hands_over_exactly_once() {
+        // The worker exits on the operator's answer, before the decision has
+        // put its task back to Running: a pause holds the decision there.
+        let h = Harness::start(Setup::new(
+            vec![codex("b", 1, "approve-answer-exit")],
+            enabled(),
+        ))
+        .await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        h.wait_task(ids[0], |t| {
+            t.state == TaskState::Waiting(WaitReason::Approval)
+        })
+        .await;
+        let (worker_id, request_id) = pending_request(&h, run).await;
+        let old = h.workers_on(run, "b").await;
+        std::fs::write(
+            workspace_root(&h.state, &old[0]).await.join("work.txt"),
+            "prior work 0\n",
+        )
+        .unwrap();
+        h.set_mode("b", "ok");
+        let (entered, release) = h.state.scheduler.arm_pause("provider-decided").await;
+        let sched = h.state.scheduler.clone();
+        let deciding = tokio::spawn(async move {
+            sched
+                .resolve_provider_approval(
+                    worker_id,
+                    request_id,
+                    rookery_core::api::operator::ApprovalDecision::Grant,
+                    None,
+                )
+                .await
+        });
+        entered.notified().await;
+        // The exit is fully handled while the decision is held.
+        wait_for(Duration::from_secs(20), || async {
+            h.state
+                .store
+                .get_worker(worker_id)
+                .await
+                .is_ok_and(|w| w.state.is_terminal())
+        })
+        .await;
+        settle().await;
+        release.notify_one();
+        deciding.await.unwrap();
+
+        let done = h
+            .wait_task(ids[0], |t| t.state == TaskState::Complete)
+            .await;
+        assert_eq!(done.generation, 1, "exactly one fenced handover");
+        let workers = h.workers_on(run, "b").await;
+        assert_eq!(workers.len(), 2, "exactly one continuation");
+        let cont = workers.iter().find(|w| w.id != old[0].id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workspace_root(&h.state, cont).await.join("work.txt")).unwrap(),
+            "prior work 0\n"
+        );
+        let rec = h.recovery(ids[0]).await.expect("a handover record");
+        assert_eq!(rec.state, RecoveryState::Done);
+        let note = rec.handoff_note.expect("a handoff note");
+        assert!(note.contains("PROGRESS-MARKER"), "{note}");
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf8b_denied_decision_is_in_the_handoff_note() {
+        // The worker ended while its approval was pending; the operator
+        // denies it: the continuation is told, so it does not ask again.
+        let h = Harness::start(Setup::new(vec![codex("b", 1, "approve-exit")], enabled())).await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        h.wait_task(ids[0], |t| {
+            t.state == TaskState::Waiting(WaitReason::Approval)
+        })
+        .await;
+        wait_for(Duration::from_secs(20), || async {
+            h.state
+                .store
+                .list_running_processes()
+                .await
+                .is_ok_and(|p| p.is_empty())
+        })
+        .await;
+        settle().await;
+        h.set_mode("b", "ok");
+        let (worker_id, request_id) = pending_request(&h, run).await;
+        h.state
+            .scheduler
+            .resolve_provider_approval(
+                worker_id,
+                request_id,
+                rookery_core::api::operator::ApprovalDecision::Deny,
+                None,
+            )
+            .await;
+        h.wait_task(ids[0], |t| t.state == TaskState::Complete)
+            .await;
+        let note = h
+            .recovery(ids[0])
+            .await
+            .and_then(|r| r.handoff_note)
+            .expect("a handoff note");
+        assert!(
+            note.contains("operator denied") && note.contains("make install"),
+            "{note}"
+        );
+        let prompt = received(&h, "b");
+        assert!(prompt.contains("operator denied"), "{prompt}");
         h.stop(run).await;
     }
 }

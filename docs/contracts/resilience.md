@@ -392,15 +392,27 @@ non-finite is treated as unknown.
   reconciliation while the persisted approval is still `Pending`. Its
   journal is kept for the handoff note.
 - When the operator decides and that worker is gone (not live, also after
-  a restart, or ended between the decision and the task's return to
-  `Running`), the task continues by the worker's role, never by a plain
-  requeue: a lead is handed over; a plan reviewer's task is closed and the
-  review dispatched again; any other task goes through the fenced
-  transaction like a checkpoint stop (evidence "provider approval decided
-  after its worker ended": generation bumped, process verified gone,
-  workspace captured with the note).
+  a restart, or ended while the decision was applied), the task continues
+  by the worker's role, never by a plain requeue (ruling R30):
+  - a lead is handed over;
+  - a plan reviewer's review is dispatched again (a review no longer that
+    reviewer's, e.g. rebuilt by a restart, gets a reviewer if it has
+    none), and only then is its task closed;
+  - any other task goes through the fenced transaction like a checkpoint
+    stop: generation bumped, process verified gone, workspace captured
+    with the note.
+  The decision (granted or denied, with the redacted request summary) is
+  the incident evidence and the note's last line, so a continuation does
+  not ask again for what was denied.
+- The pending decision entry is removed only once the decision's outcome
+  is settled. A worker that ends before that marks the entry, and its exit
+  handling stands aside (no requeue, journal kept); exactly one of the two
+  handles the task. A finished run drops its pending entries and their
+  kept journals.
 - A bounded retry (`RetryThenFallback`) never requeues a lead's or plan
   reviewer's task (a writer would take it): the lead is handed over, and
-  the review task is closed and the review dispatched again.
+  the review is dispatched again, then the review task is closed.
+- On resume, a plan in `ReviewPending`, or in `Reviewing` whose reviewer
+  is gone, gets a reviewer.
 - Live gate unverified: real provider CLIs resuming from a checkpoint
   after an operator stop.
