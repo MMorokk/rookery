@@ -299,6 +299,10 @@ pub struct Scheduler {
     /// Pending provider approval requests keyed by `(worker_id, request_id)`.
     pending_provider_approvals:
         Mutex<HashMap<(WorkerId, ProviderRequestId), PendingProviderApproval>>,
+    /// Workers whose provider-approval decision took their task over (the
+    /// decision's entry is gone): their exit still stands aside. Locked
+    /// only while holding `pending_provider_approvals`.
+    decided_workers: Mutex<HashSet<WorkerId>>,
 }
 
 /// A provider approval awaiting the operator's decision.
@@ -363,6 +367,7 @@ impl Scheduler {
             worker_env: Mutex::new(BTreeMap::new()),
             run_workspaces: Mutex::new(HashMap::new()),
             pending_provider_approvals: Mutex::new(HashMap::new()),
+            decided_workers: Mutex::new(HashSet::new()),
         }
     }
 
@@ -2564,9 +2569,12 @@ impl Scheduler {
                 }
                 AdapterEvent::Exited { code } => {
                     // A worker that ended while its provider approval is
-                    // pending keeps its journal: the operator's decision hands
-                    // its work over with the note.
-                    if !self.claim_exit_for_decision(worker_id, task_id).await {
+                    // pending (or whose decision has taken its task over) is
+                    // the decision's: claimed once, here; the journal stays for
+                    // the note, and no failure handling runs (ruling R30).
+                    self.pause_at("exit-received").await;
+                    let claimed = self.claim_exit_for_decision(worker_id, task_id).await;
+                    if !claimed {
                         self.journals.lock().await.remove(&worker_id);
                     }
                     if let Some(live) = self.live_workers.lock().await.remove(&worker_id) {
@@ -2577,7 +2585,10 @@ impl Scheduler {
                         self.release_reservations(&live.reservations).await;
                         self.auth.revoke_worker(worker_id).await;
                     }
-                    if !turn_completed_ok && !saw_error && code.is_some_and(|c| c != 0) {
+                    if claimed {
+                        self.mark_worker_terminal(worker_id, WorkerState::Failed, self.clock.now())
+                            .await;
+                    } else if !turn_completed_ok && !saw_error && code.is_some_and(|c| c != 0) {
                         let _ = self
                             .handle_worker_failure(
                                 &ctx,
@@ -3054,6 +3065,21 @@ impl Scheduler {
                                         "plan reviewer failed; review dispatched again",
                                     )
                                     .await;
+                            } else {
+                                let _ = sched
+                                    .events
+                                    .emit(
+                                        Some(run_id),
+                                        Actor::Daemon,
+                                        EventKind::Diagnostic {
+                                            level: "warn".into(),
+                                            message: redact(&format!(
+                                                "plan reviewer {worker_id} failed and its review could not be dispatched again; task {task_id} stays open"
+                                            ))
+                                            .into_owned(),
+                                        },
+                                    )
+                                    .await;
                             }
                         });
                     } else if !t.state.is_terminal() {
@@ -3183,12 +3209,16 @@ impl Scheduler {
             }
         }
         // Settled: from here a worker's exit is ordinary failure handling.
-        let exited = self
-            .pending_provider_approvals
-            .lock()
-            .await
-            .remove(&key)
-            .is_some_and(|p| p.exited);
+        // The tombstone is set under the same lock, so an exit claiming
+        // after this still stands aside.
+        let exited = {
+            let mut pending = self.pending_provider_approvals.lock().await;
+            let exited = pending.remove(&key).is_some_and(|p| p.exited);
+            if target.is_some() && (exited || !live) {
+                self.decided_workers.lock().await.insert(worker_id);
+            }
+            exited
+        };
         let Some((worker, t)) = target else {
             if exited || !live {
                 self.journals.lock().await.remove(&worker_id);
@@ -3216,6 +3246,7 @@ impl Scheduler {
             }
             _ => {
                 self.journals.lock().await.remove(&worker_id);
+                self.decided_workers.lock().await.remove(&worker_id);
             }
         }
     }
@@ -3271,16 +3302,7 @@ impl Scheduler {
                 }),
         }
         .unwrap_or_else(|| "a provider request".into());
-        let action: String = action.chars().take(200).collect();
-        let text = match decision {
-            ApprovalDecision::Grant => format!(
-                "operator granted provider request `{action}` after its worker ended; the grant does not carry over, so request it again only if still needed"
-            ),
-            ApprovalDecision::Deny => format!(
-                "operator denied provider request `{action}`; do not request it again"
-            ),
-        };
-        redact(&text).into_owned()
+        crate::recovery::provider_decision_line(&action, decision == ApprovalDecision::Deny)
     }
 
     /// Wake an idle worker when a durable message arrives in its inbox.
@@ -3665,7 +3687,7 @@ impl Scheduler {
                 claimed = true;
             }
         }
-        claimed
+        claimed || self.decided_workers.lock().await.contains(&worker)
     }
 
     /// Drop the provider approvals of a finished run (no decision will
@@ -4392,14 +4414,8 @@ impl Scheduler {
     fn continue_after_gone(self: &Arc<Self>, worker: Worker, task: Task, decided: String) {
         let sched = Arc::clone(self);
         tokio::spawn(async move {
-            let note = || async {
-                let mut note = sched.handoff_note_for(worker.id).await.unwrap_or_default();
-                if !note.is_empty() {
-                    note.push('\n');
-                }
-                note.push_str(&format!("Operator decision (daemon): {decided}."));
-                Some(note)
-            };
+            sched.pause_at("continue-gone").await;
+            let note = || sched.decision_note_for(worker.id, &decided);
             let outcome = match worker.role_kind {
                 RoleKind::Coordinator => match sched.store.get_run(task.run_id).await {
                     Ok(run) if !run.state.is_terminal() => {
@@ -4432,6 +4448,7 @@ impl Scheduler {
             };
             // The note is built (or not needed): the kept journal goes.
             sched.journals.lock().await.remove(&worker.id);
+            sched.decided_workers.lock().await.remove(&worker.id);
             if let Err(e) = outcome {
                 let _ = sched
                     .events
@@ -5059,6 +5076,19 @@ impl Scheduler {
 
     /// The handoff note for a worker leaving its route: its own recent
     /// events plus undelivered messages, redacted, capped, marked untrusted.
+    /// [`Scheduler::handoff_note_for`] that also carries the operator's
+    /// provider-approval decision.
+    async fn decision_note_for(&self, worker: WorkerId, decided: &str) -> Option<String> {
+        let journal = self
+            .journals
+            .lock()
+            .await
+            .remove(&worker)
+            .unwrap_or_default();
+        let undelivered = self.undelivered_messages(worker).await;
+        crate::recovery::build_decision_note(&journal, &undelivered, decided)
+    }
+
     pub(crate) async fn handoff_note_for(&self, worker: WorkerId) -> Option<String> {
         let journal = self
             .journals

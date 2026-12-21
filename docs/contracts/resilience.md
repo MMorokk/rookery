@@ -401,13 +401,18 @@ non-finite is treated as unknown.
   - any other task goes through the fenced transaction like a checkpoint
     stop: generation bumped, process verified gone, workspace captured
     with the note.
-  The decision (granted or denied, with the redacted request summary) is
-  the incident evidence and the note's last line, so a continuation does
-  not ask again for what was denied.
+  The decision (granted or denied, with the request summary clipped,
+  redacted and quoted with escapes) is the incident evidence and the last
+  line inside the note's untrusted block (wrapped even with no journal,
+  within the note cap), so a continuation does not ask again for what was
+  denied, and model text never sits outside the block.
 - The pending decision entry is removed only once the decision's outcome
   is settled. A worker that ends before that marks the entry, and its exit
-  handling stands aside (no requeue, journal kept); exactly one of the two
-  handles the task. A finished run drops its pending entries and their
+  handling stands aside (no requeue, journal kept). The exit claims once:
+  a claimed exit only marks the worker ended. When the decision takes the
+  task over it leaves a tombstone, so an exit (or error) arriving after it
+  also stands aside and keeps the journal until the handover has built its
+  note. Exactly one of the two handles the task. A finished run drops its pending entries and their
   kept journals.
 - A bounded retry (`RetryThenFallback`) never requeues a lead's or plan
   reviewer's task (a writer would take it): the lead is handed over, and

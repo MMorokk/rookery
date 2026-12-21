@@ -5803,6 +5803,108 @@ mod lead_and_reviewer {
         no_writer_on(&state, run, review_task).await;
         let _ = state.scheduler.stop_run(run, StopMode::StopWorkers).await;
     }
+
+    /// A plan reviewer that asked for a provider approval and ended: its
+    /// review task waits for the decision, the plan stays Reviewing.
+    async fn reviewer_gone_awaiting_decision(h: &Harness) -> (RunId, PlanId, Worker, TaskId) {
+        let broker = WorkerBroker::new(h.state.clone());
+        let (run, plan) = start_planning(h, PlanReviewMode::On).await;
+        let lead = wait_live(h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(h, lead.id).await;
+        broker
+            .submit_plan(
+                &scope(&lead, Some(plan)),
+                SubmitPlanRequest {
+                    content: content(&["one"]),
+                    based_on: RevisionNumber(0),
+                },
+            )
+            .await
+            .unwrap();
+        let reviewer = live_of(&h.state, run, RoleKind::PlanReviewer, &[]).await;
+        let review_task = reviewer.task_id.unwrap();
+        h.wait_task(review_task, |t| {
+            t.state == TaskState::Waiting(WaitReason::Approval)
+        })
+        .await;
+        wait_for(Duration::from_secs(20), || async {
+            h.state
+                .store
+                .get_worker(reviewer.id)
+                .await
+                .is_ok_and(|w| w.state.is_terminal())
+        })
+        .await;
+        settle().await;
+        assert_eq!(
+            h.state.store.get_plan(plan).await.unwrap().state,
+            PlanState::Reviewing
+        );
+        (run, plan, reviewer, review_task)
+    }
+
+    #[tokio::test]
+    async fn rf8b_reviewer_decision_on_a_rebuilt_review_dispatches_a_reviewer() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "ok"),
+            codex("b", 5, "fail-once:approve-exit"),
+        ]))
+        .await;
+        let (run, plan, reviewer, review_task) = reviewer_gone_awaiting_decision(&h).await;
+        let (worker_id, request_id) = pending_provider_approval(&h.state, run).await;
+        // The review is no longer that reviewer's (as a restart rebuilds it):
+        // interrupted, the plan back to ReviewPending, nobody reviewing.
+        {
+            let mut reg = h.state.plans.lock().await;
+            let debate = reg.debates.get_mut(&plan).unwrap();
+            debate
+                .interrupt_review(reviewer.id, h.state.clock.now())
+                .unwrap();
+            let mut stored = h.state.store.get_plan(plan).await.unwrap();
+            let expected = stored.state;
+            stored.state = debate.plan().state;
+            stored.review_rounds = debate.plan().review_rounds;
+            h.state.store.update_plan(&stored, expected).await.unwrap();
+        }
+        h.state
+            .scheduler
+            .resolve_provider_approval(
+                worker_id,
+                request_id,
+                rookery_core::api::operator::ApprovalDecision::Grant,
+                None,
+            )
+            .await;
+        let again = live_of(&h.state, run, RoleKind::PlanReviewer, &[reviewer.id]).await;
+        assert_ne!(again.task_id, Some(review_task));
+        h.wait_task(review_task, |t| t.state == TaskState::Canceled)
+            .await;
+        no_writer_on(&h.state, run, review_task).await;
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf8b_resume_dispatches_a_reviewer_for_a_review_whose_reviewer_ended() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "ok"),
+            codex("b", 5, "fail-once:approve-exit"),
+            // The replacement never reuses the ended reviewer's route.
+            codex("c", 5, "ok"),
+        ]))
+        .await;
+        let (run, _plan, reviewer, review_task) = reviewer_gone_awaiting_decision(&h).await;
+        h.state
+            .scheduler
+            .stop_run(run, StopMode::Checkpoint)
+            .await
+            .unwrap();
+        h.state.scheduler.resume_run(run).await.unwrap();
+        // No decision yet: the resume alone gives the review a reviewer.
+        let again = live_of(&h.state, run, RoleKind::PlanReviewer, &[reviewer.id]).await;
+        assert_ne!(again.task_id, Some(review_task));
+        no_writer_on(&h.state, run, review_task).await;
+        h.stop(run).await;
+    }
 }
 
 // ---- Task 8b: no writer is stranded by a retry and a plan re-gate (R29) -------
@@ -6284,6 +6386,87 @@ mod rf8b_regate {
         );
         let prompt = received(&h, "b");
         assert!(prompt.contains("operator denied"), "{prompt}");
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf8b_decision_settled_between_exit_claims_continues_once() {
+        // The worker fails on the operator's answer: its error handling
+        // claims the pending entry (first claim point), the decision settles
+        // and takes the task over, and only then does the exit arrive (second
+        // claim point). The decision alone continues the task, with the
+        // worker's journal.
+        let h = Harness::start(Setup::new(
+            vec![codex("b", 1, "approve-answer-exit")],
+            enabled(),
+        ))
+        .await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        h.wait_task(ids[0], |t| {
+            t.state == TaskState::Waiting(WaitReason::Approval)
+        })
+        .await;
+        let (worker_id, request_id) = pending_request(&h, run).await;
+        let old = h.workers_on(run, "b").await;
+        h.set_mode("b", "ok");
+        let (decided_in, decided_go) = h.state.scheduler.arm_pause("provider-decided").await;
+        let (exit_in, exit_go) = h.state.scheduler.arm_pause("exit-received").await;
+        let (cont_in, cont_go) = h.state.scheduler.arm_pause("continue-gone").await;
+        let sched = h.state.scheduler.clone();
+        let deciding = tokio::spawn(async move {
+            sched
+                .resolve_provider_approval(
+                    worker_id,
+                    request_id,
+                    rookery_core::api::operator::ApprovalDecision::Grant,
+                    None,
+                )
+                .await
+        });
+        let step = Duration::from_secs(20);
+        tokio::time::timeout(step, decided_in.notified())
+            .await
+            .expect("the decision answers the worker");
+        tokio::time::timeout(step, exit_in.notified())
+            .await
+            .expect("the exit arrives after the error was handled");
+        decided_go.notify_one();
+        // The decision settles between the two claims and hands over.
+        tokio::time::timeout(step, cont_in.notified())
+            .await
+            .expect("the decision takes the task over");
+        tokio::time::timeout(step, deciding)
+            .await
+            .expect("the decision returns")
+            .unwrap();
+        // The exit is handled before the handover builds its note.
+        exit_go.notify_one();
+        wait_for(Duration::from_secs(20), || async {
+            h.state
+                .store
+                .get_worker(worker_id)
+                .await
+                .is_ok_and(|w| w.state.is_terminal())
+        })
+        .await;
+        settle().await;
+        cont_go.notify_one();
+
+        let done = h
+            .wait_task(ids[0], |t| t.state == TaskState::Complete)
+            .await;
+        settle().await;
+        let workers = h.workers_on(run, "b").await;
+        assert_eq!(workers.len(), 2, "exactly one continuation: {workers:#?}");
+        assert!(workers.iter().any(|w| w.id == old[0].id));
+        assert_eq!(done.generation, 1, "exactly one fenced handover");
+        let rec = h.recovery(ids[0]).await.expect("the decision's handover");
+        assert_eq!(rec.state, RecoveryState::Done);
+        let note = rec.handoff_note.unwrap_or_default();
+        assert!(
+            note.contains("PROGRESS-MARKER"),
+            "the journal was kept: {note}"
+        );
         h.stop(run).await;
     }
 }
