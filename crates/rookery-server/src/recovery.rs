@@ -837,6 +837,12 @@ impl Driver {
         let retries = counters.retries.get(&rec.task).copied().unwrap_or(0);
         let rate_limited = rec.incident.class == FailureClass::RateLimited;
         let from_available = s.route_available(&rec.from_route).await;
+        // An operator cap on the original route is no short throttle to back
+        // off from: fail over instead (spec 7.8; final review 3).
+        let from_capped = match s.route_profile(&rec.from_route).await {
+            Some(profile) => s.cap_block(&profile).await.is_some(),
+            None => false,
+        };
 
         let (role_name, _) = match self.role_for(rec, &policy) {
             Ok(role) => role,
@@ -881,7 +887,7 @@ impl Driver {
                     proposal.decision,
                 )
             })
-        } else if rate_limited && retries < res.max_transient_retries {
+        } else if rate_limited && retries < res.max_transient_retries && !from_capped {
             // Back off on the same route rather than switching for a short
             // throttle.
             None

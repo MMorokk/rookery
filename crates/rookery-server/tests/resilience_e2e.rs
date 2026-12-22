@@ -10730,6 +10730,12 @@ mod c1_checkpoint_gate {
         .await
     }
 
+    pub(super) async fn quarantined_with_routes(
+        routes: Vec<RouteSpec>,
+    ) -> (Harness, RunId, TaskId, Worker) {
+        quarantined_in(Setup::new(routes, None)).await
+    }
+
     async fn quarantined_in(setup: Setup) -> (Harness, RunId, TaskId, Worker) {
         let h = Harness::start(setup).await;
         let (run, ids) = h.run_tasks(&["implement the change"], false).await;
@@ -11243,5 +11249,108 @@ mod i1_launch_retry {
         assert_eq!(h.task(ids[0]).await.state, TaskState::Failed);
         assert!(!has_message(&h, run, "retry").await);
         assert!(has_message(&h, run, "failed to launch worker").await);
+    }
+}
+
+// ---- final review 3: operator caps hold on every launch path (spec 7.8) ------
+
+mod cap_enforcement {
+    use super::c1_checkpoint_gate::quarantined_with_routes;
+    use super::operator_surfaces::op;
+    use super::*;
+    use axum::http::StatusCode;
+
+    fn unenforceable() -> Option<UsageCap> {
+        Some(UsageCap {
+            max_fraction: 0.5,
+            allow_unknown_usage: false,
+        })
+    }
+
+    async fn workers_on(h: &Harness, run: RunId, route: &str) -> usize {
+        h.state
+            .store
+            .list_workers(run)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|w| w.route == Some(route_id(route)))
+            .count()
+    }
+
+    async fn set_cap(h: &Harness, route: &str, cap: Option<UsageCap>) {
+        h.state
+            .config
+            .write()
+            .await
+            .machine
+            .bindings
+            .get_mut(&profile_name(route))
+            .unwrap()
+            .usage_cap = cap;
+    }
+
+    /// The reviewer's probe: an account whose cap cannot be enforced is not
+    /// used automatically, also when resilience reroutes the blocked
+    /// dispatch (it used to relaunch on the capped account's same-route
+    /// tier).
+    #[tokio::test]
+    async fn unenforceable_cap_sends_work_to_the_uncapped_route() {
+        let mut a = claude("a", "acct-a", 1, "ok");
+        a.cap = unenforceable();
+        let h = Harness::start(Setup::new(vec![a, codex("b", 5, "ok")], enabled())).await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        h.wait_run(run, RunState::Completed).await;
+        assert_eq!(h.task(ids[0]).await.route, Some(route_id("b")));
+        assert_eq!(
+            workers_on(&h, run, "a").await,
+            0,
+            "never the capped account"
+        );
+    }
+
+    /// A recovery whose original route became capped (a config reload)
+    /// while it backed off a rate limit never relaunches there: it fails
+    /// over.
+    #[tokio::test]
+    async fn recovery_never_relaunches_on_a_capped_original_route() {
+        let h = Harness::start(Setup::new(
+            vec![claude("a", "acct-a", 1, "ratelimit:1"), codex("b", 5, "ok")],
+            enabled(),
+        ))
+        .await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        h.wait_recovery(ids[0], |_| true).await;
+        set_cap(&h, "a", unenforceable()).await;
+        h.set_mode("a", "ok");
+        h.wait_run(run, RunState::Completed).await;
+        assert_eq!(h.task(ids[0]).await.route, Some(route_id("b")));
+        assert_eq!(workers_on(&h, run, "a").await, 1, "only the first turn");
+    }
+
+    /// `--continue-in-place` onto a route whose account is capped (usage
+    /// unknown) is refused with the reason; nothing launches there.
+    #[tokio::test]
+    async fn continue_in_place_onto_a_capped_route_is_refused() {
+        let (h, run, task, _old) = quarantined_with_routes(vec![
+            claude("a", "acct-a", 1, "progress-hold"),
+            codex("b", 5, "ok"),
+        ])
+        .await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        set_cap(&h, "a", unenforceable()).await;
+        let before = workers_on(&h, run, "a").await;
+        let (status, body) = op(
+            &h.state,
+            "POST",
+            &format!("/v1/runs/{run}/tasks/{task}/recovery/resume"),
+            Some(json!({"continue_in_place": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.to_string().contains("cap"), "{body}");
+        settle().await;
+        assert_eq!(workers_on(&h, run, "a").await, before);
+        assert!(h.recovery(task).await.unwrap().in_place.is_none());
     }
 }

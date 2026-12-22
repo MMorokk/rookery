@@ -165,6 +165,18 @@ impl Driver {
                 "task {task_id} continues in place on its original worktree: resume with `--continue-in-place` (add `--extend-minutes` if the deadline passed) or `--discard-work`"
             )));
         }
+        // Continue-in-place may only use the original route: never one its
+        // operator cap forbids (spec 7.8; final review 3).
+        if work == ResumeWork::ContinueInPlace {
+            if let Some(profile) = s.route_profile(&rec.from_route).await {
+                if let Some(reason) = s.cap_block(&profile).await {
+                    return Err(ServerError::conflict(format!(
+                        "task {task_id} cannot continue in place on route {}: {reason}; raise or lift the cap (or allow unknown usage), or use `--discard-work`",
+                        rec.from_route
+                    )));
+                }
+            }
+        }
         let run = match extend_minutes.filter(|m| *m > 0) {
             Some(minutes) => {
                 let run = s

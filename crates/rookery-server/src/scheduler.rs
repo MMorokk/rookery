@@ -2150,6 +2150,14 @@ impl Scheduler {
             })?;
             (binding, runtime_cfg, local_endpoint, executable)
         };
+        // Last guard: no launch path starts a turn on an account its operator
+        // cap forbids (spec 7.8; final review 3).
+        if let Some(reason) = self.cap_block(&entry.profile).await {
+            return Err(ServerError::conflict(format!(
+                "route {} not launched: {reason}",
+                entry.id
+            )));
+        }
 
         let repo_path = policy.limits.repository.clone().ok_or_else(|| {
             ServerError::invalid_config(format!(
@@ -5499,6 +5507,18 @@ impl Scheduler {
     }
 
     /// The account-scoped quota bucket a route draws on.
+    /// The profile a route runs under.
+    pub(crate) async fn route_profile(
+        &self,
+        route: &RouteId,
+    ) -> Option<rookery_core::ids::ProfileName> {
+        let cfg = self.config.read().await;
+        cfg.machine
+            .model_routes
+            .get(route)
+            .map(|rc| rc.profile.clone())
+    }
+
     pub(crate) async fn route_bucket(&self, route: &RouteId) -> Option<QuotaBucket> {
         let cfg = self.config.read().await;
         let profile = &cfg.machine.model_routes.get(route)?.profile;
@@ -5511,9 +5531,43 @@ impl Scheduler {
         })
     }
 
-    /// Whether a route's bucket admits new turns now.
+    /// Why the operator cap of `profile` forbids a new turn now (spec 7.8),
+    /// or `None`: usage at or over the cap (also after a config reload lowered
+    /// it), or usage unknown without `allow_unknown_usage`. The one check
+    /// every launch path applies (dispatch through [`Self::route_block`],
+    /// recovery and reviewers through [`Self::route_available`], the launch
+    /// itself as a last guard).
+    pub(crate) async fn cap_block(
+        &self,
+        profile: &rookery_core::ids::ProfileName,
+    ) -> Option<String> {
+        let cap = {
+            let cfg = self.config.read().await;
+            cfg.machine.bindings.get(profile)?.usage_cap?
+        };
+        let used = self
+            .health
+            .usage()
+            .get(profile)
+            .and_then(|u| u.used_fraction)
+            .filter(|f| (0.0..=1.0).contains(f));
+        match used {
+            Some(used) if used >= cap.max_fraction => Some(format!(
+                "operator cap reached on profile {profile}: used {used:.3} of {:.3}",
+                cap.max_fraction
+            )),
+            Some(_) => None,
+            None if cap.allow_unknown_usage => None,
+            None => Some(format!(
+                "usage unknown, operator cap on profile {profile} cannot be enforced"
+            )),
+        }
+    }
+
+    /// Whether a route admits new turns now: no cooldown on its bucket and
+    /// its operator cap ([`Self::cap_block`]) allows one.
     pub(crate) async fn route_available(&self, route: &RouteId) -> bool {
-        let (provider, account, model) = {
+        let (provider, account, model, profile) = {
             let cfg = self.config.read().await;
             let Some(rc) = cfg.machine.model_routes.get(route) else {
                 return false;
@@ -5525,11 +5579,17 @@ impl Scheduler {
                 .model_id
                 .clone()
                 .or_else(|| rc.model_ref.as_ref().map(|m| m.to_string()));
-            (binding.provider, binding.account_ref.clone(), model)
+            (
+                binding.provider,
+                binding.account_ref.clone(),
+                model,
+                rc.profile.clone(),
+            )
         };
         self.health
             .blocking(provider, account.as_ref(), model.as_deref())
             .is_none()
+            && self.cap_block(&profile).await.is_none()
     }
 
     /// Usage fraction at which new turns stop and running work is handed over
