@@ -4415,9 +4415,13 @@ mod lead_and_reviewer {
         let h = restart(h, run).await;
         h.state.scheduler.resume_run(run).await.unwrap();
         // Exactly one handover from the acknowledged lead whose process is
-        // gone. The acknowledged record is never replayed: either it closed
-        // (Done at generation 1, the new lead on a fresh task) or the
-        // handover superseded it on the same task at generation 2.
+        // gone. The acknowledged record is never replayed. Two orders of the
+        // restart's lead paths are legitimate (both observed):
+        // - the resumed gen-1 record closes first (Done at generation 1) and
+        //   the handover takes a fresh lead task;
+        // - the handover begins first and supersedes the record on the same
+        //   task at generation 2, where it waits in Restoring for the new
+        //   lead's acknowledgement and then closes.
         let next = live_lead(&h.state, run, &all).await;
         settle().await;
         assert_eq!(generation(&h.state, run).await, 2);
@@ -4425,10 +4429,27 @@ mod lead_and_reviewer {
         expected.push(next.id);
         assert_eq!(coordinators(&h.state, run).await, expected);
         let rec = h.state.store.get_recovery(t).await.unwrap().unwrap();
-        assert!(
-            (rec.generation == 1 && rec.state == RecoveryState::Done) || rec.generation == 2,
-            "{rec:?}"
-        );
+        if next.task_id == Some(t) {
+            assert!(
+                rec.generation == 2 && rec.state == RecoveryState::Restoring,
+                "{rec:?}"
+            );
+            ack(&h.state, &next, plan, 2).await;
+        } else {
+            assert!(
+                rec.generation == 1 && rec.state == RecoveryState::Done,
+                "{rec:?}"
+            );
+        }
+        wait_for(Duration::from_secs(20), || async {
+            h.state
+                .store
+                .get_recovery(t)
+                .await
+                .is_ok_and(|r| r.is_some_and(|r| r.state == RecoveryState::Done))
+        })
+        .await;
+        assert_eq!(coordinators(&h.state, run).await, expected);
         h.stop(run).await;
     }
 
@@ -6613,7 +6634,7 @@ mod lead_and_reviewer {
         .await;
         let lead_s = lead.id.to_string();
         wait_for(Duration::from_secs(20), || async {
-            generation(&h.state, run).await >= 1
+            generation(&h.state, run).await == 1
         })
         .await;
         settle().await;
@@ -6772,6 +6793,113 @@ mod lead_and_reviewer {
             .iter()
             .filter(|w| w.id != first.id)
             .all(|w| route_name(w) != "b"));
+        h.stop(run).await;
+    }
+
+    // ---- Task 11 fix round 4: an interrupted (not failed) reviewer keeps
+    // its route. ---------------------------------------------------------------
+
+    /// Two premium routes: the author on a, its only independent reviewer
+    /// live on b.
+    async fn live_review_on_b() -> (Harness, RunId, TaskId, Worker) {
+        let premium = |mut r: RouteSpec| {
+            r.tier = QualityTier::Premium;
+            r
+        };
+        let h = Harness::start(lead_setup(vec![
+            premium(claude("a", "acct-a", 1, "slow-ok:1")),
+            premium(codex("b", 2, "hold")),
+        ]))
+        .await;
+        let (run, task) = run_risky(&h, "reviewed change", RiskLevel::High).await;
+        let author = wait_live(&h, run, RoleKind::Developer, &[]).await;
+        assert_eq!(route_name(&author), "a");
+        submit_change(&h, &author, task).await;
+        let first = wait_live(&h, run, RoleKind::Reviewer, &[]).await;
+        assert_eq!(route_name(&first), "b");
+        wait_idle(&h, author.id).await;
+        (h, run, task, first)
+    }
+
+    async fn assert_review_relaunched_on_b(h: &Harness, run: RunId, task: TaskId, first: &Worker) {
+        let old = h.state.store.get_worker(first.id).await.unwrap();
+        assert!(old.state.is_terminal(), "{old:?}");
+        let next = wait_live(h, run, RoleKind::Reviewer, &[first.id]).await;
+        assert_eq!(next.task_id, Some(task));
+        assert_eq!(route_name(&next), "b");
+        let msgs = h.messages(run).await;
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| m.contains("no independent qualified reviewer")
+                    || m.contains("no independent review dispatched")),
+            "{msgs:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_interrupted_by_a_checkpoint_stop_relaunches_on_its_route() {
+        let (h, run, task, first) = live_review_on_b().await;
+        h.state
+            .scheduler
+            .stop_run(run, StopMode::Checkpoint)
+            .await
+            .unwrap();
+        settle().await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        assert_review_relaunched_on_b(&h, run, task, &first).await;
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_interrupted_by_a_restart_relaunches_on_its_route() {
+        let (h, run, task, first) = live_review_on_b().await;
+        let h = restart(h, run).await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        assert_review_relaunched_on_b(&h, run, task, &first).await;
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_failing_while_paused_stays_excluded_after_a_stop_and_resume() {
+        // The failed reviewer's route stays excluded, also when a later
+        // checkpoint stop marks other workers merely exited.
+        let premium = |mut r: RouteSpec| {
+            r.tier = QualityTier::Premium;
+            r
+        };
+        let h = Harness::start(lead_setup(vec![
+            premium(claude("a", "acct-a", 1, "slow-ok:1")),
+            premium(codex("b", 2, "crash-after:3")),
+            premium(with_model(claude("c", "acct-c", 6, "hold"), "model-2")),
+        ]))
+        .await;
+        let (run, task) = run_risky(&h, "reviewed change", RiskLevel::High).await;
+        let author = wait_live(&h, run, RoleKind::Developer, &[]).await;
+        submit_change(&h, &author, task).await;
+        let first = wait_live(&h, run, RoleKind::Reviewer, &[]).await;
+        assert_eq!(route_name(&first), "b");
+        wait_idle(&h, author.id).await;
+        h.state.scheduler.pause_run(run).await.unwrap();
+        wait_for(Duration::from_secs(20), || async {
+            h.state
+                .store
+                .get_worker(first.id)
+                .await
+                .is_ok_and(|w| w.state.is_terminal())
+        })
+        .await;
+        settle().await;
+        h.state
+            .scheduler
+            .stop_run(run, StopMode::Checkpoint)
+            .await
+            .unwrap();
+        settle().await;
+        h.set_mode("b", "hold");
+        h.state.scheduler.resume_run(run).await.unwrap();
+        let next = wait_live(&h, run, RoleKind::Reviewer, &[first.id]).await;
+        assert_eq!(route_name(&next), "c");
         h.stop(run).await;
     }
 

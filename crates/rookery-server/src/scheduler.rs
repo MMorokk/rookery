@@ -4316,6 +4316,10 @@ impl Scheduler {
             .await;
             self.mark_worker_terminal(wid, WorkerState::Exited, now)
                 .await;
+            // A reviewer the stop interrupted holds its review gate no
+            // longer: the resume sweep requests the review again (on the
+            // same route; it did not fail).
+            self.unclaim_review_gate(live.task_id, wid).await;
         }
         self.auth.revoke_run(run_id).await;
 
@@ -7432,9 +7436,11 @@ impl Scheduler {
             if reviewed {
                 continue;
             }
-            // Reviewers of this commit that ended without a review are not
-            // picked again (derived from durable workers, so it survives a
-            // restart that lost the deferred set).
+            // Reviewers of this commit that failed are not picked again
+            // (derived from durable workers, so it survives a restart that
+            // lost the deferred set). Only `Failed` counts: a reviewer a
+            // checkpoint stop or a restart merely interrupted ends `Exited`
+            // and keeps its route.
             let exclude: BTreeSet<RouteId> = self
                 .store
                 .list_workers(run_id)
@@ -7444,7 +7450,7 @@ impl Scheduler {
                 .filter(|w| {
                     w.role_kind == RoleKind::Reviewer
                         && w.task_id == Some(t.id)
-                        && w.state.is_terminal()
+                        && w.state == WorkerState::Failed
                         && w.created_at >= submitted_at
                 })
                 .filter_map(|w| w.route)

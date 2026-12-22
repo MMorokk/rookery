@@ -640,9 +640,10 @@ unknown kind is never passed by a review),
   diagnostic. A replacement review deferred because the run is not running
   is reported as waiting for the run to resume (`OperatorPause`), not for
   capacity; the resume sweep never narrows a deferred review's excluded
-  routes and excludes the routes of reviewers that ended without a review of
-  the submitted commit (derived from durable workers, so it survives a
-  restart). Calls
+  routes and excludes the routes of reviewers of the submitted commit that
+  failed (`Failed`; derived from durable workers, so it survives a restart).
+  A reviewer a checkpoint stop or a restart merely interrupted ends `Exited`,
+  releases its review gate and is relaunched on its own route. Calls
   buffered after a trip are not handled again. With no live lead, a blocker
   becomes an operator-visible diagnostic. The adapters relay `ToolCall.summary = "args sha256:<hex>"`: SHA-256
   over the redacted canonical JSON of the arguments (Claude Code and Qwen
