@@ -688,3 +688,16 @@ fn synthetic_task(now: rookery_core::timestamp::Timestamp) -> Task {
         criteria: Vec::new(),
     }
 }
+
+/// The API response for an operator recovery action.
+pub(crate) fn operator_response(
+    outcome: crate::recovery::OperatorOutcome,
+) -> RecoveryActionResponse {
+    match outcome {
+        crate::recovery::OperatorOutcome::Done(o) => action_response(o),
+        crate::recovery::OperatorOutcome::Started(message) => RecoveryActionResponse {
+            outcome: RecoveryActionOutcome::Started,
+            message,
+        },
+    }
+}

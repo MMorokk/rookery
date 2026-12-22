@@ -62,18 +62,38 @@ impl Driver {
         &self,
         task_id: TaskId,
         extend_minutes: Option<u32>,
-    ) -> Result<RecoveryOutcome, ServerError> {
+    ) -> Result<OperatorOutcome, ServerError> {
         let s = &self.sched;
         let task = s.store.get_task(task_id).await?;
-        let Some(rec) = s.store.get_recovery(task_id).await? else {
+        let open = s
+            .store
+            .get_recovery(task_id)
+            .await?
+            .filter(|r| r.generation == task.generation && !r.state.is_terminal());
+        let Some(rec) = open else {
+            // A closed merge gate (`Waiting { Review }`) has no recovery
+            // record: its exit is a reviewer replacement.
+            if task.state == TaskState::PendingReview {
+                return self
+                    .resume_review_wait(&task)
+                    .await
+                    .map(OperatorOutcome::Done);
+            }
             return Err(ServerError::conflict(format!(
-                "task {task_id} has no recovery to resume"
+                "task {task_id} has no open recovery to resume"
             )));
         };
-        if rec.generation != task.generation || rec.state.is_terminal() {
-            return Err(ServerError::conflict(format!(
-                "task {task_id} has no open recovery (its last one is finished)"
-            )));
+        if matches!(
+            rec.state,
+            RecoveryState::Waiting {
+                reason: RecoveryWait::Review,
+                ..
+            }
+        ) {
+            return self
+                .resume_review_wait(&task)
+                .await
+                .map(OperatorOutcome::Done);
         }
         let capacity = matches!(
             rec.state,
@@ -128,7 +148,7 @@ impl Driver {
             )));
         }
         if capacity {
-            return self.resume(task_id).await;
+            return self.resume(task_id).await.map(OperatorOutcome::Done);
         }
         if rec.role_kind == Some(RoleKind::Coordinator) {
             // A lead's handover is fenced on the coordinator generation.
@@ -139,7 +159,7 @@ impl Driver {
                 ),
             )
             .await;
-            return self.replace_lead(&run).await;
+            return Ok(self.spawn_lead_replacement(run));
         }
         self.role_for(&rec, &policy).map_err(|e| {
             ServerError::conflict(format!(
@@ -177,7 +197,9 @@ impl Driver {
         )
         .await;
         // Not observed: the bucket's health is left as it is.
-        self.begin(&task, next, false).await
+        self.begin(&task, next, false)
+            .await
+            .map(OperatorOutcome::Done)
     }
 
     /// No worker that ran `task` (any generation) may still be live: a
@@ -298,5 +320,159 @@ impl Driver {
                 },
             )
             .await;
+    }
+}
+
+/// Operator-requested lead and reviewer replacement (Task 12, carry 2).
+/// Fenced exactly like the automatic paths: the coordinator generation
+/// compare-and-set, the review gate epoch and the independent-reviewer
+/// exclusions.
+impl Driver {
+    /// `rookery recovery replace-lead RUN --generation G`: replaces the lead
+    /// only while the coordinator generation is still `expected` (the one
+    /// the operator saw); a stale one is a `Conflict`.
+    pub async fn operator_replace_lead(
+        &self,
+        run_id: rookery_core::ids::RunId,
+        expected: u64,
+    ) -> Result<OperatorOutcome, ServerError> {
+        let mut run = self.sched.store.get_run(run_id).await?;
+        if run.coordinator_generation != expected {
+            return Err(ServerError::conflict(format!(
+                "stale coordinator generation {expected}: the current generation is {}",
+                run.coordinator_generation
+            )));
+        }
+        // The store compare-and-set inside the replacement guards a race
+        // between this read and the bump.
+        run.coordinator_generation = expected;
+        if run.state.is_terminal() {
+            return Err(ServerError::conflict("the run is finished"));
+        }
+        Ok(self.spawn_lead_replacement(run))
+    }
+
+    /// `rookery recovery replace-reviewer RUN TASK [--commit SHA]`: replaces
+    /// the code reviewer of `task_id` at the submitted commit (`commit`,
+    /// when given, must be it). The review gate is claimed at a new epoch,
+    /// so a concurrent replacement or the old reviewer can no longer
+    /// submit; the old reviewer's route, every reviewer of this submission
+    /// that failed and a deferred replacement's exclusions are never used,
+    /// and the authors stay excluded (independent reviewer).
+    pub async fn operator_replace_code_reviewer(
+        &self,
+        task_id: TaskId,
+        commit: Option<rookery_core::ids::CommitSha>,
+    ) -> Result<RecoveryOutcome, ServerError> {
+        let s = &self.sched;
+        let task = s.store.get_task(task_id).await?;
+        if task.state != TaskState::PendingReview {
+            return Err(ServerError::conflict(format!(
+                "task {task_id} is not awaiting review ({:?})",
+                task.state
+            )));
+        }
+        let run = s.store.get_run(task.run_id).await?;
+        if run.state.is_terminal() {
+            return Err(ServerError::conflict("the run is finished"));
+        }
+        let Some((submitted, at)) = s.submitted_commit(task.run_id, task_id).await else {
+            return Err(ServerError::conflict(format!(
+                "task {task_id} has no submitted commit to review"
+            )));
+        };
+        if let Some(c) = commit.filter(|c| *c != submitted) {
+            return Err(ServerError::conflict(format!(
+                "commit {c} is not the submitted commit {submitted}; the review stays on it"
+            )));
+        }
+        let exclude = s
+            .review_exclusions(task.run_id, task_id, &submitted, at)
+            .await;
+        let Some(claim) = self.claim_code_review(&task, &submitted, None).await else {
+            return Err(ServerError::conflict(format!(
+                "another replacement of task {task_id}'s reviewer is in progress"
+            )));
+        };
+        self.emit_run(
+            task.run_id,
+            &format!(
+                "operator replaces the code reviewer of task {task_id} at commit {submitted} (review gate epoch {})",
+                claim.epoch
+            ),
+        )
+        .await;
+        self.replace_claimed_code_reviewer(task, submitted, claim, None, exclude)
+            .await
+    }
+}
+
+impl Driver {
+    /// The operator exit from a closed merge gate: a reviewer replacement
+    /// while no reviewer runs and the submitted commit is not reviewed yet.
+    async fn resume_review_wait(&self, task: &Task) -> Result<RecoveryOutcome, ServerError> {
+        let s = &self.sched;
+        if s.has_live_reviewer(task.run_id, task.id).await {
+            return Err(ServerError::conflict(format!(
+                "a reviewer of task {} is running; nothing to resume",
+                task.id
+            )));
+        }
+        if let Some((commit, _)) = s.submitted_commit(task.run_id, task.id).await {
+            let reviews = s.store.list_code_reviews(task.id).await?;
+            if reviews.iter().any(|r| r.commit == commit) {
+                return Err(ServerError::conflict(format!(
+                    "commit {commit} of task {} is already reviewed; for unmet criteria use `rookery criteria waive`, `criteria recheck` or `task resume`",
+                    task.id
+                )));
+            }
+        }
+        self.operator_replace_code_reviewer(task.id, None).await
+    }
+}
+
+/// What an operator recovery action did.
+#[derive(Debug)]
+pub enum OperatorOutcome {
+    /// Finished with this outcome.
+    Done(RecoveryOutcome),
+    /// Started in the background (a lead handover waits for the new lead's
+    /// acknowledgement); the message says how to follow it.
+    Started(String),
+}
+
+impl Driver {
+    /// Run a lead replacement for `run` (at the coordinator generation it
+    /// carries) in the background: the handover waits for the new lead's
+    /// acknowledgement, longer than an API call should block. A replacement
+    /// that loses the generation compare-and-set reports it as a diagnostic.
+    fn spawn_lead_replacement(&self, run: rookery_core::domain::run::Run) -> OperatorOutcome {
+        let sched = std::sync::Arc::clone(&self.sched);
+        let run_id = run.id;
+        let generation = run.coordinator_generation;
+        tokio::spawn(async move {
+            let driver = sched.recovery_driver();
+            match driver.replace_lead(&run).await {
+                Ok(outcome) => {
+                    driver
+                        .emit_run(
+                            run_id,
+                            &format!("operator lead replacement finished: {outcome:?}"),
+                        )
+                        .await
+                }
+                Err(e) => {
+                    driver
+                        .emit_run(
+                            run_id,
+                            &format!("operator lead replacement refused: {}", e.message),
+                        )
+                        .await
+                }
+            }
+        });
+        OperatorOutcome::Started(format!(
+            "lead replacement of run {run_id} started from coordinator generation {generation}; follow it with `rookery recovery status {run_id}`"
+        ))
     }
 }

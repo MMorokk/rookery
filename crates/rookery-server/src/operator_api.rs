@@ -144,6 +144,12 @@ pub fn router(state: DaemonState) -> Router {
         .route(paths::RUN_RECOVERY, get(run_recovery))
         .route(paths::RUN_TASK_RECOVERY_RESUME, post(resume_recovery))
         .route(paths::RECOVERY_SIMULATE, post(simulate_recovery))
+        .route(paths::RUN_LEAD_REPLACE, post(replace_lead))
+        .route(paths::RUN_TASK_REVIEWER_REPLACE, post(replace_reviewer))
+        .route(paths::PLAN_REVIEWER_REPLACE, post(replace_plan_reviewer))
+        .route(paths::TASK_CRITERION_WAIVE, post(waive_criterion))
+        .route(paths::TASK_CRITERIA_RECHECK, post(recheck_criteria))
+        .route(paths::TASK_RESUME, post(resume_task))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             operator_auth_middleware,
@@ -1813,7 +1819,7 @@ async fn resume_recovery(
         .recovery_driver()
         .operator_resume(task_id, req.extend_minutes)
         .await?;
-    Ok(Json(crate::operator_ops::action_response(outcome)))
+    Ok(Json(crate::operator_ops::operator_response(outcome)))
 }
 
 async fn simulate_recovery(
@@ -1821,6 +1827,96 @@ async fn simulate_recovery(
     ApiJson(req): ApiJson<SimulateRecoveryRequest>,
 ) -> Result<Json<SimulateRecoveryResponse>, ServerError> {
     Ok(Json(crate::operator_ops::simulate(&state, &req).await?))
+}
+
+/// Operator lead replacement (carry 2): fenced on the coordinator
+/// generation the operator saw.
+async fn replace_lead(
+    State(state): State<DaemonState>,
+    ApiPath(run_id): ApiPath<RunId>,
+    ApiJson(req): ApiJson<rookery_core::api::operator::ReplaceLeadRequest>,
+) -> Result<Json<RecoveryActionResponse>, ServerError> {
+    let outcome = state
+        .scheduler
+        .recovery_driver()
+        .operator_replace_lead(run_id, req.expected_generation)
+        .await?;
+    Ok(Json(crate::operator_ops::operator_response(outcome)))
+}
+
+/// Operator code-reviewer replacement (carry 2): review gate epoch and the
+/// independent-reviewer exclusions, like the automatic path.
+async fn replace_reviewer(
+    State(state): State<DaemonState>,
+    ApiPath((run_id, task_id)): ApiPath<(RunId, TaskId)>,
+    ApiJson(req): ApiJson<rookery_core::api::operator::ReplaceReviewerRequest>,
+) -> Result<Json<RecoveryActionResponse>, ServerError> {
+    run_task(&state, run_id, task_id).await?;
+    let outcome = state
+        .scheduler
+        .recovery_driver()
+        .operator_replace_code_reviewer(task_id, req.commit)
+        .await?;
+    Ok(Json(crate::operator_ops::action_response(outcome)))
+}
+
+/// Operator plan-reviewer replacement (carry 2): only at the current
+/// revision.
+async fn replace_plan_reviewer(
+    State(state): State<DaemonState>,
+    ApiPath(plan_id): ApiPath<rookery_core::ids::PlanId>,
+    ApiJson(req): ApiJson<rookery_core::api::operator::ReplacePlanReviewerRequest>,
+) -> Result<Json<RecoveryActionResponse>, ServerError> {
+    let outcome = state
+        .scheduler
+        .recovery_driver()
+        .replace_reviewer(
+            crate::recovery::ReviewTarget::Plan(plan_id),
+            crate::recovery::ReviewVersion::Revision(req.revision),
+        )
+        .await?;
+    Ok(Json(crate::operator_ops::action_response(outcome)))
+}
+
+/// Operator waiver of one acceptance criterion (ruling R36): recorded with
+/// its reason, shown as "waived by operator", never "passed".
+async fn waive_criterion(
+    State(state): State<DaemonState>,
+    ApiPath((task_id, criterion)): ApiPath<(TaskId, rookery_core::ids::CriterionId)>,
+    ApiJson(req): ApiJson<rookery_core::api::operator::WaiveCriterionRequest>,
+) -> Result<Json<rookery_core::api::operator::TaskActionResponse>, ServerError> {
+    let (task, message) = state
+        .scheduler
+        .operator_waive_criterion(task_id, &criterion, &req.reason)
+        .await?;
+    Ok(Json(rookery_core::api::operator::TaskActionResponse {
+        task,
+        message,
+    }))
+}
+
+/// Operator recheck of a task's criteria ledger (ruling R36).
+async fn recheck_criteria(
+    State(state): State<DaemonState>,
+    ApiPath(task_id): ApiPath<TaskId>,
+) -> Result<Json<rookery_core::api::operator::TaskActionResponse>, ServerError> {
+    let (task, message) = state.scheduler.operator_recheck(task_id).await?;
+    Ok(Json(rookery_core::api::operator::TaskActionResponse {
+        task,
+        message,
+    }))
+}
+
+/// Operator resume of a parked task (ruling R36).
+async fn resume_task(
+    State(state): State<DaemonState>,
+    ApiPath(task_id): ApiPath<TaskId>,
+) -> Result<Json<rookery_core::api::operator::TaskActionResponse>, ServerError> {
+    let (task, message) = state.scheduler.operator_task_resume(task_id).await?;
+    Ok(Json(rookery_core::api::operator::TaskActionResponse {
+        task,
+        message,
+    }))
 }
 
 async fn run_decisions(

@@ -42,7 +42,7 @@ use crate::error::ServerError;
 use crate::scheduler::{LaunchRecovery, LeadGate, PlannerDispatch, ReviewGate, Scheduler};
 
 mod operator;
-pub use operator::{is_parked, MAX_DEADLINE_EXTENSION_MINUTES};
+pub use operator::{is_parked, OperatorOutcome, MAX_DEADLINE_EXTENSION_MINUTES};
 
 /// Result of one pass of the recovery driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2800,7 +2800,7 @@ impl Driver {
         let Some(claim) = self.claim_code_review(&task, &commit, expected).await else {
             return Ok(RecoveryOutcome::Superseded);
         };
-        self.replace_claimed_code_reviewer(task, commit, claim, incident)
+        self.replace_claimed_code_reviewer(task, commit, claim, incident, BTreeSet::new())
             .await
     }
 
@@ -2860,10 +2860,11 @@ impl Driver {
         commit: rookery_core::ids::CommitSha,
         claim: ReviewClaim,
         incident: Option<IncidentReport>,
+        extra_exclude: BTreeSet<RouteId>,
     ) -> Result<RecoveryOutcome, ServerError> {
         let ReviewClaim { old, epoch, guard } = claim;
         let outcome = self
-            .replace_code_reviewer_at(&task, commit, old, epoch, incident)
+            .replace_code_reviewer_at(&task, commit, old, epoch, incident, extra_exclude)
             .await;
         guard.release().await;
         outcome
@@ -2880,7 +2881,7 @@ impl Driver {
         Box<dyn std::future::Future<Output = Result<RecoveryOutcome, ServerError>> + Send>,
     > {
         Box::pin(async move {
-            self.replace_claimed_code_reviewer(task, commit, claim, None)
+            self.replace_claimed_code_reviewer(task, commit, claim, None, BTreeSet::new())
                 .await
         })
     }
@@ -2911,10 +2912,11 @@ impl Driver {
         old: Option<WorkerId>,
         epoch: u64,
         incident: Option<IncidentReport>,
+        extra_exclude: BTreeSet<RouteId>,
     ) -> Result<RecoveryOutcome, ServerError> {
         let s = &self.sched;
         let task_id = task.id;
-        let mut exclude = BTreeSet::new();
+        let mut exclude = extra_exclude;
         let mut from = None;
         if let Some(old) = old {
             let worker = s.store.get_worker(old).await?;

@@ -1097,6 +1097,9 @@ pub enum RecoveryActionOutcome {
     Abandoned,
     /// Another handler owns it; nothing was done.
     Superseded,
+    /// Started in the background (a lead handover waits for the new
+    /// lead's acknowledgement); follow it with `recovery status`.
+    Started,
 }
 
 /// Response of an operator recovery action.

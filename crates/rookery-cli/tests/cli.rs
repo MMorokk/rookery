@@ -58,6 +58,48 @@ fn parses_every_command_in_spec_6_4() {
 
     let invocations: Vec<Vec<&str>> = vec![
         vec!["rookery", "init"],
+        vec!["rookery", "routes", "health", "--json"],
+        vec!["rookery", "pools", "show"],
+        vec!["rookery", "recovery", "status", &run_id],
+        vec![
+            "rookery",
+            "recovery",
+            "resume",
+            &run_id,
+            &task_id,
+            "--extend-minutes",
+            "30",
+        ],
+        vec![
+            "rookery",
+            "recovery",
+            "simulate",
+            "--fixture",
+            "quality-baseline",
+        ],
+        vec![
+            "rookery",
+            "recovery",
+            "replace-lead",
+            &run_id,
+            "--generation",
+            "2",
+        ],
+        vec!["rookery", "recovery", "replace-reviewer", &run_id, &task_id],
+        vec![
+            "rookery",
+            "recovery",
+            "replace-plan-reviewer",
+            &plan_id,
+            "--revision",
+            "2",
+        ],
+        vec!["rookery", "usage", &run_id, "--by", "phase"],
+        vec![
+            "rookery", "criteria", "waive", &task_id, "ac-1", "--reason", "checked",
+        ],
+        vec!["rookery", "criteria", "recheck", &task_id],
+        vec!["rookery", "task", "resume", &task_id],
         vec!["rookery", "doctor", "--json"],
         vec!["rookery", "deps", "plan"],
         vec!["rookery", "deps", "install"],
@@ -482,7 +524,7 @@ mod operator_surfaces {
 
     pub(super) struct Daemon {
         dir: TempDir,
-        state: DaemonState,
+        pub(super) state: DaemonState,
         marker: PathBuf,
     }
 
@@ -918,5 +960,126 @@ mod dry_run_preflight {
             out.contains("profile=claude-b cap=50.0% used=unknown headroom=unknown"),
             "{out}"
         );
+    }
+}
+
+mod operator_actions {
+    use super::operator_surfaces::{run_cli, start_daemon};
+    use rookery_core::domain::criteria::Criterion;
+    use rookery_core::domain::plan::PlanReviewMode;
+    use rookery_core::domain::provider::{ComplexityBand, RiskLevel};
+    use rookery_core::domain::run::{Run, RunMode, RunState};
+    use rookery_core::domain::task::{Task, TaskState};
+    use rookery_core::error::ExitCode;
+    use rookery_core::ids::{CriterionId, ProjectId, RunId, TaskId, TeamName};
+    use rookery_core::traits::store::{RunStore, TaskStore};
+    use std::collections::BTreeSet;
+
+    /// Carries 2 and 3 through the CLI: waivers show as "waived by
+    /// operator", stale fences are refused with the daemon's reason.
+    #[tokio::test]
+    async fn cli_operator_actions_waive_and_fence() {
+        let d = start_daemon().await;
+        let now = d.state.clock.now();
+        let run = RunId::new();
+        d.state
+            .store
+            .insert_run(&Run {
+                id: run,
+                project: ProjectId::new("demo").unwrap(),
+                team: TeamName::new("solo").unwrap(),
+                mode: RunMode::Standard,
+                goal: Some("g".into()),
+                plan_id: None,
+                plan_review: PlanReviewMode::Off,
+                scope: None,
+                base_commit: None,
+                state: RunState::Paused,
+                created_at: now,
+                updated_at: now,
+                coordinator_generation: 3,
+                lead_ack: None,
+                execute_on_approval: false,
+                deadline_extension_minutes: 0,
+            })
+            .await
+            .unwrap();
+        let task = Task {
+            id: TaskId::new(),
+            run_id: run,
+            plan_task: None,
+            title: "t".into(),
+            description: "t".into(),
+            acceptance: vec!["tests pass".into()],
+            complexity: ComplexityBand::Simple,
+            risk: RiskLevel::Low,
+            family: None,
+            required_capabilities: BTreeSet::new(),
+            depends_on: Vec::new(),
+            state: TaskState::Queued,
+            assigned_worker: None,
+            route: None,
+            attempts: 0,
+            escalations: 0,
+            created_at: now,
+            updated_at: now,
+            generation: 0,
+            criteria: vec![
+                Criterion::pending(CriterionId::new("ac-1").unwrap(), "tests pass"),
+                Criterion::check(CriterionId::new("check-1").unwrap(), "make test"),
+            ],
+        };
+        d.state
+            .store
+            .insert_tasks(std::slice::from_ref(&task))
+            .await
+            .unwrap();
+        let (run_s, task_s) = (run.to_string(), task.id.to_string());
+        let sd = d.state_dir();
+
+        let (code, out, err) = run_cli(
+            &sd,
+            &[
+                "criteria",
+                "waive",
+                &task_s,
+                "check-1",
+                "--reason",
+                "verified by hand",
+            ],
+        )
+        .await;
+        assert_eq!(code, ExitCode::Success, "{err}");
+        assert!(
+            out.contains("[check-1] (waived by operator) make test"),
+            "{out}"
+        );
+        assert!(out.contains("[ac-1] (pending) tests pass"), "{out}");
+        assert!(!out.contains("(passed)"), "{out}");
+        let (code, out, _) = run_cli(&sd, &["criteria", "recheck", &task_s]).await;
+        assert_eq!(code, ExitCode::Success);
+        assert!(out.contains("not met: ac-1 (pending)"), "{out}");
+
+        // A stale coordinator generation is refused.
+        let (code, _, err) = run_cli(
+            &sd,
+            &["recovery", "replace-lead", &run_s, "--generation", "2"],
+        )
+        .await;
+        assert_ne!(code, ExitCode::Success);
+        assert!(err.contains("stale coordinator generation 2"), "{err}");
+        // A reviewer replacement needs a task awaiting review.
+        let (code, _, err) = run_cli(&sd, &["recovery", "replace-reviewer", &run_s, &task_s]).await;
+        assert_ne!(code, ExitCode::Success);
+        assert!(err.contains("not awaiting review"), "{err}");
+        // A queued task is not resumed by the operator.
+        let (code, _, err) = run_cli(&sd, &["task", "resume", &task_s]).await;
+        assert_ne!(code, ExitCode::Success);
+        assert!(
+            err.contains("only a task waiting for clarification"),
+            "{err}"
+        );
+        let t = d.state.store.get_task(task.id).await.unwrap();
+        assert_eq!(t.state, TaskState::Queued);
     }
 }
