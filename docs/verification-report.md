@@ -123,12 +123,12 @@ The Step 0 findings and the attended checklist that would move a harness to `Ver
 | EC-08 | efficiency_e2e `quality_baseline_record`, `verified_optimizations_pass_the_gate_against_the_baseline`. Simulated decision counts, one trial, release gate `provisional`. | partial | Metered repeated live trials. See the quality baseline below. |
 | EC-09 | e2e `ec09_corrected_requirement_survives_lead_replacement` | passed | Live lead and compaction. |
 | EC-10 | No automated test. | not covered | All of it. |
-| EC-11 | efficiency_e2e `ec11_truncated_log_success_banner_does_not_pass` | passed | Live verification logs. |
-| EC-12 | efficiency_e2e `ec12_reviews_not_deduplicated` | passed | A live reviewer finding a seeded defect. |
+| EC-11 | efficiency_e2e `ec11_truncated_log_success_banner_does_not_pass`. Scripted harness (`efficiency/quality.rs`): proves the release gate rejects such a candidate, not what the daemon does. Covers the truncated log with a success banner only; the required-test-skipped half has no test. | passed (simulation), partial | Live verification logs; the skipped-test case. |
+| EC-12 | efficiency_e2e `ec12_reviews_not_deduplicated`. Scripted harness (`efficiency/quality.rs`): proves the release gate rejects such a candidate, not what the daemon does. | passed (simulation) | A live reviewer finding a seeded defect; daemon review deduplication. |
 | EC-13 | core `ec13_optional_work_deferred_when_reserve_needed`, `ec13_reserve_is_subtracted_once_and_a_shortfall_is_reported` | passed | Live failover reserve. |
 | EC-14 | No automated test (visual assertion belongs to the computer-use plan). | not covered | All of it. |
-| EC-15 | efficiency_e2e `ec15_critical_regression_blocks_optimization` | passed | Metered live trials. |
-| EC-16 | efficiency_e2e `ec16_explicit_retest_and_flaky_rerun_both_run` | passed | Live flaky suite. |
+| EC-15 | efficiency_e2e `ec15_critical_regression_blocks_optimization`. Scripted harness (`efficiency/quality.rs`): proves the release gate rejects such a candidate, not what the daemon does. | passed (simulation) | Metered live trials. |
+| EC-16 | efficiency_e2e `ec16_explicit_retest_and_flaky_rerun_both_run`. Scripted harness (`efficiency/quality.rs`): proves the release gate rejects such a candidate, not what the daemon does. | passed (simulation) | Live flaky suite. |
 
 `rf10_long_run_restart_restore` waits on records only (recovery state, task state, run state) and
 drives time with the fake clock. It fails if the restore step is removed (the run never completes,
