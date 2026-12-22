@@ -2578,15 +2578,42 @@ impl Scheduler {
         running_worker.process = Some(proc_record_id);
         running_worker.session_id = session.control.session_id();
         running_worker.updated_at = self.clock.now();
-        self.store
+        let mut committed = self
+            .store
             .update_worker(&running_worker, WorkerState::Starting)
-            .await?;
-
-        if review_of.is_none() {
+            .await;
+        if committed.is_ok() && review_of.is_none() {
             task.assigned_worker = Some(worker_id);
             task.state = TaskState::Running;
             task.updated_at = self.clock.now();
-            self.store.update_task(&task, TaskState::Assigned).await?;
+            committed = self.store.update_task(&task, TaskState::Assigned).await;
+        }
+        if let Err(error) = committed {
+            // The task moved on meanwhile (a newer generation fenced it, final
+            // review 4): the process just started must not keep running
+            // untracked next to whatever replaced it.
+            let _ = session
+                .control
+                .shutdown(ShutdownMode::Graceful {
+                    timeout: Duration::from_secs(2),
+                })
+                .await;
+            let _ = self
+                .runtime
+                .terminate_tree(runtime_process_id, Duration::from_secs(1))
+                .await;
+            let _ = self.store.mark_process_exited(proc_record_id).await;
+            self.revoke_worker_access(worker_id).await;
+            if let Some(h) = broker_task {
+                h.abort();
+            }
+            if let Ok(mut failed) = self.store.get_worker(worker_id).await {
+                let expected = failed.state;
+                failed.state = WorkerState::Failed;
+                failed.updated_at = self.clock.now();
+                let _ = self.store.update_worker(&failed, expected).await;
+            }
+            return Err(ServerError::from(error));
         }
 
         let _ = self

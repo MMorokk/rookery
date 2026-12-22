@@ -227,6 +227,40 @@ impl Driver {
             .await;
             return Ok(self.spawn_lead_replacement(run));
         }
+        // Serialize with the wake driver (final review 4, risk 5): it drives
+        // this record under the key `(task, generation)`. Holding the key
+        // from the checks to `begin` and re-reading the record under it means
+        // a concurrent capacity wake either already moved the record (409) or
+        // cannot start until the new generation is fenced in.
+        let key = (task_id, rec.generation);
+        if !s.recovering.lock().await.insert(key) {
+            return Err(ServerError::conflict(format!(
+                "the recovery of task {task_id} is being re-evaluated right now; retry"
+            )));
+        }
+        let result = self.reenter_held(rec, task, policy, work).await;
+        s.recovering.lock().await.remove(&key);
+        result
+    }
+
+    /// The re-entry of [`Driver::operator_resume`], under the record's
+    /// `recovering` key.
+    async fn reenter_held(
+        &self,
+        rec: RecoveryRecord,
+        task: Task,
+        policy: rookery_core::config::EffectivePolicy,
+        work: ResumeWork,
+    ) -> Result<OperatorOutcome, ServerError> {
+        let s = &self.sched;
+        let task_id = task.id;
+        let current = s.store.get_recovery(task_id).await?;
+        let task = s.store.get_task(task_id).await?;
+        if current.as_ref() != Some(&rec) || task.generation != rec.generation {
+            return Err(ServerError::conflict(format!(
+                "the recovery of task {task_id} changed while the resume was checked; look again and retry"
+            )));
+        }
         self.role_for(&rec, &policy).map_err(|e| {
             ServerError::conflict(format!(
                 "the task's role is no longer authorized: {}",
