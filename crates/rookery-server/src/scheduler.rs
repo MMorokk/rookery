@@ -340,6 +340,10 @@ pub struct Scheduler {
     deferred_plan_reviews: Mutex<BTreeSet<RunId>>,
 }
 
+/// Breaker trips in one turn after which a lead's turn is cancelled and the
+/// lead handed over (ruling R38).
+const LEAD_TRIPS_PER_TURN: u32 = 3;
+
 /// A code review deferred by the efficiency ceiling or a run that is not
 /// running. A replacement keeps its excluded routes and gate epoch, so the
 /// replaced reviewer's route stays excluded when it starts.
@@ -2661,6 +2665,8 @@ impl Scheduler {
                 }
                 AdapterEvent::TurnCompleted { outcome, usage } => {
                     let now = self.clock.now();
+                    // Breaker trips count per turn (R38).
+                    self.with_governor(run_id, |g| g.end_turn(worker_id)).await;
                     turns += 1;
                     let mut handoff_due = false;
                     if let Some(u) = usage {
@@ -6490,6 +6496,20 @@ impl Scheduler {
         task_id: TaskId,
         author_id: WorkerId,
     ) -> Result<Option<CommitSha>, ServerError> {
+        Ok(self
+            .latest_submission(run_id, task_id, author_id)
+            .await?
+            .map(|(c, _)| c))
+    }
+
+    /// The author's latest submitted commit of `task_id` with when it was
+    /// submitted.
+    async fn latest_submission(
+        &self,
+        run_id: RunId,
+        task_id: TaskId,
+        author_id: WorkerId,
+    ) -> Result<Option<(CommitSha, Timestamp)>, ServerError> {
         let mut after = 0;
         let mut latest = None;
         loop {
@@ -6506,7 +6526,7 @@ impl Scheduler {
                     } = &event.kind
                     {
                         if *submitted_task == task_id {
-                            latest = Some(commit.clone());
+                            latest = Some((commit.clone(), event.at));
                         }
                     }
                 }
@@ -6552,27 +6572,7 @@ impl Scheduler {
         let _guard = self.dispatch_lock.lock().await;
         let task = self.store.get_task(task_id).await?;
         let run = self.store.get_run(task.run_id).await?;
-        if task.state == TaskState::PendingReview
-            && run.state != RunState::Running
-            && !run.state.is_terminal()
-        {
-            // Paused, interrupted or planning: kept, never dropped, and no
-            // blocker; it starts once the run runs again.
-            self.deferred_reviews.lock().await.insert(
-                task_id,
-                DeferredReview {
-                    run: run.id,
-                    commit: commit.clone(),
-                    exclude: exclude.clone(),
-                    epoch,
-                },
-            );
-            return Ok(PlannerDispatch::Deferred(format!(
-                "run {} is not running; the review waits",
-                run.id
-            )));
-        }
-        if run.state != RunState::Running || task.state != TaskState::PendingReview {
+        if run.state.is_terminal() || task.state != TaskState::PendingReview {
             return Ok(PlannerDispatch::Blocked(format!(
                 "task {task_id} is not awaiting review in a running run"
             )));
@@ -6593,11 +6593,11 @@ impl Scheduler {
         if !self.review_gate_open(task_id, &commit, epoch).await {
             return Ok(PlannerDispatch::Skipped);
         }
-        // A required review is never dropped: at the efficiency ceiling it
-        // waits (the task stays pending review) until a turn ends (spec 8.1:
-        // schedule required reviews sequentially when capacity is low).
-        if !self.may_start_turn(run.id).await {
-            self.deferred_reviews.lock().await.insert(
+        if run.state != RunState::Running {
+            // Paused, interrupted or planning: a current review is kept,
+            // never dropped, and no blocker; it starts once the run runs
+            // again.
+            self.defer_review(
                 task_id,
                 DeferredReview {
                     run: run.id,
@@ -6605,7 +6605,27 @@ impl Scheduler {
                     exclude: exclude.clone(),
                     epoch,
                 },
-            );
+            )
+            .await;
+            return Ok(PlannerDispatch::Deferred(format!(
+                "run {} is not running; the review waits",
+                run.id
+            )));
+        }
+        // A required review is never dropped: at the efficiency ceiling it
+        // waits (the task stays pending review) until a turn ends (spec 8.1:
+        // schedule required reviews sequentially when capacity is low).
+        if !self.may_start_turn(run.id).await {
+            self.defer_review(
+                task_id,
+                DeferredReview {
+                    run: run.id,
+                    commit: commit.clone(),
+                    exclude: exclude.clone(),
+                    epoch,
+                },
+            )
+            .await;
             return Ok(PlannerDispatch::Deferred(
                 "efficiency ceiling of concurrent model turns reached; the review waits".into(),
             ));
@@ -7130,7 +7150,31 @@ impl Scheduler {
         let (run_id, worker_id, task_id) = (ctx.run_id, ctx.worker_id, ctx.task_id);
         match ctx.role_kind {
             RoleKind::Coordinator => {
-                self.with_governor(run_id, |g| g.forget(worker_id)).await;
+                let trips = self
+                    .with_governor(run_id, |g| {
+                        g.forget(worker_id);
+                        g.record_trip(worker_id)
+                    })
+                    .await;
+                if trips < LEAD_TRIPS_PER_TURN {
+                    let _ = self
+                        .events
+                        .emit(
+                            Some(run_id),
+                            Actor::Daemon,
+                            EventKind::Diagnostic {
+                                level: "warn".into(),
+                                message: format!(
+                                    "operator attention: lead {worker_id} repeated the same tool call without new evidence (trip {trips} of {LEAD_TRIPS_PER_TURN} this turn); it keeps coordinating and the breaker starts over"
+                                ),
+                            },
+                        )
+                        .await;
+                    return false;
+                }
+                // A lead looping through the trips (R38): its turn is
+                // cancelled and the lead handed over (bounded by the
+                // lead-replacement limits).
                 let _ = self
                     .events
                     .emit(
@@ -7139,12 +7183,24 @@ impl Scheduler {
                         EventKind::Diagnostic {
                             level: "warn".into(),
                             message: format!(
-                                "operator attention: lead {worker_id} repeated the same tool call without new evidence; it keeps coordinating and the breaker starts over"
+                                "operator attention: lead {worker_id} kept repeating the same tool call ({trips} breaker trips this turn); its turn is cancelled and the lead is handed over"
                             ),
                         },
                     )
                     .await;
-                false
+                let control = self
+                    .live_workers
+                    .lock()
+                    .await
+                    .get(&worker_id)
+                    .map(|l| Arc::clone(&l.control));
+                if let Some(c) = control {
+                    let _ = c.cancel_turn().await;
+                }
+                let _ = self
+                    .handle_worker_failure(ctx, FailureClass::Crashed, reason, None)
+                    .await;
+                true
             }
             RoleKind::Reviewer if ctx.review => {
                 let commit = self
@@ -7155,41 +7211,68 @@ impl Scheduler {
                     .filter(|g| g.worker == Some(worker_id))
                     .map(|g| g.commit.clone());
                 let driver = Driver::new(Arc::clone(self));
-                match commit {
-                    Some(commit) => {
+                let task = self.store.get_task(task_id).await.ok();
+                // The gate closes now, before anything is spawned: the
+                // looping reviewer can no longer submit a review.
+                let claim = match (&commit, &task) {
+                    (Some(c), Some(t)) => driver.claim_code_review(t, c, Some(worker_id)).await,
+                    _ => None,
+                };
+                match (claim, commit, task) {
+                    (Some(claim), Some(commit), Some(task)) => {
+                        tokio::spawn(async move {
+                            let _ = driver
+                                .replace_claimed_code_reviewer_boxed(task, commit, claim)
+                                .await;
+                        });
+                    }
+                    _ => driver.fence_reviewer(task_id, worker_id).await,
+                }
+                true
+            }
+            RoleKind::PlanReviewer => {
+                let plan = match self.store.get_run(run_id).await {
+                    Ok(run) => match run.plan_id {
+                        Some(p) => self.store.get_plan(p).await.map_err(|e| e.to_string()),
+                        None => Err("the run has no plan".to_owned()),
+                    },
+                    Err(e) => Err(e.to_string()),
+                };
+                match plan {
+                    Ok(plan) => {
+                        let driver = Driver::new(Arc::clone(self));
                         tokio::spawn(async move {
                             let _ = driver
                                 .replace_reviewer_boxed(
-                                    ReviewTarget::Change(task_id),
-                                    ReviewVersion::Commit(commit),
+                                    ReviewTarget::Plan(plan.id),
+                                    ReviewVersion::Revision(plan.current_revision),
                                     Some(worker_id),
                                     None,
                                 )
                                 .await;
                         });
                     }
-                    None => driver.fence_reviewer(task_id, worker_id).await,
-                }
-                true
-            }
-            RoleKind::PlanReviewer => {
-                let run = self.store.get_run(run_id).await.ok();
-                let plan = match run.and_then(|r| r.plan_id) {
-                    Some(p) => self.store.get_plan(p).await.ok(),
-                    None => None,
-                };
-                if let Some(plan) = plan {
-                    let driver = Driver::new(Arc::clone(self));
-                    tokio::spawn(async move {
-                        let _ = driver
-                            .replace_reviewer_boxed(
-                                ReviewTarget::Plan(plan.id),
-                                ReviewVersion::Revision(plan.current_revision),
-                                Some(worker_id),
-                                None,
+                    Err(e) => {
+                        // Never silently disabled: the looping reviewer is
+                        // stopped and the operator is told.
+                        Driver::new(Arc::clone(self))
+                            .fence_reviewer(task_id, worker_id)
+                            .await;
+                        let _ = self
+                            .events
+                            .emit(
+                                Some(run_id),
+                                Actor::Daemon,
+                                EventKind::Diagnostic {
+                                    level: "warn".into(),
+                                    message: redact(&format!(
+                                        "operator attention: plan reviewer {worker_id} repeated the same tool call without new evidence and was stopped; its plan could not be read for a replacement ({e})"
+                                    ))
+                                    .into_owned(),
+                                },
                             )
                             .await;
-                    });
+                    }
                 }
                 true
             }
@@ -7328,10 +7411,17 @@ impl Scheduler {
             if live_reviewer {
                 continue;
             }
+            // A deferred review (a replacement's, with its excluded routes
+            // and gate epoch) is started by `resume_deferred_reviews`.
+            if self.deferred_reviews.lock().await.contains_key(&t.id) {
+                continue;
+            }
             let Some(author) = t.assigned_worker else {
                 continue;
             };
-            let Ok(Some(commit)) = self.latest_submitted_commit(run_id, t.id, author).await else {
+            let Ok(Some((commit, submitted_at))) =
+                self.latest_submission(run_id, t.id, author).await
+            else {
                 continue;
             };
             let reviewed = self
@@ -7342,7 +7432,43 @@ impl Scheduler {
             if reviewed {
                 continue;
             }
-            self.request_review(t.id, commit).await;
+            // Reviewers of this commit that ended without a review are not
+            // picked again (derived from durable workers, so it survives a
+            // restart that lost the deferred set).
+            let exclude: BTreeSet<RouteId> = self
+                .store
+                .list_workers(run_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|w| {
+                    w.role_kind == RoleKind::Reviewer
+                        && w.task_id == Some(t.id)
+                        && w.state.is_terminal()
+                        && w.created_at >= submitted_at
+                })
+                .filter_map(|w| w.route)
+                .collect();
+            self.request_review_with(t.id, commit, &exclude, None).await;
+        }
+    }
+
+    /// Keep `review` in the deferred set. An entry for the same commit is
+    /// merged, never narrowed: its excluded routes stay excluded and its
+    /// gate epoch stays unless a new one is given.
+    async fn defer_review(&self, task: TaskId, review: DeferredReview) {
+        let mut set = self.deferred_reviews.lock().await;
+        match set.get_mut(&task) {
+            Some(d) if d.commit == review.commit => {
+                d.run = review.run;
+                d.exclude.extend(review.exclude);
+                if review.epoch.is_some() {
+                    d.epoch = review.epoch;
+                }
+            }
+            _ => {
+                set.insert(task, review);
+            }
         }
     }
 

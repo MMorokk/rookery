@@ -143,6 +143,9 @@ pub struct Governor {
     policy: Option<EfficiencyPolicy>,
     ceiling: u32,
     streaks: HashMap<WorkerId, Streak>,
+    /// Breaker trips per worker in its current turn; never cleared by
+    /// [`Governor::forget`], reset at turn end (ruling R38).
+    trips: HashMap<WorkerId, u32>,
 }
 
 /// Digest identifying a call by tool name and argument summary.
@@ -166,6 +169,7 @@ impl Governor {
             policy: policy.cloned(),
             ceiling,
             streaks: HashMap::new(),
+            trips: HashMap::new(),
         }
     }
 
@@ -256,12 +260,37 @@ impl Governor {
     pub fn forget(&mut self, worker: WorkerId) {
         self.streaks.remove(&worker);
     }
+
+    /// Count a breaker trip of `worker` in its current turn; returns the
+    /// count so far ([`Governor::forget`] does not reset it).
+    pub fn record_trip(&mut self, worker: WorkerId) -> u32 {
+        let n = self.trips.entry(worker).or_default();
+        *n = n.saturating_add(1);
+        *n
+    }
+
+    /// `worker`'s turn ended: its trip count starts over.
+    pub fn end_turn(&mut self, worker: WorkerId) {
+        self.trips.remove(&worker);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rookery_core::config::EfficiencyProfile;
+
+    #[test]
+    fn trips_survive_forget_and_reset_at_turn_end() {
+        let p = policy(EfficiencyProfile::Balanced, None);
+        let mut g = Governor::new(Some(&p), 4);
+        let w = WorkerId::new();
+        assert_eq!(g.record_trip(w), 1);
+        g.forget(w);
+        assert_eq!(g.record_trip(w), 2);
+        g.end_turn(w);
+        assert_eq!(g.record_trip(w), 1);
+    }
 
     #[test]
     fn only_the_daemon_sends_blockers() {

@@ -1718,6 +1718,14 @@ fn run_active_for(run: &Run, rec: &RecoveryRecord) -> bool {
 
 /// Holds a code-review replacement's epoch (`ReviewGate::replacing`) and
 /// releases it when the replacement ends, also when its future is dropped.
+/// A review gate claimed for a replacement (see
+/// [`Driver::claim_code_review`]).
+pub(crate) struct ReviewClaim {
+    old: Option<WorkerId>,
+    epoch: u64,
+    guard: ReplacementGuard,
+}
+
 struct ReplacementGuard {
     sched: Arc<Scheduler>,
     task: TaskId,
@@ -2744,16 +2752,15 @@ impl Driver {
                 })
             }
             PlannerDispatch::Deferred(reason) => {
+                let (waits, wait) = self.deferral(run_id).await;
                 self.emit_run(
                     run_id,
-                    &format!(
-                        "replacement plan reviewer for revision {revision} waits for capacity: {reason}"
-                    ),
+                    &format!("replacement plan reviewer for revision {revision} {waits}: {reason}"),
                 )
                 .await;
                 Ok(RecoveryOutcome::Waiting {
                     wake_at: None,
-                    reason: RecoveryWait::Capacity,
+                    reason: wait,
                 })
             }
             PlannerDispatch::Skipped => Ok(RecoveryOutcome::Superseded),
@@ -2786,9 +2793,25 @@ impl Driver {
                 submitted.map_or("(none)".to_owned(), |c| c.to_string())
             )));
         }
-        // Close the gate first (compare-and-set): the old reviewer can no
-        // longer submit, and a newer epoch supersedes any concurrent
-        // replacement, which then never launches.
+        let Some(claim) = self.claim_code_review(&task, &commit, expected).await else {
+            return Ok(RecoveryOutcome::Superseded);
+        };
+        self.replace_claimed_code_reviewer(task, commit, claim, incident)
+            .await
+    }
+
+    /// Close `task`'s review gate for a replacement (compare-and-set): the
+    /// old reviewer can no longer submit, and a newer epoch supersedes any
+    /// concurrent replacement, which then never launches. `None` when
+    /// another replacement holds the gate or `expected` no longer holds it.
+    pub(crate) async fn claim_code_review(
+        &self,
+        task: &Task,
+        commit: &rookery_core::ids::CommitSha,
+        expected: Option<WorkerId>,
+    ) -> Option<ReviewClaim> {
+        let s = &self.sched;
+        let task_id = task.id;
         let (old, epoch) = {
             let mut gates = s.review_gates.lock().await;
             let current = gates.get(&task_id).cloned();
@@ -2798,7 +2821,7 @@ impl Driver {
             if (expected.is_some() && old != expected)
                 || current.as_ref().is_some_and(|g| g.replacing)
             {
-                return Ok(RecoveryOutcome::Superseded);
+                return None;
             }
             let epoch = current.map_or(0, |g| g.epoch) + 1;
             gates.insert(
@@ -2812,18 +2835,68 @@ impl Driver {
             );
             (old, epoch)
         };
-        // Released however this future ends (done, cancelled or panicked).
-        let guard = ReplacementGuard {
-            sched: Arc::clone(s),
-            task: task_id,
+        Some(ReviewClaim {
+            old,
             epoch,
-            armed: true,
-        };
+            // Released however the replacement ends (done, cancelled or
+            // panicked).
+            guard: ReplacementGuard {
+                sched: Arc::clone(s),
+                task: task_id,
+                epoch,
+                armed: true,
+            },
+        })
+    }
+
+    /// Replace the reviewer of a gate this driver claimed.
+    async fn replace_claimed_code_reviewer(
+        &self,
+        task: Task,
+        commit: rookery_core::ids::CommitSha,
+        claim: ReviewClaim,
+        incident: Option<IncidentReport>,
+    ) -> Result<RecoveryOutcome, ServerError> {
+        let ReviewClaim { old, epoch, guard } = claim;
         let outcome = self
             .replace_code_reviewer_at(&task, commit, old, epoch, incident)
             .await;
         guard.release().await;
         outcome
+    }
+
+    /// [`Driver::replace_claimed_code_reviewer`] behind a boxed future, for
+    /// the scheduler (which claims the gate synchronously first).
+    pub(crate) fn replace_claimed_code_reviewer_boxed(
+        self,
+        task: Task,
+        commit: rookery_core::ids::CommitSha,
+        claim: ReviewClaim,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<RecoveryOutcome, ServerError>> + Send>,
+    > {
+        Box::pin(async move {
+            self.replace_claimed_code_reviewer(task, commit, claim, None)
+                .await
+        })
+    }
+
+    /// How a deferred replacement waits: for the run to resume when it is
+    /// not running, otherwise for capacity.
+    async fn deferral(&self, run_id: rookery_core::ids::RunId) -> (String, RecoveryWait) {
+        match self.sched.store.get_run(run_id).await.map(|r| r.state) {
+            Ok(RunState::Running | RunState::Planning) | Err(_) => {
+                ("waits for capacity".into(), RecoveryWait::Capacity)
+            }
+            Ok(RunState::Paused) => (
+                "waits while the run is paused; it starts after resume".into(),
+                RecoveryWait::OperatorPause,
+            ),
+            Ok(state) => (
+                format!("waits while the run is {state:?} (paused); it starts after resume"),
+                RecoveryWait::OperatorPause,
+            ),
+        }
     }
 
     /// [`Driver::replace_code_reviewer`] once it holds `epoch` of the gate.
@@ -2878,16 +2951,17 @@ impl Driver {
             // The efficiency ceiling, not a missing reviewer: a capacity wait
             // the daemon resumes once a turn frees (the review is deferred).
             PlannerDispatch::Deferred(reason) => {
+                let (waits, wait) = self.deferral(task.run_id).await;
                 self.emit_run(
                     task.run_id,
                     &format!(
-                        "replacement reviewer for task {task_id} at commit {commit} waits for capacity: {reason}"
+                        "replacement reviewer for task {task_id} at commit {commit} {waits}: {reason}"
                     ),
                 )
                 .await;
                 Ok(RecoveryOutcome::Waiting {
                     wake_at: None,
-                    reason: RecoveryWait::Capacity,
+                    reason: wait,
                 })
             }
             PlannerDispatch::Blocked(reason) => {

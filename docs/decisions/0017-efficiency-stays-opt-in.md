@@ -26,7 +26,9 @@ depends on it.
    default profile is applied. One exception (ruling R37): a submitted result
    of a `High` or `Critical` risk task always gets the daemon's independent
    review, with or without an efficiency policy. That rule adds verification,
-   so it needs no measured saving first.
+   so it needs no measured saving first. Ruling R38: a lead that keeps
+   tripping the repeated-call breaker (three trips in one turn) has its turn
+   cancelled and is handed over; the lead-replacement limits bound it.
 2. **The release gate needs live evidence.** `quality::compare` returns
    `Provisional` unless both reports have at least two trials and metered
    provider telemetry. A `Block` for a regression still wins over everything.

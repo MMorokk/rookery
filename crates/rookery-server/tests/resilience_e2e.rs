@@ -99,7 +99,8 @@ fn init_repo(dir: &Path) -> (PathBuf, CommitSha) {
 /// its own directory on every process start:
 /// `ok`, `hold`, `quota`, `quota-typed:<secs>`, `ratelimit:<secs>`,
 /// `refusal`, `ambiguous`, `usage:<fraction>`, `quota-if:<marker>`,
-/// `delay-quota` (1.5 s, then a quota error),
+/// `delay-quota` (1.5 s, then a quota error), `quota-after:<secs>` and
+/// `crash-after:<secs>` (the same after a given delay, or exit status 3),
 /// `usage-threshold:<fraction>` (slow turn, reports the fraction, no error),
 /// `progress-quota` (output, a secret-shaped canary, then a quota error),
 /// `hold-if:<marker>` (hold only turns carrying the marker),
@@ -207,6 +208,9 @@ for raw in sys.stdin:
     if m == "delay-crash":
         time.sleep(1.5)
         sys.exit(3)
+    if m.startswith("crash-after:"):
+        time.sleep(float(m.split(":")[1]))
+        sys.exit(3)
     if m in ("approve-exit", "approve-hold", "approve-answer-exit"):
         if h == "codex":
             out({{"method": "item/agentMessage/delta", "params": {{"delta": "PROGRESS-MARKER halfway"}}}})
@@ -215,12 +219,12 @@ for raw in sys.stdin:
             continue
         time.sleep(0.5)
         sys.exit(0)
-    if m.startswith("repeat-if:"):
+    if m.startswith("repeat-if:") or m.startswith("loop-if:"):
         # The same tool call with the same arguments, again and again,
-        # without progress; then a slow success.
+        # without progress (5 times, or 12 for a loop); then a slow success.
         if m.split(":", 1)[1] in raw:
             out({{"type": "system", "subtype": "init", "session_id": "fixture"}})
-            for i in range(5):
+            for i in range(12 if m.startswith("loop-if:") else 5):
                 out({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": f"call-{{i}}", "name": "Bash", "input": {{"command": "pytest -q", "timeout": 60}}}}]}}}})
                 out({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": f"call-{{i}}", "is_error": True}}]}}}})
                 time.sleep(0.2)
@@ -232,6 +236,9 @@ for raw in sys.stdin:
         m = "ok"
     if m == "delay-quota":
         time.sleep(1.5)
+        m = "quota"
+    if m.startswith("quota-after:"):
+        time.sleep(float(m.split(":")[1]))
         m = "quota"
     if m.startswith("usage-threshold:"):
         time.sleep(1.5)
@@ -4360,10 +4367,15 @@ mod lead_and_reviewer {
         let w1 = replace_halted_at_launch(&h.state, run).await;
         ack(&h.state, &w1, plan, 1).await;
         let all = coordinators(&h.state, run).await;
+        // The acknowledged lead's first turn has finished (its task is
+        // complete); only the halted record is left open. Without this wait
+        // the checkpoint stop raced that turn: see the next test for a lead
+        // whose task is still running at the restart.
+        let t = w1.task_id.unwrap();
+        h.wait_task(t, |t| t.state == TaskState::Complete).await;
 
         let h = restart(h, run).await;
         h.state.scheduler.resume_run(run).await.unwrap();
-        let t = w1.task_id.unwrap();
         wait_for(Duration::from_secs(20), || async {
             let rec = h.state.store.get_recovery(t).await;
             rec.is_ok_and(|r| r.is_some_and(|r| r.state == RecoveryState::Done))
@@ -4377,6 +4389,46 @@ mod lead_and_reviewer {
         let mut expected = all.clone();
         expected.push(next.id);
         assert_eq!(coordinators(&h.state, run).await, expected);
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn rf02_restart_after_the_ack_with_the_lead_mid_turn_hands_over_once() {
+        let h = Harness::start(lead_setup(vec![
+            claude("a", "acct-a", 1, "ok"),
+            codex("b", 5, "ok"),
+        ]))
+        .await;
+        let (run, plan) = start_planning(&h, PlanReviewMode::Off).await;
+        let w0 = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, w0.id).await;
+        // The replacement acknowledges but its first turn never ends before
+        // the daemon dies: its task is still running at the restart.
+        h.set_mode("a", "hold");
+        let w1 = replace_halted_at_launch(&h.state, run).await;
+        ack(&h.state, &w1, plan, 1).await;
+        let all = coordinators(&h.state, run).await;
+        let t = w1.task_id.unwrap();
+        assert_eq!(h.task(t).await.state, TaskState::Running);
+        h.set_mode("a", "ok");
+
+        let h = restart(h, run).await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        // Exactly one handover from the acknowledged lead whose process is
+        // gone. The acknowledged record is never replayed: either it closed
+        // (Done at generation 1, the new lead on a fresh task) or the
+        // handover superseded it on the same task at generation 2.
+        let next = live_lead(&h.state, run, &all).await;
+        settle().await;
+        assert_eq!(generation(&h.state, run).await, 2);
+        let mut expected = all.clone();
+        expected.push(next.id);
+        assert_eq!(coordinators(&h.state, run).await, expected);
+        let rec = h.state.store.get_recovery(t).await.unwrap().unwrap();
+        assert!(
+            (rec.generation == 1 && rec.state == RecoveryState::Done) || rec.generation == 2,
+            "{rec:?}"
+        );
         h.stop(run).await;
     }
 
@@ -6536,6 +6588,190 @@ mod lead_and_reviewer {
             .await
             .iter()
             .any(|m| m.contains("operator") && m.contains(&lead_s)));
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn a_lead_looping_through_three_trips_in_one_turn_is_handed_over() {
+        let mut setup = lead_setup(vec![
+            claude("a", "acct-a", 1, "loop-if:integer arithmetic"),
+            codex("b", 5, "ok"),
+        ]);
+        setup.efficiency = efficient(EfficiencyProfile::Balanced, None);
+        let h = Harness::start(setup).await;
+        let (run, _plan) = start_planning(&h, PlanReviewMode::Off).await;
+        let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        // 12 identical calls trip the breaker every third call; the third
+        // trip in the turn cancels it and the lead is handed over.
+        wait_for(Duration::from_secs(20), || async {
+            h.state
+                .store
+                .get_worker(lead.id)
+                .await
+                .is_ok_and(|w| w.state.is_terminal())
+        })
+        .await;
+        let lead_s = lead.id.to_string();
+        wait_for(Duration::from_secs(20), || async {
+            generation(&h.state, run).await >= 1
+        })
+        .await;
+        settle().await;
+        let attention = h
+            .messages(run)
+            .await
+            .iter()
+            .filter(|m| m.contains("operator attention") && m.contains(&lead_s))
+            .count();
+        assert_eq!(attention, 3, "bounded diagnostics");
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_failing_while_the_run_is_paused_is_never_replaced_on_its_route() {
+        let premium = |mut r: RouteSpec| {
+            r.tier = QualityTier::Premium;
+            r
+        };
+        let h = Harness::start(lead_setup(vec![
+            premium(claude("a", "acct-a", 1, "slow-ok:1")),
+            premium(codex("b", 2, "crash-after:3")),
+            premium(with_model(claude("c", "acct-c", 6, "hold"), "model-2")),
+        ]))
+        .await;
+        let (run, task) = run_risky(&h, "reviewed change", RiskLevel::High).await;
+        let author = wait_live(&h, run, RoleKind::Developer, &[]).await;
+        assert_eq!(route_name(&author), "a");
+        submit_change(&h, &author, task).await;
+        let first = wait_live(&h, run, RoleKind::Reviewer, &[]).await;
+        assert_eq!(route_name(&first), "b");
+        wait_idle(&h, author.id).await;
+        h.state.scheduler.pause_run(run).await.unwrap();
+        // The reviewer on b crashes while the run is paused (not
+        // replaceable: its gate closes and the review is requested again on
+        // resume).
+        wait_for(Duration::from_secs(20), || async {
+            h.state
+                .store
+                .get_worker(first.id)
+                .await
+                .is_ok_and(|w| w.state.is_terminal())
+        })
+        .await;
+        settle().await;
+        // Were b picked again it would now stay live.
+        h.set_mode("b", "hold");
+        h.state.scheduler.resume_run(run).await.unwrap();
+        let next = wait_live(&h, run, RoleKind::Reviewer, &[first.id]).await;
+        assert_eq!(route_name(&next), "c");
+        settle().await;
+        assert!(workers_of(&h, run, RoleKind::Reviewer)
+            .await
+            .iter()
+            .filter(|w| w.id != first.id)
+            .all(|w| route_name(w) != "b"));
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn a_replacement_deferred_by_a_pause_is_reported_as_paused_and_avoids_the_route() {
+        let premium = |mut r: RouteSpec| {
+            r.tier = QualityTier::Premium;
+            r
+        };
+        let h = Harness::start(lead_setup(vec![
+            premium(claude("a", "acct-a", 1, "slow-ok:1")),
+            premium(codex("b", 2, "quota-after:3")),
+            premium(with_model(claude("c", "acct-c", 6, "hold"), "model-2")),
+        ]))
+        .await;
+        let (run, task) = run_risky(&h, "reviewed change", RiskLevel::High).await;
+        let author = wait_live(&h, run, RoleKind::Developer, &[]).await;
+        assert_eq!(route_name(&author), "a");
+        submit_change(&h, &author, task).await;
+        let first = wait_live(&h, run, RoleKind::Reviewer, &[]).await;
+        assert_eq!(route_name(&first), "b");
+        wait_idle(&h, author.id).await;
+        h.state.scheduler.pause_run(run).await.unwrap();
+        // The reviewer on b hits its quota while the run is paused: its
+        // replacement is deferred with b excluded.
+        wait_for(Duration::from_secs(20), || async {
+            h.state
+                .store
+                .get_worker(first.id)
+                .await
+                .is_ok_and(|w| w.state.is_terminal())
+        })
+        .await;
+        settle().await;
+        // The deferral is reported as the pause it is, not a capacity wait.
+        let msgs = h.messages(run).await;
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("replacement reviewer") && m.contains("paused")),
+            "{msgs:#?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m.contains("waits for capacity")),
+            "{msgs:#?}"
+        );
+        // Were b picked again it would now stay live.
+        h.set_mode("b", "hold");
+        h.state.scheduler.resume_run(run).await.unwrap();
+        let next = wait_live(&h, run, RoleKind::Reviewer, &[first.id]).await;
+        assert_eq!(route_name(&next), "c");
+        settle().await;
+        assert!(workers_of(&h, run, RoleKind::Reviewer)
+            .await
+            .iter()
+            .filter(|w| w.id != first.id)
+            .all(|w| route_name(w) != "b"));
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_failed_before_a_restart_is_never_replaced_on_its_route() {
+        let premium = |mut r: RouteSpec| {
+            r.tier = QualityTier::Premium;
+            r
+        };
+        let h = Harness::start(lead_setup(vec![
+            premium(claude("a", "acct-a", 1, "slow-ok:1")),
+            premium(codex("b", 2, "crash-after:3")),
+            premium(with_model(claude("c", "acct-c", 6, "hold"), "model-2")),
+        ]))
+        .await;
+        let (run, task) = run_risky(&h, "reviewed change", RiskLevel::High).await;
+        let author = wait_live(&h, run, RoleKind::Developer, &[]).await;
+        assert_eq!(route_name(&author), "a");
+        submit_change(&h, &author, task).await;
+        let first = wait_live(&h, run, RoleKind::Reviewer, &[]).await;
+        assert_eq!(route_name(&first), "b");
+        wait_idle(&h, author.id).await;
+        h.state.scheduler.pause_run(run).await.unwrap();
+        // The reviewer on b fails while the run is paused.
+        wait_for(Duration::from_secs(20), || async {
+            h.state
+                .store
+                .get_worker(first.id)
+                .await
+                .is_ok_and(|w| w.state.is_terminal())
+        })
+        .await;
+        settle().await;
+        // The restart loses the in-memory deferred set; the failed
+        // reviewer's route is derived from the durable workers.
+        let h = restart(h, run).await;
+        h.set_mode("b", "hold");
+        h.state.scheduler.resume_run(run).await.unwrap();
+        let next = wait_live(&h, run, RoleKind::Reviewer, &[first.id]).await;
+        assert_eq!(route_name(&next), "c");
+        settle().await;
+        assert!(workers_of(&h, run, RoleKind::Reviewer)
+            .await
+            .iter()
+            .filter(|w| w.id != first.id)
+            .all(|w| route_name(w) != "b"));
         h.stop(run).await;
     }
 
