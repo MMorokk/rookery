@@ -306,6 +306,11 @@ impl Router<'_> {
                 return Ok(());
             }
             let not = |reason: &str| Err((RejectCode::NotAuthorized, reason.to_owned()));
+            if !req.policy.enabled {
+                // Pool-only rotation (ruling R21): tier 2 within the pool on
+                // the same model, never another model, account or provider.
+                return not("resilience off: only pool routes on the same model rotate");
+            }
             if prev_provider.is_none() && !e.is_local() {
                 // Without the previous binding AP-01 cannot be checked: fail closed.
                 return not("previous route unresolved, cloud failover blocked");

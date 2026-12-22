@@ -838,13 +838,17 @@ impl Driver {
             Ok(role) => role,
             Err(e) => return self.quarantine(rec, e.message).await.map(Some),
         };
+        // Holds are sized from the run's measured turns, like an ordinary
+        // dispatch (final review M1).
+        let hold = s.turn_estimate(rec.run).await;
         let snapshot = s.routing_snapshot(rec.run).await?;
         let cfg = s.config.read().await;
         let router = TaskRouter::new(&cfg.machine, &policy, &snapshot, now);
         let reqs = Requirements {
             local_only: policy.limits.data_policy == DataPolicy::LocalOnly,
-            input: 1024,
-            output: 512,
+            input: rookery_core::budget::DEFAULT_TURN_INPUT_TOKENS,
+            output: rookery_core::budget::DEFAULT_TURN_OUTPUT_TOKENS,
+            hold: Some(hold),
             // Continue-in-place reuses the original route's worktree and
             // runtime: only that route qualifies (it waits for it otherwise).
             candidates: rec

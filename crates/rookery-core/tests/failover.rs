@@ -809,3 +809,67 @@ fn spend_overrun_rejects_metered_pool_member_and_selects_subscription() {
     let d = f.expect(Some(OPUS_C), SwitchTier::PoolRoute);
     assert_eq!(code(&d, OPUS_B), Some(RejectCode::Budget));
 }
+
+/// Final review M2: pool-only rotation (resilience off, ruling R21) stays
+/// on pool routes of the same model. Another model of the same account,
+/// whose model-scoped bucket is healthy, is never a candidate.
+#[test]
+fn pool_only_rotation_never_switches_model() {
+    const SONNET_A: &str = "sonnet-a";
+    let mut f = fixture();
+    f.machine.model_routes.insert(
+        id(SONNET_A),
+        RouteConfig {
+            capabilities: [ModelCapability::Edit].into_iter().collect(),
+            context_limit: Some(8192),
+            ..route("claude-a", "claude-sonnet", QualityTier::Premium, 1)
+        },
+    );
+    let mut status = f.snapshot.status[&id::<RouteId>(OPUS_A)].clone();
+    status.binding = binding_digest(&f.machine, &id(SONNET_A)).unwrap();
+    f.snapshot.status.insert(id(SONNET_A), status);
+    f.policy.limits.allowed_routes.push(id(SONNET_A));
+    f.policy
+        .routing
+        .as_mut()
+        .unwrap()
+        .allowed_routes
+        .push(id(SONNET_A));
+    if let RouteSelection::Auto { candidates } = &mut f
+        .policy
+        .roles
+        .get_mut(&id::<RoleName>("worker"))
+        .unwrap()
+        .selection
+    {
+        candidates.push(id(SONNET_A));
+    }
+    // Only the opus model of account a ran out.
+    f.cooldowns = vec![cool_until(
+        ProviderKind::Claude,
+        "acct-a",
+        Some("claude-opus"),
+        BucketState::Exhausted,
+        Some(hour()),
+    )];
+    f.resilience = ResiliencePolicy {
+        enabled: false,
+        allow_cross_provider: false,
+        allow_local_fallback: false,
+        ..Default::default()
+    };
+    // A pool member on the same model is chosen.
+    f.expect(Some(OPUS_B), SwitchTier::PoolRoute);
+    // Whole pool exhausted: no model switch on account a, nothing else.
+    f.cooldowns.extend([
+        cool(ProviderKind::Claude, "acct-b", BucketState::Exhausted),
+        cool(ProviderKind::Claude, "acct-c", BucketState::Exhausted),
+    ]);
+    let d = f.expect(None, SwitchTier::PoolRoute);
+    assert_eq!(code(&d, SONNET_A), Some(RejectCode::NotAuthorized));
+    // With resilience on, the same-account route of another model is an
+    // eligible fallback again (tier 3).
+    f.resilience.enabled = true;
+    let d = f.run();
+    assert_eq!(code(&d, SONNET_A), None, "{:#?}", d.explanation);
+}

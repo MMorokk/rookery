@@ -9104,6 +9104,68 @@ mod usage_settlement {
         .await;
     }
 
+    /// Final review M1: a recovery's hold is sized from the run's measured
+    /// turns (`turn_estimate`) like an ordinary dispatch, not the default
+    /// 1024 + 512 tokens.
+    #[tokio::test]
+    async fn recovery_hold_uses_the_measured_turn_size() {
+        let mut setup = Setup::new(
+            vec![
+                metered_on("a", "acct-a", 1, "delay-quota"),
+                metered_on("b", "acct-b", 5, "progress-hold"),
+            ],
+            enabled(),
+        );
+        setup.pools = pool(&["a", "b"]);
+        setup.billing = vec![BillingMode::Api, BillingMode::Api];
+        setup.max_api_usd_micros = 100_000_000;
+        let h = Harness::start(setup).await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        // A measured turn of 200k input and 10k output tokens, recorded
+        // before route a fails (1.5 s).
+        let row = rookery_core::domain::UsageRecord {
+            run_id: run,
+            task_id: Some(ids[0]),
+            worker_id: None,
+            route: Some(route_id("a")),
+            billing_mode: BillingMode::Api,
+            input_tokens: Some(200_000),
+            output_tokens: Some(10_000),
+            spend: None,
+            wall_ms: None,
+            local_compute_ms: None,
+            plan_review: false,
+            recorded_at: h.state.clock.now(),
+            cached_input_tokens: None,
+            image_units: None,
+            tool_calls: None,
+            quota_units: None,
+            cumulative: false,
+            attempt: None,
+            session_id: None,
+            session_totals: None,
+            account_quota_bp: None,
+        };
+        h.state.store.record_usage(&row).await.unwrap();
+        held_spend(&h, run, "b").await;
+        let held: Vec<u64> = h
+            .state
+            .store
+            .list_reservations(run, Some(ReservationState::Held))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.route == Some(route_id("b")))
+            .filter_map(|r| match r.kind {
+                ReservationKind::Spend { amount } => Some(amount.micros),
+                _ => None,
+            })
+            .collect();
+        // 200k x 1 + 10k x 2 USD per Mtok, not 1024 x 1 + 512 x 2.
+        assert_eq!(held, vec![220_000], "{held:?}");
+        h.stop(run).await;
+    }
+
     #[tokio::test]
     async fn resumed_launch_cost_total_above_the_high_water_is_debited_whole() {
         // Claude Code's total_cost_usd counts one launch, not the provider
