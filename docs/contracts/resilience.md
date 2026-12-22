@@ -166,11 +166,18 @@ non-finite is treated as unknown.
   usage). With `allow_unknown_usage = true` the cap is never enforced. At
   startup the daemon logs a `warn` for each capped binding whose usage is not
   reported, and `routes health` marks it unenforceable.
-- The cap holds on every launch path through one check
-  (`Scheduler::cap_block`): dispatch (`route_block`), recovery re-entry and
-  its same-route tier, reviewers and inbox delivery (`route_available`),
-  failover and pool rotation (the router's headroom filter), and the launch
-  itself as a last guard. A recovery whose original route is capped fails
+- The cap holds on every launch path and every new turn through one rule,
+  `UsageCap::blocks`: dispatch (`route_block`), recovery re-entry and its
+  same-route tier, reviewers and requeue (`route_available`), the planning
+  lead and requested workers (capped routes are removed from the
+  candidates; when only capped routes qualify a requested worker's task is
+  kept queued, never failed), failover and pool rotation (the router's
+  headroom filter), the launch itself as a last guard (a refusal requeues),
+  and the wake of an idle persistent worker: a lead or worker whose account
+  is capped starts no new turn. With resilience on or a pooled profile its
+  pending work is handed over (a lead is replaced); with resilience off its
+  messages stay pending and a `warn` names the cap. A running turn is never
+  cut off. A recovery whose original route is capped fails
   over instead of backing off a rate limit there, and `--continue-in-place`
   onto a capped route is a 409 with the reason. A cap lowered by a config
   reload below the last reported usage blocks at once.

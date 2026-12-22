@@ -202,11 +202,10 @@ impl Router<'_> {
                 ))
             }
             Some(used) => Ok(Some(point - used)),
-            None if binding.usage_cap.is_some_and(|c| !c.allow_unknown_usage) => Err((
-                RejectCode::CapUnenforceable,
-                "usage unknown, operator cap cannot be enforced".to_owned(),
-            )),
-            None => Ok(None),
+            None => match binding.usage_cap.and_then(|c| c.blocks(None)) {
+                Some(reason) => Err((RejectCode::CapUnenforceable, reason)),
+                None => Ok(None),
+            },
         }
     }
 

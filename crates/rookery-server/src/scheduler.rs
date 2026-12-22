@@ -181,6 +181,16 @@ fn is_retryable_launch(err: &ServerError) -> bool {
         .is_some_and(|d| d[RETRYABLE_LAUNCH] == serde_json::Value::Bool(true))
 }
 
+/// Marks a launch the operator-cap guard refused (spec 7.8): the work
+/// waits, it never fails because of the cap.
+const CAP_REFUSED: &str = "operator_cap";
+
+fn is_cap_refusal(err: &ServerError) -> bool {
+    err.details
+        .as_ref()
+        .is_some_and(|d| d[CAP_REFUSED] == serde_json::Value::Bool(true))
+}
+
 /// A launch that hands a task over from a recovery: the persisted attempt,
 /// the fence generation and the verified checkpoint to restore.
 pub(crate) struct LaunchRecovery {
@@ -1029,6 +1039,8 @@ impl Scheduler {
             if review { "Review plan" } else { "Plan run" },
             task_text.clone(),
         );
+        // Never a route its operator cap forbids (spec 7.8).
+        let capped = self.capped_routes().await;
         let (proposal, ceiling, quota_window, entry) = {
             let cfg = self.config.read().await;
             let router = TaskRouter::new(&cfg.machine, &route_policy, &snapshot, now);
@@ -1037,6 +1049,7 @@ impl Scheduler {
                 input: DEFAULT_TURN_INPUT_TOKENS,
                 output: DEFAULT_TURN_OUTPUT_TOKENS,
                 hold: Some((est_input, est_output)),
+                candidates: uncapped(router.catalog(), &capped),
                 ..Default::default()
             };
             let proposal = router.select(&dummy, &role_name, &reqs);
@@ -1054,9 +1067,9 @@ impl Scheduler {
             (proposal, ceiling, quota, entry)
         };
         let Some(route) = proposal.decision.selected.clone() else {
-            self.planner_capacity_wait(run_id, &proposal.decision.reason)
-                .await?;
-            return Ok(PlannerDispatch::Blocked(proposal.decision.reason.clone()));
+            let reason = format!("{}{}", proposal.decision.reason, cap_note(&capped));
+            self.planner_capacity_wait(run_id, &reason).await?;
+            return Ok(PlannerDispatch::Blocked(reason));
         };
         let entry =
             entry.ok_or_else(|| ServerError::conflict("selected planning route is missing"))?;
@@ -1790,6 +1803,14 @@ impl Scheduler {
                     .await;
                     continue;
                 }
+                if is_cap_refusal(&err) {
+                    // The cap changed since selection: the next pass holds or
+                    // reroutes the task (`route_block`); it never fails for it.
+                    let _ = self
+                        .move_unassigned(task.id, TaskState::Assigned, TaskState::Queued)
+                        .await;
+                    continue;
+                }
                 let _ = self
                     .store
                     .transition_task(
@@ -1958,6 +1979,8 @@ impl Scheduler {
             criteria: Vec::new(),
         };
 
+        // Never a route its operator cap forbids (spec 7.8).
+        let capped = self.capped_routes().await;
         let snapshot = self.build_routing_snapshot(run.id).await?;
         let (est_input, est_output) = self.turn_estimate(run.id).await;
         let router = TaskRouter::new(&cfg_snapshot.machine, &policy, &snapshot, now);
@@ -1974,10 +1997,41 @@ impl Scheduler {
             input: DEFAULT_TURN_INPUT_TOKENS,
             output: DEFAULT_TURN_OUTPUT_TOKENS,
             hold: Some((est_input, est_output)),
+            candidates: uncapped(router.catalog(), &capped),
             ..Default::default()
         };
         let proposal = router.select(&new_task, &req.role, &reqs);
         let Some(selected_route) = proposal.decision.selected.clone() else {
+            // Only capped routes qualify: the task is kept and waits like any
+            // queued task (dispatch holds it while the cap blocks), never failed.
+            let unrestricted = Requirements {
+                candidates: None,
+                ..reqs.clone()
+            };
+            if !capped.is_empty()
+                && router
+                    .select(&new_task, &req.role, &unrestricted)
+                    .decision
+                    .selected
+                    .is_some()
+            {
+                self.store
+                    .insert_tasks(std::slice::from_ref(&new_task))
+                    .await?;
+                let reason = format!(
+                    "only capped routes qualify, the task waits{}",
+                    cap_note(&capped)
+                );
+                self.emit_launch_note(
+                    run.id,
+                    format!("requested worker task {}: {reason}", new_task.id),
+                )
+                .await;
+                return Ok(RequestWorkerResponse::Queued {
+                    reason,
+                    task_id: Some(new_task.id),
+                });
+            }
             return Ok(RequestWorkerResponse::Queued {
                 reason: proposal.decision.reason,
                 task_id: None,
@@ -2049,6 +2103,17 @@ impl Scheduler {
                 worker_id,
                 task_id: new_task.id,
             }),
+            Err(err) if is_cap_refusal(&err) => {
+                // The cap changed since selection: the task waits, never fails.
+                self.release_reservations(&res_ids).await;
+                let _ = self
+                    .move_unassigned(new_task.id, TaskState::Assigned, TaskState::Queued)
+                    .await;
+                Ok(RequestWorkerResponse::Queued {
+                    reason: err.message,
+                    task_id: Some(new_task.id),
+                })
+            }
             Err(err) => {
                 self.release_reservations(&res_ids).await;
                 let _ = self
@@ -2156,7 +2221,8 @@ impl Scheduler {
             return Err(ServerError::conflict(format!(
                 "route {} not launched: {reason}",
                 entry.id
-            )));
+            ))
+            .with_details(serde_json::json!({ CAP_REFUSED: true })));
         }
 
         let repo_path = policy.limits.repository.clone().ok_or_else(|| {
@@ -2946,6 +3012,24 @@ impl Scheduler {
                             turn_completed_ok = true;
                             if handoff_due && self.hand_off_at_turn_end(&ctx).await {
                                 continue;
+                            }
+                            // An operator cap forbids the next turn here: hand the
+                            // pending work over (resilience on or pooled) or hold
+                            // it with a warning, even without a usage report.
+                            if let Some(reason) = self.route_cap_block(&route).await {
+                                if self
+                                    .hold_or_hand_over_capped(
+                                        worker_id,
+                                        run_id,
+                                        &route,
+                                        ctx.task_id,
+                                        ctx.generation,
+                                        &reason,
+                                    )
+                                    .await
+                                {
+                                    continue;
+                                }
                             }
                             if let Some(bucket) = self.route_bucket(&route).await {
                                 let _ = self.health.mark_healthy(&bucket).await;
@@ -3806,11 +3890,94 @@ impl Scheduler {
     }
 
     /// Wake an idle worker when a durable message arrives in its inbox.
-    pub async fn wake_worker(&self, worker_id: WorkerId) {
+    pub async fn wake_worker(self: &Arc<Self>, worker_id: WorkerId) {
         if !self.wake_permitted(worker_id).await {
             return;
         }
+        // An idle worker on an account its operator cap forbids starts no
+        // new turn there (spec 7.8): its work is handed over, or held with a
+        // warning (final review 4, C1).
+        if let Ok(w) = self.store.get_worker(worker_id).await {
+            if w.state == WorkerState::Idle {
+                if let (Some(route), Some(task_id)) = (w.route.clone(), w.task_id) {
+                    if let Some(reason) = self.route_cap_block(&route).await {
+                        let generation = match self.store.get_task(task_id).await {
+                            Ok(t) => t.generation,
+                            Err(_) => return,
+                        };
+                        self.hold_or_hand_over_capped(
+                            worker_id, w.run_id, &route, task_id, generation, &reason,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+        }
         let _ = self.deliver_pending_messages(worker_id).await;
+    }
+
+    /// The operator-cap reason that forbids new turns on `route`, if any.
+    async fn route_cap_block(&self, route: &RouteId) -> Option<String> {
+        let profile = self.route_profile(route).await?;
+        self.cap_block(&profile).await
+    }
+
+    /// A persistent worker whose route's operator cap forbids new turns has
+    /// pending messages. With resilience on, or a pooled profile, its work is
+    /// handed over like an early handoff (spec 7.9); otherwise the messages
+    /// stay pending and a warning names the cap. A running turn is never cut
+    /// off: this runs only between turns. Returns whether it was handed over.
+    async fn hold_or_hand_over_capped(
+        self: &Arc<Self>,
+        worker_id: WorkerId,
+        run_id: RunId,
+        route: &RouteId,
+        task_id: TaskId,
+        generation: u64,
+        reason: &str,
+    ) -> bool {
+        let held = self.undelivered_messages(worker_id).await.len();
+        if held == 0 {
+            return false;
+        }
+        let resilience = match self.store.get_run(run_id).await {
+            Ok(run) => self.resilience_for(&run).await.unwrap_or_default(),
+            Err(_) => ResiliencePolicy::default(),
+        };
+        let pooled = match self.route_profile(route).await {
+            Some(p) => self.is_pooled(&p).await,
+            None => false,
+        };
+        let evidence = format!("operator cap: {reason}; turn finished, work handed over");
+        let lead = self
+            .store
+            .get_worker(worker_id)
+            .await
+            .is_ok_and(|w| w.role_kind == RoleKind::Coordinator);
+        if resilience.enabled || pooled {
+            if lead {
+                if self
+                    .hand_off_lead(worker_id, run_id, route, &evidence)
+                    .await
+                {
+                    return true;
+                }
+            } else if self
+                .hand_off(worker_id, route, task_id, generation, &evidence)
+                .await
+            {
+                return true;
+            }
+        }
+        self.emit_launch_note(
+            run_id,
+            format!(
+                "worker {worker_id} on capped route {route}: {held} message(s) held, no new turn starts there ({reason})"
+            ),
+        )
+        .await;
+        false
     }
 
     /// Attempt to deliver pending durable messages to `worker_id`. Returns true
@@ -5533,7 +5700,6 @@ impl Scheduler {
         })
     }
 
-    /// The account-scoped quota bucket a route draws on.
     /// The profile a route runs under.
     pub(crate) async fn route_profile(
         &self,
@@ -5546,6 +5712,7 @@ impl Scheduler {
             .map(|rc| rc.profile.clone())
     }
 
+    /// The account-scoped quota bucket a route draws on.
     pub(crate) async fn route_bucket(&self, route: &RouteId) -> Option<QuotaBucket> {
         let cfg = self.config.read().await;
         let profile = &cfg.machine.model_routes.get(route)?.profile;
@@ -5559,11 +5726,12 @@ impl Scheduler {
     }
 
     /// Why the operator cap of `profile` forbids a new turn now (spec 7.8),
-    /// or `None`: usage at or over the cap (also after a config reload lowered
-    /// it), or usage unknown without `allow_unknown_usage`. The one check
-    /// every launch path applies (dispatch through [`Self::route_block`],
-    /// recovery and reviewers through [`Self::route_available`], the launch
-    /// itself as a last guard).
+    /// or `None`: [`UsageCap::blocks`] on the last reported usage, so a cap
+    /// lowered by a config reload applies at once. Used by
+    /// [`Self::route_available`] (recovery, reviewers, requeue),
+    /// [`Self::capped_routes`] (planning and requested workers), the inbox
+    /// wake and the launch itself as a last guard; [`Self::route_block`]
+    /// (dispatch) and the router's failover headroom apply the same rule.
     pub(crate) async fn cap_block(
         &self,
         profile: &rookery_core::ids::ProfileName,
@@ -5576,19 +5744,28 @@ impl Scheduler {
             .health
             .usage()
             .get(profile)
-            .and_then(|u| u.used_fraction)
-            .filter(|f| (0.0..=1.0).contains(f));
-        match used {
-            Some(used) if used >= cap.max_fraction => Some(format!(
-                "operator cap reached on profile {profile}: used {used:.3} of {:.3}",
-                cap.max_fraction
-            )),
-            Some(_) => None,
-            None if cap.allow_unknown_usage => None,
-            None => Some(format!(
-                "usage unknown, operator cap on profile {profile} cannot be enforced"
-            )),
+            .and_then(|u| u.used_fraction);
+        cap.blocks(used)
+            .map(|reason| format!("profile {profile}: {reason}"))
+    }
+
+    /// Routes whose operator cap forbids a new turn now, with the reason.
+    pub(crate) async fn capped_routes(&self) -> BTreeMap<RouteId, String> {
+        let routes: Vec<(RouteId, rookery_core::ids::ProfileName)> = {
+            let cfg = self.config.read().await;
+            cfg.machine
+                .model_routes
+                .iter()
+                .map(|(id, rc)| (id.clone(), rc.profile.clone()))
+                .collect()
+        };
+        let mut capped = BTreeMap::new();
+        for (id, profile) in routes {
+            if let Some(reason) = self.cap_block(&profile).await {
+                capped.insert(id, reason);
+            }
         }
+        capped
     }
 
     /// Whether a route admits new turns now: no cooldown on its bucket and
@@ -5791,13 +5968,14 @@ impl Scheduler {
             Some(_) => None,
             // Unknown usage means no early handoff; only a cap that
             // forbids unmeasured use blocks.
-            None if cap.is_none_or(|c| c.allow_unknown_usage) => None,
-            None => Some(synthesized_incident(
-                FailureClass::QuotaExhausted,
-                bucket,
-                self.clock.now(),
-                "usage unknown, operator cap cannot be enforced",
-            )),
+            None => cap.and_then(|c| c.blocks(None)).map(|reason| {
+                synthesized_incident(
+                    FailureClass::QuotaExhausted,
+                    bucket,
+                    self.clock.now(),
+                    &reason,
+                )
+            }),
         }
     }
 
@@ -5962,19 +6140,32 @@ impl Scheduler {
     /// "approaching limit" and return `true`; otherwise the turn completes
     /// normally and only new turns are routed away.
     async fn hand_off_at_turn_end(self: &Arc<Self>, ctx: &WorkerCtx) -> bool {
-        if self.undelivered_messages(ctx.worker_id).await.is_empty() {
-            return false;
-        }
-        let Some(bucket) = self.route_bucket(&ctx.route).await else {
+        self.hand_off(
+            ctx.worker_id,
+            &ctx.route,
+            ctx.task_id,
+            ctx.generation,
+            "approaching limit: the account reached its handoff point; turn finished, work handed over",
+        )
+        .await
+    }
+
+    /// Replace an idle lead whose account its operator cap closed (spec 7.3,
+    /// 7.9), like a lead failure: in the background, so the sender of the
+    /// message that woke it never waits for the new lead's acknowledgement.
+    async fn hand_off_lead(
+        self: &Arc<Self>,
+        worker_id: WorkerId,
+        run_id: RunId,
+        route: &RouteId,
+        evidence: &str,
+    ) -> bool {
+        let Some(bucket) = self.route_bucket(route).await else {
             return false;
         };
-        let Ok(mut task) = self.store.get_task(ctx.task_id).await else {
+        let Ok(run) = self.store.get_run(run_id).await else {
             return false;
         };
-        if task.generation != ctx.generation || task.state != TaskState::Running {
-            return false;
-        }
-        task.generation = ctx.generation;
         let incident = IncidentReport::new(
             FailureClass::QuotaExhausted,
             Some(bucket),
@@ -5982,9 +6173,63 @@ impl Scheduler {
             None,
             ResetSource::Unknown,
             Confidence::Typed,
-            "approaching limit: the account reached its handoff point; turn finished, work handed over",
+            evidence,
         );
-        let note = self.handoff_note_for(ctx.worker_id).await;
+        let note = self.handoff_note_for(worker_id).await;
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(e) = Driver::new(Arc::clone(&this))
+                .replace_lead_boxed(&run, worker_id, incident, note)
+                .await
+            {
+                this.emit_launch_note(
+                    run_id,
+                    format!(
+                        "lead {worker_id} on a capped route was not replaced: {}",
+                        e.message
+                    ),
+                )
+                .await;
+            }
+            this.notify_all_active_runs().await;
+        });
+        true
+    }
+
+    /// Hand an idle persistent worker's remaining work (an undelivered
+    /// message) over through the recovery transaction; `false` when there is
+    /// nothing to hand over or the task moved on.
+    async fn hand_off(
+        self: &Arc<Self>,
+        worker_id: WorkerId,
+        route: &RouteId,
+        task_id: TaskId,
+        generation: u64,
+        evidence: &str,
+    ) -> bool {
+        if self.undelivered_messages(worker_id).await.is_empty() {
+            return false;
+        }
+        let Some(bucket) = self.route_bucket(route).await else {
+            return false;
+        };
+        let Ok(mut task) = self.store.get_task(task_id).await else {
+            return false;
+        };
+        if task.generation != generation || task.state != TaskState::Running {
+            return false;
+        }
+        task.generation = generation;
+        let incident = IncidentReport::new(
+            FailureClass::QuotaExhausted,
+            Some(bucket),
+            self.clock.now(),
+            None,
+            ResetSource::Unknown,
+            Confidence::Typed,
+            evidence,
+        );
+        let note = self.handoff_note_for(worker_id).await;
         let outcome = Driver::new(Arc::clone(self))
             .run_boxed(&task, incident, note)
             .await;
@@ -7463,7 +7708,7 @@ impl Scheduler {
 
     /// Start turns the ceiling deferred: idle non-lead workers of the run
     /// with pending messages, while capacity remains.
-    async fn deliver_deferred(&self, run_id: RunId) {
+    async fn deliver_deferred(self: &Arc<Self>, run_id: RunId) {
         if !self.with_governor(run_id, |g| g.active()).await {
             return;
         }
@@ -7751,7 +7996,12 @@ impl Scheduler {
     /// wakes the lead at once). The body is fixed daemon text with IDs
     /// only, never worker, plan or provider text. `key` makes a repeat of
     /// the same blocker one durable message.
-    pub(crate) async fn notify_lead_blocker(&self, run_id: RunId, key: &str, body: String) {
+    pub(crate) async fn notify_lead_blocker(
+        self: &Arc<Self>,
+        run_id: RunId,
+        key: &str,
+        body: String,
+    ) {
         let Ok(workers) = self.store.list_workers(run_id).await else {
             return;
         };
@@ -8086,4 +8336,31 @@ impl Scheduler {
             }
         }
     }
+}
+
+/// Selection candidates without the routes an operator cap blocks (spec
+/// 7.8), or `None` (no restriction) when nothing is capped.
+fn uncapped(
+    catalog: &BTreeMap<RouteId, rookery_core::domain::catalog::RouteEntry>,
+    capped: &BTreeMap<RouteId, String>,
+) -> Option<BTreeSet<RouteId>> {
+    (!capped.is_empty()).then(|| {
+        catalog
+            .keys()
+            .filter(|id| !capped.contains_key(*id))
+            .cloned()
+            .collect()
+    })
+}
+
+/// The operator caps that kept routes out of a selection, for diagnostics.
+fn cap_note(capped: &BTreeMap<RouteId, String>) -> String {
+    if capped.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = capped
+        .iter()
+        .map(|(r, why)| format!("{r} ({why})"))
+        .collect();
+    format!("; operator caps block {}", list.join(", "))
 }

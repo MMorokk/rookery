@@ -7888,6 +7888,176 @@ mod lead_and_reviewer {
             h.stop(run).await;
         }
     }
+
+    // ---- final review 4: caps on planning, requested workers and wakes -----
+
+    mod caps_and_leads {
+        use super::*;
+        use rookery_core::api::worker::RequestWorkerResponse;
+
+        fn unenforceable() -> Option<UsageCap> {
+            Some(UsageCap {
+                max_fraction: 0.5,
+                allow_unknown_usage: false,
+            })
+        }
+
+        async fn set_cap(h: &Harness, route: &str) {
+            h.state
+                .config
+                .write()
+                .await
+                .machine
+                .bindings
+                .get_mut(&profile_name(route))
+                .unwrap()
+                .usage_cap = unenforceable();
+        }
+
+        fn without_resilience(routes: Vec<RouteSpec>) -> Setup {
+            let mut setup = Setup::new(routes, None);
+            setup.lead_roles = true;
+            setup
+        }
+
+        /// C2: the planning lead goes to the uncapped route; it used to be
+        /// selected onto the capped one and fail at the launch guard.
+        #[tokio::test]
+        async fn planning_lead_avoids_a_capped_route() {
+            let mut a = claude("a", "acct-a", 1, "ok");
+            a.cap = unenforceable();
+            let h = Harness::start(lead_setup(vec![a, codex("b", 5, "ok")])).await;
+            let (run, _plan) = start_planning(&h, PlanReviewMode::Off).await;
+            let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+            assert_eq!(lead.route, Some(route_id("b")));
+            assert!(
+                received(&h, "a").is_empty(),
+                "no turn on the capped account"
+            );
+        }
+
+        /// C2: a requested worker goes to the uncapped route; it used to be
+        /// denied and its task inserted as `Failed` (which fails the run).
+        #[tokio::test]
+        async fn requested_worker_avoids_a_capped_route() {
+            let h = Harness::start(without_resilience(vec![
+                claude("a", "acct-a", 1, "ok"),
+                codex("b", 5, "ok"),
+            ]))
+            .await;
+            let broker = WorkerBroker::new(h.state.clone());
+            let (run, plan) = start_planning(&h, PlanReviewMode::Off).await;
+            let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+            assert_eq!(lead.route, Some(route_id("a")));
+            wait_idle(&h, lead.id).await;
+            let lead_scope = scope(&lead, Some(plan));
+            broker
+                .submit_plan(
+                    &lead_scope,
+                    SubmitPlanRequest {
+                        content: content(&["one"]),
+                        based_on: RevisionNumber(0),
+                    },
+                )
+                .await
+                .unwrap();
+            approve_and_execute(&h, run, plan).await;
+            set_cap(&h, "a").await;
+            let response = broker
+                .request_worker(&lead_scope, request("extra"))
+                .await
+                .unwrap();
+            let RequestWorkerResponse::Spawned { worker_id, task_id } = response else {
+                panic!("{response:?}");
+            };
+            let worker = h.state.store.get_worker(worker_id).await.unwrap();
+            assert_eq!(worker.route, Some(route_id("b")));
+            assert_ne!(h.task(task_id).await.state, TaskState::Failed);
+        }
+
+        /// C1: a message to an idle lead on a capped account starts no turn
+        /// there; with resilience on, the lead is handed over to the
+        /// uncapped route.
+        #[tokio::test]
+        async fn capped_lead_is_handed_over_not_woken() {
+            let h = Harness::start(lead_setup(vec![
+                claude("a", "acct-a", 1, "ok"),
+                codex("b", 5, "ok"),
+            ]))
+            .await;
+            let (run, _plan) = start_planning(&h, PlanReviewMode::Off).await;
+            let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+            assert_eq!(lead.route, Some(route_id("a")));
+            wait_idle(&h, lead.id).await;
+            settle().await;
+            let before = received(&h, "a").lines().count();
+            set_cap(&h, "a").await;
+            post(
+                &h,
+                run,
+                WorkerId::new(),
+                lead.id,
+                "decide",
+                MessageKind::Question,
+                "DECISION-NEEDED: which rounding mode?",
+            )
+            .await;
+            let new = wait_live(&h, run, RoleKind::Coordinator, &[lead.id]).await;
+            assert_eq!(new.route, Some(route_id("b")));
+            settle().await;
+            assert_eq!(
+                received(&h, "a").lines().count(),
+                before,
+                "no turn on the capped account"
+            );
+        }
+
+        /// C1 with resilience off: nothing is handed over; the message stays
+        /// pending and a warning names the cap.
+        #[tokio::test]
+        async fn capped_lead_holds_messages_with_a_warning_when_resilience_is_off() {
+            let h = Harness::start(without_resilience(vec![
+                claude("a", "acct-a", 1, "ok"),
+                codex("b", 5, "ok"),
+            ]))
+            .await;
+            let (run, _plan) = start_planning(&h, PlanReviewMode::Off).await;
+            let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+            assert_eq!(lead.route, Some(route_id("a")));
+            wait_idle(&h, lead.id).await;
+            settle().await;
+            let before = received(&h, "a").lines().count();
+            set_cap(&h, "a").await;
+            post(
+                &h,
+                run,
+                WorkerId::new(),
+                lead.id,
+                "decide",
+                MessageKind::Question,
+                "DECISION-NEEDED: which rounding mode?",
+            )
+            .await;
+            settle().await;
+            assert_eq!(received(&h, "a").lines().count(), before);
+            assert_eq!(
+                h.state.store.get_worker(lead.id).await.unwrap().state,
+                rookery_core::domain::worker::WorkerState::Idle
+            );
+            let messages = h.messages(run).await;
+            assert!(
+                messages
+                    .iter()
+                    .any(|m| m.contains("message(s) held") && m.contains("cannot be enforced")),
+                "{messages:#?}"
+            );
+            assert_eq!(
+                workers_of(&h, run, RoleKind::Coordinator).await.len(),
+                1,
+                "nothing handed over"
+            );
+        }
+    }
 }
 
 // ---- Task 8b: no writer is stranded by a retry and a plan re-gate (R29) -------

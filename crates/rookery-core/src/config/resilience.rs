@@ -357,6 +357,24 @@ pub struct UsageCap {
 impl Eq for UsageCap {}
 
 impl UsageCap {
+    /// Why this cap forbids a new turn at the reported `used` fraction, or
+    /// `None` (spec 7.8): used at or over the cap, or usage unknown without
+    /// `allow_unknown_usage`. An out-of-range or non-finite report counts as
+    /// unknown. The one rule every launch path applies: the router's
+    /// failover headroom filter and the daemon's dispatch, recovery, wake and
+    /// launch checks all derive from it.
+    pub fn blocks(&self, used: Option<f64>) -> Option<String> {
+        match used.filter(|f| (0.0..=1.0).contains(f)) {
+            Some(used) if used >= self.max_fraction => Some(format!(
+                "operator cap reached: used {used:.3} of {:.3}",
+                self.max_fraction
+            )),
+            Some(_) => None,
+            None if self.allow_unknown_usage => None,
+            None => Some("usage unknown, operator cap cannot be enforced".to_owned()),
+        }
+    }
+
     pub(crate) fn validate(&self, path: &str, issues: &mut Vec<ConfigIssue>) {
         if !(self.max_fraction.is_finite() && self.max_fraction > 0.0 && self.max_fraction <= 1.0) {
             issues.push(ConfigIssue::new(
