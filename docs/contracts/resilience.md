@@ -172,15 +172,55 @@ non-finite is treated as unknown.
   lead and requested workers (capped routes are removed from the
   candidates; when only capped routes qualify a requested worker's task is
   kept queued, never failed), failover and pool rotation (the router's
-  headroom filter), the launch itself as a last guard (a refusal requeues),
-  and the wake of an idle persistent worker: a lead or worker whose account
-  is capped starts no new turn. With resilience on or a pooled profile its
-  pending work is handed over (a lead is replaced); with resilience off its
-  messages stay pending and a `warn` names the cap. A running turn is never
-  cut off. A recovery whose original route is capped fails
-  over instead of backing off a rate limit there, and `--continue-in-place`
-  onto a capped route is a 409 with the reason. A cap lowered by a config
-  reload below the last reported usage blocks at once.
+  headroom filter), the launch itself as a last guard (a refusal requeues
+  the task; at the planner it withdraws the planning task as `Canceled` and
+  planning waits with an `info` diagnostic, never `Failed`), and message
+  delivery to persistent workers (below). A recovery whose original route
+  is capped fails over instead of backing off a rate limit there, and
+  `--continue-in-place` onto a capped route is a 409 with the reason. A cap
+  lowered by a config reload below the last reported usage blocks at once.
+- **Persistent workers on a capped route** (a lead above all, already running
+  when its account becomes capped, or with unknown usage under a cap). Every
+  delivery path (the wake on a new message, a turn end, turns the ceiling
+  deferred, broker `send_message`, operator messages) passes one gate in
+  `Scheduler::deliver_pending_messages`, serialized per worker with the start
+  of a handover. Delivery holds while a handover of the worker is pending,
+  or while its route's cap blocks a new turn, whatever the worker's store
+  state. No turn is ever submitted to a session on a capped route.
+  - Between turns (worker `Idle`, session idle) the first hold with messages
+    pending decides. With resilience on or a pooled profile a lead is
+    replaced and a writer's task is recovered, in the background: the
+    sender's call and dispatch never wait for it. Otherwise (resilience off,
+    or a reviewer) the messages stay pending and one `warn` names the cap:
+    "worker W on capped route R: N message(s) held, no new turn starts there
+    (reason)".
+  - At a turn end on a capped route, a writer with undelivered messages (and
+    a handover allowed) releases the finished turn (holds settled, worker
+    `Idle`), keeps its task `Running` and is handed over. Any other worker
+    finishes its turn normally (holds settled, worker `Idle`, task completed
+    as usual), then the gate decides as above (for an event-driven lead,
+    once a pending message warrants a turn).
+  - The handover is marked pending before it starts and cleared when it
+    settles. A message that arrives meanwhile is held and does nothing
+    else: no second `coordinator_generation` bump, no second failover. The
+    handover starts only while the session is idle and no turn can start
+    until it settles, so its drain never cuts a turn off. Messages accepted
+    meanwhile stay pending; the recovery re-addresses them to the
+    replacement and wakes it for them.
+  - A cap handover is fenced and counted like a failover
+    (`max_failovers_per_task`; for a lead the coordinator-generation CAS and
+    the lead replacement cap), but it records no health incident: no
+    cooldown and no failure count for the account, as on dispatch's own cap
+    path. Its recovery record carries `QuotaExhausted` with the evidence
+    "operator cap: <reason>; between turns, pending work handed over".
+  - A declined or failed handover (`NeedsReview`, for example "lead
+    replacement cap reached", `Superseded`, or an error) leaves the messages
+    pending with one `warn` that adds "; handover declined: <why>". A
+    writer's finished turn then completes its task as it would have without
+    the attempt. Later messages are held silently: no retry and no new
+    warning while the cap stands. Once the cap no longer blocks, the next
+    delivery attempt lifts the hold and delivers; lifting the cap does not
+    wake the worker by itself.
 - `routing::binding_digest` excludes `usage_cap`: changing a cap does not
   invalidate probes.
 
@@ -195,7 +235,9 @@ non-finite is treated as unknown.
   bucket (evidence "approaching limit", or "operator cap" when the cap is the
   binding limit), so no new turn starts on it. The running turn is never
   killed. At the end of that turn, if the worker still has undelivered
-  messages, the recovery transaction runs with the reason "approaching limit".
+  messages, the recovery transaction runs with the reason "approaching limit",
+  with the worker's handover marked pending (the delivery gate starts no turn
+  meanwhile).
   Otherwise the turn completes and only later turns are routed away. Unknown
   usage never triggers an early handoff.
 - `RecoveryRecord.handoff_note` (optional, absent when empty): built from the

@@ -8057,6 +8057,335 @@ mod lead_and_reviewer {
                 "nothing handed over"
             );
         }
+
+        // ---- round 4: one handover-pending state, one delivery gate ----------
+
+        fn release_turns(h: &Harness, route: &str) {
+            std::fs::write(h.dir.path().join("bin").join(route).join("release"), "").unwrap();
+        }
+
+        async fn held_warnings(h: &Harness, run: RunId) -> usize {
+            h.messages(run)
+                .await
+                .iter()
+                .filter(|m| m.contains("message(s) held"))
+                .count()
+        }
+
+        async fn operator_cap_cooldowns(h: &Harness) -> Vec<String> {
+            h.state
+                .store
+                .list_cooldowns()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|c| c.last_incident.evidence)
+                .filter(|e| e.contains("operator cap"))
+                .collect()
+        }
+
+        /// The lead mid-turn on route a (`wait-release`); then a is capped
+        /// and a decision arrives, queued behind the running turn.
+        async fn lead_mid_turn_capped(setup: Setup) -> (Harness, RunId, Worker) {
+            let h = Harness::start(setup).await;
+            let (run, _plan) = start_planning(&h, PlanReviewMode::Off).await;
+            let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+            assert_eq!(lead.route, Some(route_id("a")));
+            wait_for(Duration::from_secs(20), || async {
+                !received(&h, "a").is_empty()
+            })
+            .await;
+            set_cap(&h, "a").await;
+            post(
+                &h,
+                run,
+                WorkerId::new(),
+                lead.id,
+                "q1",
+                MessageKind::Question,
+                "FIRST-QUESTION: which rounding mode?",
+            )
+            .await;
+            (h, run, lead)
+        }
+
+        fn wait_release_lead() -> Vec<RouteSpec> {
+            vec![
+                claude("a", "acct-a", 1, "wait-release"),
+                codex("b", 5, "ok"),
+            ]
+        }
+
+        /// P4: the replacement is declined (lead replacement cap 0). The
+        /// lead's turn ends normally; no later message reaches the capped
+        /// account, and the hold warning is emitted once.
+        #[tokio::test]
+        async fn declined_capped_lead_handover_holds_every_later_message() {
+            let mut setup = lead_setup(wait_release_lead());
+            setup.resilience.as_mut().unwrap().max_failovers_per_task = 0;
+            let (h, run, lead) = lead_mid_turn_capped(setup).await;
+            let before = received(&h, "a").lines().count();
+            release_turns(&h, "a");
+            wait_for(Duration::from_secs(20), || async {
+                held_warnings(&h, run).await > 0
+            })
+            .await;
+            for (key, body) in [("q2", "SECOND-QUESTION"), ("q3", "THIRD-QUESTION")] {
+                post(
+                    &h,
+                    run,
+                    WorkerId::new(),
+                    lead.id,
+                    key,
+                    MessageKind::Question,
+                    body,
+                )
+                .await;
+                settle().await;
+            }
+            assert_eq!(
+                received(&h, "a").lines().count(),
+                before,
+                "a message reached the capped account"
+            );
+            assert_eq!(
+                held_warnings(&h, run).await,
+                1,
+                "{:#?}",
+                h.messages(run).await
+            );
+            assert_eq!(
+                h.state.store.get_worker(lead.id).await.unwrap().state,
+                rookery_core::domain::worker::WorkerState::Idle,
+                "the finished turn is released"
+            );
+            assert_eq!(generation(&h.state, run).await, 0);
+            assert_eq!(coordinators(&h.state, run).await.len(), 1);
+        }
+
+        /// P4b: while the turn-end replacement is in flight (held at the
+        /// drain), a new message starts no turn on the capped route, no
+        /// running turn is cut off, and every message reaches the new lead.
+        #[tokio::test]
+        async fn capped_lead_handover_in_flight_starts_no_turn_and_carries_every_message() {
+            let (h, run, lead) = lead_mid_turn_capped(lead_setup(wait_release_lead())).await;
+            let before = received(&h, "a").lines().count();
+            let (entered, drain) = h.state.scheduler.arm_pause("drain").await;
+            release_turns(&h, "a");
+            tokio::time::timeout(Duration::from_secs(20), entered.notified())
+                .await
+                .expect("the handover reaches its drain");
+            post(
+                &h,
+                run,
+                WorkerId::new(),
+                lead.id,
+                "q2",
+                MessageKind::Question,
+                "SECOND-QUESTION",
+            )
+            .await;
+            settle().await;
+            assert_eq!(
+                received(&h, "a").lines().count(),
+                before,
+                "a turn started on the capped route during the handover"
+            );
+            drain.notify_one();
+            let new = wait_live(&h, run, RoleKind::Coordinator, &[lead.id]).await;
+            assert_eq!(new.route, Some(route_id("b")));
+            wait_for(Duration::from_secs(20), || async {
+                let b = received(&h, "b");
+                b.contains("FIRST-QUESTION") && b.contains("SECOND-QUESTION")
+            })
+            .await;
+            assert_eq!(received(&h, "a").lines().count(), before);
+            let failures: Vec<String> = h
+                .messages(run)
+                .await
+                .into_iter()
+                .filter(|m| m.contains(&format!("worker {} failure", lead.id)))
+                .collect();
+            assert!(failures.is_empty(), "{failures:#?}");
+            assert_eq!(generation(&h.state, run).await, 1);
+        }
+
+        /// P3: two messages during one handover: one coordinator generation
+        /// bump, one failover counted, no spurious NeedsReview record.
+        #[tokio::test]
+        async fn two_wakes_during_a_capped_lead_handover_replace_it_once() {
+            let h = Harness::start(lead_setup(vec![
+                claude("a", "acct-a", 1, "ok"),
+                codex("b", 5, "ok"),
+            ]))
+            .await;
+            let (run, _plan) = start_planning(&h, PlanReviewMode::Off).await;
+            let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+            assert_eq!(lead.route, Some(route_id("a")));
+            wait_idle(&h, lead.id).await;
+            settle().await;
+            let before = received(&h, "a").lines().count();
+            set_cap(&h, "a").await;
+            let (entered, drain) = h.state.scheduler.arm_pause("drain").await;
+            post(
+                &h,
+                run,
+                WorkerId::new(),
+                lead.id,
+                "q1",
+                MessageKind::Question,
+                "FIRST-QUESTION",
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(20), entered.notified())
+                .await
+                .expect("the handover reaches its drain");
+            post(
+                &h,
+                run,
+                WorkerId::new(),
+                lead.id,
+                "q2",
+                MessageKind::Question,
+                "SECOND-QUESTION",
+            )
+            .await;
+            settle().await;
+            drain.notify_one();
+            let new = wait_live(&h, run, RoleKind::Coordinator, &[lead.id]).await;
+            assert_eq!(new.route, Some(route_id("b")));
+            wait_for(Duration::from_secs(20), || async {
+                let b = received(&h, "b");
+                b.contains("FIRST-QUESTION") && b.contains("SECOND-QUESTION")
+            })
+            .await;
+            settle().await;
+            assert_eq!(generation(&h.state, run).await, 1, "one bump");
+            let records = lead_records(&h.state, run).await;
+            assert!(
+                records
+                    .iter()
+                    .all(|r| !matches!(r.state, RecoveryState::NeedsReview { .. })),
+                "{records:#?}"
+            );
+            let messages = h.messages(run).await;
+            assert!(
+                !messages
+                    .iter()
+                    .any(|m| m.contains("stale coordinator generation")),
+                "{messages:#?}"
+            );
+            assert_eq!(received(&h, "a").lines().count(), before);
+            // R1: a cap handover is no quota failure of the account.
+            let cooldowns = operator_cap_cooldowns(&h).await;
+            assert!(cooldowns.is_empty(), "{cooldowns:#?}");
+        }
+
+        /// N3: a capped writer with work left hands over in the background
+        /// at its turn end; the sender's call returns at once and starts no
+        /// turn on the capped route. R1: no cooldown is recorded for it.
+        #[tokio::test]
+        async fn capped_writer_hands_over_in_the_background() {
+            let h = Harness::start(Setup::new(
+                vec![
+                    claude("a", "acct-a", 1, "wait-release"),
+                    codex("b", 5, "ok"),
+                ],
+                enabled(),
+            ))
+            .await;
+            let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+            let worker = wait_for_worker(&h, run, "a").await;
+            wait_for(Duration::from_secs(20), || async {
+                !received(&h, "a").is_empty()
+            })
+            .await;
+            let task = ids[0];
+            set_cap(&h, "a").await;
+            let enqueue = |key: &'static str, body: &'static str| {
+                let h = &h;
+                async move {
+                    h.state
+                        .store
+                        .enqueue_message(
+                            &NewMessage {
+                                run_id: run,
+                                sender: Actor::Operator,
+                                recipient: worker.id,
+                                task_id: Some(task),
+                                correlation_id: None,
+                                idempotency_key: IdempotencyKey(key.into()),
+                                kind: MessageKind::Operator,
+                                body: body.into(),
+                            },
+                            h.state.clock.now(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            };
+            enqueue("w1", "STEP-TWO continue").await;
+            h.state.scheduler.wake_worker(worker.id).await;
+            let before = received(&h, "a").lines().count();
+            let (entered, drain) = h.state.scheduler.arm_pause("drain").await;
+            release_turns(&h, "a");
+            tokio::time::timeout(Duration::from_secs(20), entered.notified())
+                .await
+                .expect("the handover reaches its drain");
+            enqueue("w2", "STEP-THREE continue").await;
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                h.state.scheduler.wake_worker(worker.id),
+            )
+            .await
+            .expect("the sender's call returns while the handover runs");
+            settle().await;
+            assert_eq!(
+                received(&h, "a").lines().count(),
+                before,
+                "a turn started on the capped route"
+            );
+            drain.notify_one();
+            h.wait_run(run, RunState::Completed).await;
+            let b = received(&h, "b");
+            assert!(b.contains("STEP-TWO") && b.contains("STEP-THREE"), "{b}");
+            assert_eq!(h.task(ids[0]).await.route, Some(route_id("b")));
+            assert_eq!(received(&h, "a").lines().count(), before);
+            let cooldowns = operator_cap_cooldowns(&h).await;
+            assert!(cooldowns.is_empty(), "{cooldowns:#?}");
+        }
+
+        /// R2: a cap set between the planner's selection and its launch
+        /// leaves planning waiting; the planning task never fails.
+        #[tokio::test]
+        async fn a_cap_refusal_at_the_planner_launch_does_not_fail_the_task() {
+            let h = Harness::start(lead_setup(vec![
+                claude("a", "acct-a", 1, "ok"),
+                codex("b", 5, "ok"),
+            ]))
+            .await;
+            let (entered, release) = h.state.scheduler.arm_pause("planner-launch").await;
+            let cap = async {
+                entered.notified().await;
+                set_cap(&h, "a").await;
+                release.notify_one();
+            };
+            let ((run, _plan), ()) = tokio::join!(start_planning(&h, PlanReviewMode::Off), cap);
+            settle().await;
+            let tasks = h.state.store.list_tasks(run).await.unwrap();
+            assert!(
+                tasks.iter().all(|t| t.state != TaskState::Failed),
+                "{tasks:#?}"
+            );
+            assert_ne!(
+                h.state.store.get_run(run).await.unwrap().state,
+                RunState::Failed
+            );
+            assert!(
+                received(&h, "a").is_empty(),
+                "no turn on the capped account"
+            );
+        }
     }
 }
 

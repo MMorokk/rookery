@@ -232,15 +232,14 @@ impl Driver {
         // from the checks to `begin` and re-reading the record under it means
         // a concurrent capacity wake either already moved the record (409) or
         // cannot start until the new generation is fenced in.
-        let key = (task_id, rec.generation);
-        if !s.recovering.lock().await.insert(key) {
+        // The key is released when the guard drops, also when the request
+        // future is cancelled (a client disconnect).
+        let Some(_key) = s.claim_recovering((task_id, rec.generation)) else {
             return Err(ServerError::conflict(format!(
                 "the recovery of task {task_id} is being re-evaluated right now; retry"
             )));
-        }
-        let result = self.reenter_held(rec, task, policy, work).await;
-        s.recovering.lock().await.remove(&key);
-        result
+        };
+        self.reenter_held(rec, task, policy, work).await
     }
 
     /// The re-entry of [`Driver::operator_resume`], under the record's

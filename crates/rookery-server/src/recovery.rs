@@ -255,6 +255,29 @@ impl Driver {
         incident: IncidentReport,
         note: Option<String>,
     ) -> Result<RecoveryOutcome, ServerError> {
+        self.start(task, incident, note, true).await
+    }
+
+    /// [`Driver::run_with_note`] for a cap handover (spec 7.8): fenced and
+    /// counted like a failover, but no health incident is recorded (a cap is
+    /// no quota failure of the account; dispatch's own cap path records
+    /// none either).
+    pub(crate) fn hand_over_capped<'a>(
+        &'a self,
+        task: &'a Task,
+        incident: IncidentReport,
+        note: Option<String>,
+    ) -> BoxedOutcome<'a> {
+        Box::pin(self.start(task, incident, note, false))
+    }
+
+    async fn start(
+        &self,
+        task: &Task,
+        incident: IncidentReport,
+        note: Option<String>,
+        record_incident: bool,
+    ) -> Result<RecoveryOutcome, ServerError> {
         let s = &self.sched;
         if incident.class == FailureClass::ContentRefusal {
             return Err(ServerError::conflict(
@@ -280,7 +303,7 @@ impl Driver {
             in_place: None,
             updated_at: s.clock.now(),
         };
-        self.begin(task, rec, true).await
+        self.begin(task, rec, record_incident).await
     }
 
     /// [`Driver::run`] behind a boxed future. The scheduler's failure handler
@@ -346,11 +369,11 @@ impl Driver {
         let s = &self.sched;
         // Keyed by the generation this recovery will own, so the failure of the
         // replacement it launches (generation + 1) is not swallowed by it.
-        let key = (task.id, task.generation.saturating_add(1));
-        if !s.recovering.lock().await.insert(key) {
+        // Released when dropped, also if this future is cancelled.
+        let Some(key) = s.claim_recovering((task.id, task.generation.saturating_add(1))) else {
             return Ok(RecoveryOutcome::Superseded);
-        }
-        let result = async {
+        };
+        let result: Result<RecoveryOutcome, ServerError> = async {
             match s.store.begin_recovery(&rec, task.generation).await {
                 Ok(()) => {}
                 Err(StoreError::Conflict(_)) => return Ok(RecoveryOutcome::Superseded),
@@ -390,7 +413,7 @@ impl Driver {
             self.drive(rec).await
         }
         .await;
-        s.recovering.lock().await.remove(&key);
+        drop(key);
         result
     }
 
@@ -407,13 +430,10 @@ impl Driver {
         if rec.state.is_terminal() {
             return Ok(RecoveryOutcome::Superseded);
         }
-        let key = (task_id, rec.generation);
-        if !s.recovering.lock().await.insert(key) {
+        let Some(_key) = s.claim_recovering((task_id, rec.generation)) else {
             return Ok(RecoveryOutcome::Superseded);
-        }
-        let result = self.drive(rec).await;
-        s.recovering.lock().await.remove(&key);
-        result
+        };
+        self.drive(rec).await
     }
 
     /// Persist `next` as the following step of `rec` and apply the halt seam.
@@ -1465,6 +1485,10 @@ impl Driver {
                                 ),
                             )
                             .await;
+                            // Delivered like any message: queued behind the
+                            // replacement's first turn, or now if that turn
+                            // already ended.
+                            s.wake_worker(worker).await;
                         }
                         Err(e) => {
                             s.drop_ack(attempt.attempt).await;
@@ -1895,6 +1919,19 @@ impl Driver {
         self.replace_lead_dyn(run, old, incident, note, true, None)
     }
 
+    /// [`Driver::replace_lead_boxed`] for a lead whose account its operator
+    /// cap closed (spec 7.8): fenced and counted against the lead
+    /// replacement cap like a failure, but no health incident is recorded.
+    pub(crate) fn hand_over_capped_lead<'a>(
+        &'a self,
+        run: &'a Run,
+        old: WorkerId,
+        incident: IncidentReport,
+        note: Option<String>,
+    ) -> BoxedOutcome<'a> {
+        Box::pin(self.replace_lead_inner(run, old, incident, note, (false, true), None))
+    }
+
     /// Boxed: a lead replacement recurses through the recovery transaction.
     fn replace_lead_dyn<'a>(
         &'a self,
@@ -1905,7 +1942,7 @@ impl Driver {
         automatic: bool,
         restart: Option<(Worker, RecoveryRecord)>,
     ) -> BoxedOutcome<'a> {
-        Box::pin(self.replace_lead_inner(run, old, incident, note, automatic, restart))
+        Box::pin(self.replace_lead_inner(run, old, incident, note, (automatic, automatic), restart))
     }
 
     async fn replace_lead_inner(
@@ -1914,12 +1951,12 @@ impl Driver {
         old: WorkerId,
         incident: IncidentReport,
         note: Option<String>,
-        automatic: bool,
+        (record_incident, capped): (bool, bool),
         restart: Option<(Worker, RecoveryRecord)>,
     ) -> Result<RecoveryOutcome, ServerError> {
         // An automatic replacement (an observed failure) records the
-        // incident and counts against the cap; a requested one does neither.
-        let (record_incident, capped) = (automatic, automatic);
+        // incident and counts against the cap; a requested one does neither;
+        // a cap handover counts but records nothing.
         let s = &self.sched;
         if incident.class == FailureClass::ContentRefusal {
             return Err(ServerError::conflict(

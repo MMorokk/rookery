@@ -62,7 +62,8 @@ use rookery_core::{
         adapter::{
             AdapterEvent, AdapterEventStream, ApprovalResponse, DeliveryOutcome, FailureAction,
             FailureClass, LaunchRequest, McpServerSpec, MessageDelivery, PermissionMode,
-            SessionControl, ShutdownMode, TurnInput, TurnOutcome, UsageReport, WorkerAssignment,
+            SessionControl, SessionHealth, ShutdownMode, TurnInput, TurnOutcome, UsageReport,
+            WorkerAssignment,
         },
         runtime::{
             BoundLauncher, CheckoutIsolation, CleanupMode, CommandSpec, ExitReport,
@@ -298,8 +299,41 @@ pub(crate) struct LiveWorker {
     /// resumed session only debits its growth).
     pub(crate) totals: Option<UsageVector>,
     pub(crate) broker_task: Option<tokio::task::JoinHandle<()>>,
+    /// Serializes message delivery to this worker with the start of its
+    /// handover: a handover begins only while no delivery is under way and
+    /// the session is idle, and no delivery passes the gate after it.
+    pub(crate) delivery: Arc<Mutex<()>>,
     #[cfg(unix)]
     _broker_listener: Option<Arc<tokio::net::UnixListener>>,
+}
+
+/// A worker's handover state, the one record every delivery path consults
+/// ([`Scheduler::deliver_pending_messages`]; spec 7.8, 7.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handover {
+    /// A handover of the worker is running: nothing is delivered to it
+    /// until the handover settles.
+    Pending,
+    /// A cap handover was declined or failed (or none is allowed): its
+    /// messages stay pending while the cap stands. The warning was emitted
+    /// once; the hold lifts with the cap.
+    Held,
+}
+
+/// A `(task, generation)` key held in [`Scheduler::recovering`]. Dropping
+/// it releases the key, also when the future holding it is cancelled.
+pub(crate) struct RecoveringKey<'a> {
+    set: &'a std::sync::Mutex<HashSet<(TaskId, u64)>>,
+    key: (TaskId, u64),
+}
+
+impl Drop for RecoveringKey<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
 }
 
 /// Authoritative scheduler owning live worker supervision and resource dispatch.
@@ -321,7 +355,7 @@ pub struct Scheduler {
     /// Persisted quota-bucket health (replaces the in-memory paused set).
     pub(crate) health: Arc<Registry>,
     /// Tasks whose recovery is being driven in this process.
-    pub(crate) recovering: Mutex<HashSet<(TaskId, u64)>>,
+    pub(crate) recovering: std::sync::Mutex<HashSet<(TaskId, u64)>>,
     /// Launch acknowledgements awaited by recovery drivers (ruling R20).
     acks: Mutex<HashMap<AttemptId, Arc<tokio::sync::Notify>>>,
     /// Current lead per run after a lead replacement (spec 7.3).
@@ -384,6 +418,8 @@ pub struct Scheduler {
     proxy_fallbacks: Arc<std::sync::Mutex<HashSet<WorkerId>>>,
     /// Workers whose provider traffic goes through the proxy.
     proxied: std::sync::Mutex<HashSet<WorkerId>>,
+    /// Workers with a handover running or a cap hold (see [`Handover`]).
+    handovers: std::sync::Mutex<HashMap<WorkerId, Handover>>,
 }
 
 /// Breaker trips in one turn after which a lead's turn is cancelled and the
@@ -444,7 +480,7 @@ impl Scheduler {
             live_workers: Mutex::new(HashMap::new()),
             run_policies: Mutex::new(HashMap::new()),
             health,
-            recovering: Mutex::new(HashSet::new()),
+            recovering: std::sync::Mutex::new(HashSet::new()),
             acks: Mutex::new(HashMap::new()),
             lead_gates: Mutex::new(HashMap::new()),
             review_gates: Mutex::new(HashMap::new()),
@@ -473,6 +509,7 @@ impl Scheduler {
             account_proxy: std::sync::Mutex::new(None),
             proxy_fallbacks: Arc::new(std::sync::Mutex::new(HashSet::new())),
             proxied: std::sync::Mutex::new(HashSet::new()),
+            handovers: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1169,6 +1206,8 @@ impl Scheduler {
         assigned.route = Some(route.clone());
         assigned.attempts = 1;
         self.store.update_task(&assigned, TaskState::Queued).await?;
+        // Test seam: a cap set between the selection and the launch.
+        self.pause_at("planner-launch").await;
         if let Err(error) = self
             .launch_worker_for_task_with_id(
                 &run,
@@ -1185,12 +1224,20 @@ impl Scheduler {
             .await
         {
             self.release_reservations(&reservation_ids).await;
+            // A cap that changed since the selection is no failure (spec
+            // 7.8): the planning task is withdrawn and planning waits, as
+            // when no route qualifies.
+            let refused = is_cap_refusal(&error);
             let _ = self
                 .store
                 .transition_task(
                     assigned.id,
                     TaskState::Assigned,
-                    TaskState::Failed,
+                    if refused {
+                        TaskState::Canceled
+                    } else {
+                        TaskState::Failed
+                    },
                     self.clock.now(),
                 )
                 .await;
@@ -1203,6 +1250,10 @@ impl Scheduler {
                     let _ = self.store.update_plan(&plan, expected).await;
                 }
                 self.plans.lock().await.debates.insert(plan_id, saved);
+            }
+            if refused {
+                self.planner_capacity_wait(run_id, &error.message).await?;
+                return Ok(PlannerDispatch::Blocked(error.message));
             }
             let _ = self
                 .events
@@ -1354,8 +1405,7 @@ impl Scheduler {
         // A recovery persisted in a transient state with no driver in this
         // process (daemon restart) resumes from its recorded state.
         for t in tasks.iter().filter(|t| !t.state.is_terminal()) {
-            if self.recovering.lock().await.contains(&(t.id, t.generation))
-                || self.halted.lock().await.contains(&t.id)
+            if self.is_recovering((t.id, t.generation)) || self.halted.lock().await.contains(&t.id)
             {
                 continue;
             }
@@ -2750,6 +2800,7 @@ impl Scheduler {
                 session: None,
                 totals: None,
                 broker_task,
+                delivery: Arc::new(Mutex::new(())),
                 #[cfg(unix)]
                 _broker_listener: broker_listener,
             },
@@ -3013,23 +3064,24 @@ impl Scheduler {
                             if handoff_due && self.hand_off_at_turn_end(&ctx).await {
                                 continue;
                             }
-                            // An operator cap forbids the next turn here: hand the
-                            // pending work over (resilience on or pooled) or hold
-                            // it with a warning, even without a usage report.
+                            // An operator cap forbids the next turn here (spec
+                            // 7.8), even without a usage report. A writer with
+                            // work left hands it over with its task still
+                            // running; any other worker ends its turn, and the
+                            // delivery gate hands it over or holds its messages.
                             if let Some(reason) = self.route_cap_block(&route).await {
-                                if self
-                                    .hold_or_hand_over_capped(
-                                        worker_id,
-                                        run_id,
-                                        &route,
-                                        ctx.task_id,
-                                        ctx.generation,
-                                        &reason,
-                                    )
-                                    .await
-                                {
-                                    continue;
+                                let handed_over = ctx.role_kind.is_writer()
+                                    && !ctx.review
+                                    && self.may_hand_over(run_id, &route).await
+                                    && !self.undelivered_messages(worker_id).await.is_empty()
+                                    && self.start_cap_handover(&ctx, &reason).await;
+                                if !handed_over {
+                                    self.finish_worker_turn_success(&ctx).await;
+                                    if self.lead_wake_due(worker_id).await {
+                                        self.deliver_pending_messages(worker_id).await;
+                                    }
                                 }
+                                continue;
                             }
                             if let Some(bucket) = self.route_bucket(&route).await {
                                 let _ = self.health.mark_healthy(&bucket).await;
@@ -3129,6 +3181,13 @@ impl Scheduler {
     }
 
     async fn finish_worker_turn_success(self: &Arc<Self>, ctx: &WorkerCtx) {
+        self.release_turn(ctx).await;
+        self.complete_turn(ctx).await;
+    }
+
+    /// The end of a successful turn, task aside: the launch's holds settled,
+    /// the worker `Idle`.
+    async fn release_turn(self: &Arc<Self>, ctx: &WorkerCtx) {
         let (run_id, worker_id, task_id) = (ctx.run_id, ctx.worker_id, ctx.task_id);
         let now = self.clock.now();
         // Settle once: observed Spend/Quota consumed, the rest and the slots
@@ -3179,7 +3238,13 @@ impl Scheduler {
                 sched.resume_deferred_reviews(run_id).await;
             });
         }
+    }
 
+    /// The task of a finished turn completes, unless a criterion blocks it
+    /// or a recovery fenced the worker.
+    async fn complete_turn(self: &Arc<Self>, ctx: &WorkerCtx) {
+        let (run_id, task_id) = (ctx.run_id, ctx.task_id);
+        let now = self.clock.now();
         // Complete task if still Running (if worker already called submit_result, it's PendingReview).
         // A worker fenced by a recovery (older generation) never completes it.
         if let Ok(t) = self.store.get_task(task_id).await {
@@ -3890,29 +3955,12 @@ impl Scheduler {
     }
 
     /// Wake an idle worker when a durable message arrives in its inbox.
+    /// Delivery goes through the one gate of
+    /// [`Self::deliver_pending_messages`]; a handover it starts runs in the
+    /// background, so the sender never waits for it.
     pub async fn wake_worker(self: &Arc<Self>, worker_id: WorkerId) {
         if !self.wake_permitted(worker_id).await {
             return;
-        }
-        // An idle worker on an account its operator cap forbids starts no
-        // new turn there (spec 7.8): its work is handed over, or held with a
-        // warning (final review 4, C1).
-        if let Ok(w) = self.store.get_worker(worker_id).await {
-            if w.state == WorkerState::Idle {
-                if let (Some(route), Some(task_id)) = (w.route.clone(), w.task_id) {
-                    if let Some(reason) = self.route_cap_block(&route).await {
-                        let generation = match self.store.get_task(task_id).await {
-                            Ok(t) => t.generation,
-                            Err(_) => return,
-                        };
-                        self.hold_or_hand_over_capped(
-                            worker_id, w.run_id, &route, task_id, generation, &reason,
-                        )
-                        .await;
-                        return;
-                    }
-                }
-            }
         }
         let _ = self.deliver_pending_messages(worker_id).await;
     }
@@ -3923,78 +3971,290 @@ impl Scheduler {
         self.cap_block(&profile).await
     }
 
-    /// A persistent worker whose route's operator cap forbids new turns has
-    /// pending messages. With resilience on, or a pooled profile, its work is
-    /// handed over like an early handoff (spec 7.9); otherwise the messages
-    /// stay pending and a warning names the cap. A running turn is never cut
-    /// off: this runs only between turns. Returns whether it was handed over.
-    async fn hold_or_hand_over_capped(
-        self: &Arc<Self>,
-        worker_id: WorkerId,
-        run_id: RunId,
-        route: &RouteId,
-        task_id: TaskId,
-        generation: u64,
-        reason: &str,
-    ) -> bool {
-        let held = self.undelivered_messages(worker_id).await.len();
-        if held == 0 {
-            return false;
-        }
+    /// Whether a worker of `run_id` on `route` may be handed over to another
+    /// route: resilience on, or a pooled profile (ruling R21).
+    async fn may_hand_over(&self, run_id: RunId, route: &RouteId) -> bool {
         let resilience = match self.store.get_run(run_id).await {
             Ok(run) => self.resilience_for(&run).await.unwrap_or_default(),
             Err(_) => ResiliencePolicy::default(),
         };
-        let pooled = match self.route_profile(route).await {
+        if resilience.enabled {
+            return true;
+        }
+        match self.route_profile(route).await {
             Some(p) => self.is_pooled(&p).await,
             None => false,
-        };
-        let evidence = format!("operator cap: {reason}; turn finished, work handed over");
-        let lead = self
-            .store
-            .get_worker(worker_id)
+        }
+    }
+
+    fn handovers_lock(&self) -> std::sync::MutexGuard<'_, HashMap<WorkerId, Handover>> {
+        self.handovers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn handover_state(&self, worker_id: WorkerId) -> Option<Handover> {
+        self.handovers_lock().get(&worker_id).copied()
+    }
+
+    /// The delivery lock and session of a live worker.
+    async fn delivery_handles(
+        &self,
+        worker_id: WorkerId,
+    ) -> Option<(Arc<Mutex<()>>, Arc<dyn SessionControl>)> {
+        self.live_workers
+            .lock()
             .await
-            .is_ok_and(|w| w.role_kind == RoleKind::Coordinator);
-        if resilience.enabled || pooled {
-            if lead {
-                if self
-                    .hand_off_lead(worker_id, run_id, route, &evidence)
-                    .await
-                {
-                    return true;
+            .get(&worker_id)
+            .map(|l| (Arc::clone(&l.delivery), Arc::clone(&l.control)))
+    }
+
+    /// Claim a `(task, generation)` key in [`Self::recovering`]; `None` when
+    /// another driver holds it. The key is released when the guard drops.
+    pub(crate) fn claim_recovering(&self, key: (TaskId, u64)) -> Option<RecoveringKey<'_>> {
+        let inserted = self
+            .recovering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key);
+        // Lazily: a guard built for a key not inserted would release the
+        // holder's key when dropped.
+        inserted.then(|| RecoveringKey {
+            set: &self.recovering,
+            key,
+        })
+    }
+
+    pub(crate) fn is_recovering(&self, key: (TaskId, u64)) -> bool {
+        self.recovering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key)
+    }
+
+    /// The delivery gate (spec 7.8, 7.9), the one check every delivery and
+    /// wake path passes: called under the worker's delivery lock with
+    /// messages pending. Delivery holds when
+    /// - a handover of the worker is pending, or
+    /// - its route's operator cap forbids a new turn, whatever the store
+    ///   state says. Between turns (worker `Idle`, session idle) the first
+    ///   such hold hands a lead or a writer over in the background
+    ///   (resilience on or pooled) or, when no handover is allowed, holds
+    ///   the messages with one warning naming the cap. A worker whose turn
+    ///   is not released yet is decided at its turn end.
+    ///
+    /// A cap hold lifts once the cap no longer blocks.
+    async fn delivery_held(
+        self: &Arc<Self>,
+        worker_id: WorkerId,
+        control: &Arc<dyn SessionControl>,
+    ) -> bool {
+        let state = self.handover_state(worker_id);
+        if state == Some(Handover::Pending) {
+            return true;
+        }
+        let Ok(w) = self.store.get_worker(worker_id).await else {
+            return false;
+        };
+        let Some(route) = w.route.clone() else {
+            return false;
+        };
+        let Some(reason) = self.route_cap_block(&route).await else {
+            if state == Some(Handover::Held) {
+                self.handovers_lock().remove(&worker_id);
+            }
+            return false;
+        };
+        if state == Some(Handover::Held) {
+            return true;
+        }
+        let between_turns =
+            w.state == WorkerState::Idle && matches!(control.health().await, SessionHealth::Idle);
+        if !between_turns {
+            return true;
+        }
+        let movable = w.role_kind == RoleKind::Coordinator || w.role_kind.is_writer();
+        if movable && self.may_hand_over(w.run_id, &route).await {
+            self.begin_cap_handover(&w, &route, &reason, None).await;
+        } else {
+            self.hold_capped(&w, &route, &reason, None).await;
+        }
+        true
+    }
+
+    /// A writer's turn ended on a capped route with work left:
+    /// [`Self::begin_cap_handover`] under its delivery lock, releasing the
+    /// turn while its task keeps running for the replacement.
+    async fn start_cap_handover(self: &Arc<Self>, ctx: &WorkerCtx, reason: &str) -> bool {
+        let Some((lock, control)) = self.delivery_handles(ctx.worker_id).await else {
+            return false;
+        };
+        let _serial = lock.lock().await;
+        // Never under a running turn (a delivery won the race to it).
+        if !matches!(control.health().await, SessionHealth::Idle) {
+            return false;
+        }
+        let Ok(worker) = self.store.get_worker(ctx.worker_id).await else {
+            return false;
+        };
+        self.begin_cap_handover(&worker, &ctx.route, reason, Some(ctx.clone()))
+            .await
+    }
+
+    /// Mark the worker's handover pending and run it in the background. The
+    /// caller holds the worker's delivery lock and its session is idle, so
+    /// no turn runs and none starts until the handover settles: its drain
+    /// never cuts a turn off. A finished turn (`ctx`) is released first, so
+    /// the worker is never left `Busy`. Idempotent: `false` when a handover
+    /// is already pending (no second coordinator generation, no second
+    /// failover).
+    async fn begin_cap_handover(
+        self: &Arc<Self>,
+        worker: &Worker,
+        route: &RouteId,
+        reason: &str,
+        ctx: Option<WorkerCtx>,
+    ) -> bool {
+        {
+            let mut handovers = self.handovers_lock();
+            if handovers.get(&worker.id) == Some(&Handover::Pending) {
+                return false;
+            }
+            handovers.insert(worker.id, Handover::Pending);
+        }
+        if let Some(ctx) = &ctx {
+            self.release_turn(ctx).await;
+        }
+        tokio::spawn(Arc::clone(self).run_cap_handover_boxed(
+            worker.clone(),
+            route.clone(),
+            reason.to_owned(),
+            ctx,
+        ));
+        true
+    }
+
+    /// [`Self::run_cap_handover`] behind a boxed future: it may reach a
+    /// delivery gate (a blocker note to the lead) that starts another
+    /// handover, and the box breaks that type cycle.
+    fn run_cap_handover_boxed(
+        self: Arc<Self>,
+        worker: Worker,
+        route: RouteId,
+        reason: String,
+        ctx: Option<WorkerCtx>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(self.run_cap_handover(worker, route, reason, ctx))
+    }
+
+    /// The background half of [`Self::begin_cap_handover`]. A lead is
+    /// replaced, a writer's task recovered; either is fenced and counted
+    /// like a failover but records no health incident (a cap is no quota
+    /// failure of the account). It settles the pending state: cleared on
+    /// success; on a decline or error (`NeedsReview`, `Superseded`, an
+    /// error) the messages stay held with one warning, and a finished turn's
+    /// task completes as it would have without the attempt.
+    async fn run_cap_handover(
+        self: Arc<Self>,
+        worker: Worker,
+        route: RouteId,
+        reason: String,
+        ctx: Option<WorkerCtx>,
+    ) {
+        let evidence = format!("operator cap: {reason}; between turns, pending work handed over");
+        let outcome = if worker.role_kind == RoleKind::Coordinator {
+            self.hand_off_lead(&worker, &route, &evidence).await
+        } else {
+            let target = match &ctx {
+                Some(ctx) => Some((ctx.task_id, ctx.generation)),
+                None => match worker.task_id {
+                    Some(t) => self
+                        .store
+                        .get_task(t)
+                        .await
+                        .ok()
+                        .map(|t| (t.id, t.generation)),
+                    None => None,
+                },
+            };
+            match target {
+                Some((task, generation)) => {
+                    self.hand_off(worker.id, &route, task, generation, &evidence, false)
+                        .await
                 }
-            } else if self
-                .hand_off(worker_id, route, task_id, generation, &evidence)
-                .await
-            {
-                return true;
+                None => Err("the worker has no task".into()),
+            }
+        };
+        let declined = match outcome {
+            Ok(RecoveryOutcome::NeedsReview { reason }) => Some(reason),
+            Ok(RecoveryOutcome::Superseded) => Some("another recovery owns the work".into()),
+            Ok(_) => None,
+            Err(e) => Some(e),
+        };
+        match declined {
+            None => {
+                self.handovers_lock().remove(&worker.id);
+            }
+            Some(why) => {
+                if let Some(ctx) = &ctx {
+                    self.complete_turn(ctx).await;
+                }
+                self.hold_capped(&worker, &route, &reason, Some(&why)).await;
             }
         }
+        self.notify_all_active_runs().await;
+    }
+
+    /// Hold a capped worker's messages: they stay pending until the cap
+    /// lifts, and one warning names the cap (and why no handover took
+    /// them).
+    async fn hold_capped(
+        &self,
+        worker: &Worker,
+        route: &RouteId,
+        reason: &str,
+        declined: Option<&str>,
+    ) {
+        self.handovers_lock().insert(worker.id, Handover::Held);
+        let held = self.undelivered_messages(worker.id).await.len();
+        let why = declined
+            .map(|d| format!("; handover declined: {d}"))
+            .unwrap_or_default();
         self.emit_launch_note(
-            run_id,
+            worker.run_id,
             format!(
-                "worker {worker_id} on capped route {route}: {held} message(s) held, no new turn starts there ({reason})"
+                "worker {} on capped route {route}: {held} message(s) held, no new turn starts there ({reason}){why}",
+                worker.id
             ),
         )
         .await;
-        false
     }
 
     /// Attempt to deliver pending durable messages to `worker_id`. Returns true
-    /// if at least one message was handed off to the worker.
-    pub async fn deliver_pending_messages(&self, worker_id: WorkerId) -> bool {
-        let (control, run_id) = {
+    /// if at least one message was handed off to the worker. Every delivery
+    /// passes the gate [`Self::delivery_held`] first.
+    pub async fn deliver_pending_messages(self: &Arc<Self>, worker_id: WorkerId) -> bool {
+        let (control, run_id, delivery) = {
             let guard = self.live_workers.lock().await;
             let Some(live) = guard.get(&worker_id) else {
                 return false;
             };
-            (Arc::clone(&live.control), live.run_id)
+            (
+                Arc::clone(&live.control),
+                live.run_id,
+                Arc::clone(&live.delivery),
+            )
         };
+        // One delivery at a time, serialized with the start of a handover.
+        let _serial = delivery.lock().await;
 
         let Some(mut pending) = self.pending_inbox(worker_id).await else {
             return false;
         };
         if pending.is_empty() {
+            return false;
+        }
+        if self.delivery_held(worker_id, &control).await {
             return false;
         }
 
@@ -6138,34 +6398,60 @@ impl Scheduler {
     /// finished on an account past its handoff point. If work remains (an
     /// undelivered message), run the recovery transaction with the reason
     /// "approaching limit" and return `true`; otherwise the turn completes
-    /// normally and only new turns are routed away.
+    /// normally and only new turns are routed away. It runs in the worker's
+    /// own supervisor with its handover pending, so the delivery gate starts
+    /// no turn meanwhile.
     async fn hand_off_at_turn_end(self: &Arc<Self>, ctx: &WorkerCtx) -> bool {
-        self.hand_off(
-            ctx.worker_id,
-            &ctx.route,
-            ctx.task_id,
-            ctx.generation,
-            "approaching limit: the account reached its handoff point; turn finished, work handed over",
-        )
-        .await
+        if self.undelivered_messages(ctx.worker_id).await.is_empty() {
+            return false;
+        }
+        {
+            let Some((lock, control)) = self.delivery_handles(ctx.worker_id).await else {
+                return false;
+            };
+            let _serial = lock.lock().await;
+            if !matches!(control.health().await, SessionHealth::Idle) {
+                return false;
+            }
+            let mut handovers = self.handovers_lock();
+            if handovers.get(&ctx.worker_id) == Some(&Handover::Pending) {
+                return false;
+            }
+            handovers.insert(ctx.worker_id, Handover::Pending);
+        }
+        let taken = self
+            .hand_off(
+                ctx.worker_id,
+                &ctx.route,
+                ctx.task_id,
+                ctx.generation,
+                "approaching limit: the account reached its handoff point; turn finished, work handed over",
+                true,
+            )
+            .await
+            .is_ok();
+        self.handovers_lock().remove(&ctx.worker_id);
+        taken
     }
 
-    /// Replace an idle lead whose account its operator cap closed (spec 7.3,
-    /// 7.9), like a lead failure: in the background, so the sender of the
-    /// message that woke it never waits for the new lead's acknowledgement.
+    /// Replace a lead whose account its operator cap closed (spec 7.3, 7.9):
+    /// fenced on the coordinator generation it was read at and counted
+    /// against the lead replacement cap, with no health record.
     async fn hand_off_lead(
         self: &Arc<Self>,
-        worker_id: WorkerId,
-        run_id: RunId,
+        worker: &Worker,
         route: &RouteId,
         evidence: &str,
-    ) -> bool {
-        let Some(bucket) = self.route_bucket(route).await else {
-            return false;
-        };
-        let Ok(run) = self.store.get_run(run_id).await else {
-            return false;
-        };
+    ) -> Result<RecoveryOutcome, String> {
+        let bucket = self
+            .route_bucket(route)
+            .await
+            .ok_or_else(|| format!("route {route} has no quota bucket"))?;
+        let run = self
+            .store
+            .get_run(worker.run_id)
+            .await
+            .map_err(|e| e.to_string())?;
         let incident = IncidentReport::new(
             FailureClass::QuotaExhausted,
             Some(bucket),
@@ -6175,30 +6461,17 @@ impl Scheduler {
             Confidence::Typed,
             evidence,
         );
-        let note = self.handoff_note_for(worker_id).await;
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            if let Err(e) = Driver::new(Arc::clone(&this))
-                .replace_lead_boxed(&run, worker_id, incident, note)
-                .await
-            {
-                this.emit_launch_note(
-                    run_id,
-                    format!(
-                        "lead {worker_id} on a capped route was not replaced: {}",
-                        e.message
-                    ),
-                )
-                .await;
-            }
-            this.notify_all_active_runs().await;
-        });
-        true
+        let note = self.handoff_note_for(worker.id).await;
+        Driver::new(Arc::clone(self))
+            .hand_over_capped_lead(&run, worker.id, incident, note)
+            .await
+            .map_err(|e| e.message)
     }
 
-    /// Hand an idle persistent worker's remaining work (an undelivered
-    /// message) over through the recovery transaction; `false` when there is
-    /// nothing to hand over or the task moved on.
+    /// Hand a persistent worker's remaining work (an undelivered message)
+    /// over through the recovery transaction; an error when there is nothing
+    /// to hand over or the task moved on. `record_incident` is false for a
+    /// cap handover (no cooldown, no failure count for the account).
     async fn hand_off(
         self: &Arc<Self>,
         worker_id: WorkerId,
@@ -6206,20 +6479,25 @@ impl Scheduler {
         task_id: TaskId,
         generation: u64,
         evidence: &str,
-    ) -> bool {
+        record_incident: bool,
+    ) -> Result<RecoveryOutcome, String> {
         if self.undelivered_messages(worker_id).await.is_empty() {
-            return false;
+            return Err("nothing left to hand over".into());
         }
-        let Some(bucket) = self.route_bucket(route).await else {
-            return false;
-        };
-        let Ok(mut task) = self.store.get_task(task_id).await else {
-            return false;
-        };
+        let bucket = self
+            .route_bucket(route)
+            .await
+            .ok_or_else(|| format!("route {route} has no quota bucket"))?;
+        let task = self
+            .store
+            .get_task(task_id)
+            .await
+            .map_err(|e| e.to_string())?;
         if task.generation != generation || task.state != TaskState::Running {
-            return false;
+            return Err(format!(
+                "task {task_id} is no longer running on this worker"
+            ));
         }
-        task.generation = generation;
         let incident = IncidentReport::new(
             FailureClass::QuotaExhausted,
             Some(bucket),
@@ -6230,11 +6508,14 @@ impl Scheduler {
             evidence,
         );
         let note = self.handoff_note_for(worker_id).await;
-        let outcome = Driver::new(Arc::clone(self))
-            .run_boxed(&task, incident, note)
-            .await;
+        let driver = Driver::new(Arc::clone(self));
+        let outcome = if record_incident {
+            driver.run_boxed(&task, incident, note).await
+        } else {
+            driver.hand_over_capped(&task, incident, note).await
+        };
         self.notify_all_active_runs().await;
-        outcome.is_ok()
+        outcome.map_err(|e| e.message)
     }
 
     /// Whether a held reservation belongs to an in-flight recovery attempt
