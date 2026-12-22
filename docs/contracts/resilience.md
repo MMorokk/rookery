@@ -739,8 +739,9 @@ re-enters with no checkpoint, no handoff note and no workspace: the
 replacement starts fresh from the base, and the parked worktree stays on
 disk; the saved checkpoint, if any, is deleted once the re-entry wins its
 fence. Both flags together are a 400; either flag on any other recovery is a
-409, except `continue_in_place` on a recovery already continuing in place
-that parked again (deadline, unauthorized route). A plain resume of a
+409, except on a recovery already continuing in place: at `Waiting{Deadline}`
+either flag applies, and its capacity wait takes `discard_work` (a route that
+is no longer authorized quarantines to `NeedsReview`). A plain resume of a
 recovery continuing in place is a 409 naming both exits; a capacity wait is
 re-evaluated.
 

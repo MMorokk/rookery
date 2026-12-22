@@ -69,9 +69,11 @@ read (Task 6 deferred items).
      handoff note is dropped.
 
    The flags are mutually exclusive. They are refused for a lead handover
-   and for any recovery that is not quarantined, except that a recovery
-   already continuing in place and parked again (deadline, route no longer
-   authorized) takes `--continue-in-place` (with `--extend-minutes`). A
+   and for any recovery that is not quarantined, except one already
+   continuing in place: parked at its deadline (its only route stayed
+   blocked) it takes either flag (with `--extend-minutes`), and its capacity
+   wait takes `--discard-work`. (A route that is no longer authorized
+   quarantines to needs review, where both flags apply anyway.) A
    plain `recovery resume` of a recovery continuing in place is refused
    (409 naming both exits): it would capture a checkpoint next to the
    adopted worktree. A capacity wait is simply re-evaluated. The scheduler

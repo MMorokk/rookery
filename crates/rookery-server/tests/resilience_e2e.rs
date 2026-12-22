@@ -11030,6 +11030,84 @@ mod c1_checkpoint_gate {
         );
     }
 
+    /// Final review R1: a recovery continuing in place whose only route
+    /// stays blocked parks (at its deadline, or in a capacity wait). The
+    /// refusal of a plain resume names `--discard-work`: it must work there,
+    /// and the task proceeds fresh from the base on a route that qualifies.
+    async fn discard_from_a_parked_in_place_recovery(max_minutes: u32, deadline: bool) {
+        let mut setup = Setup::new(
+            vec![
+                claude("a", "acct-a", 1, "progress-hold"),
+                codex("b", 5, "ok"),
+            ],
+            enabled(),
+        );
+        setup.max_minutes = max_minutes;
+        let (h, run, task, old) = quarantined_in(setup).await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        block_route_a(&h, run, true).await;
+        let (status, body) = op(
+            &h.state,
+            "POST",
+            &resume_uri(run, task),
+            Some(json!({"continue_in_place": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let parked = h
+            .wait_recovery(task, |s| match s {
+                RecoveryState::Waiting { reason, .. } => {
+                    *reason
+                        == if deadline {
+                            RecoveryWait::Deadline
+                        } else {
+                            RecoveryWait::Capacity
+                        }
+                }
+                _ => false,
+            })
+            .await;
+        assert!(parked.in_place.is_some(), "{parked:?}");
+        let (status, body) = op(
+            &h.state,
+            "POST",
+            &resume_uri(run, task),
+            Some(json!({"discard_work": true, "extend_minutes": 30})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        h.wait_run(run, RunState::Completed).await;
+        assert_eq!(h.task(task).await.state, TaskState::Complete);
+        let rec = h.recovery(task).await.unwrap();
+        assert!(
+            rec.in_place.is_none() && rec.checkpoint.is_none(),
+            "{rec:?}"
+        );
+        let workers = task_workers(&h.state, run, task).await;
+        let last = workers.last().unwrap();
+        assert_eq!(last.route, Some(route_id("b")), "never the blocked route");
+        assert_ne!(last.workspace, old.workspace);
+        assert!(!workspace_root(&h.state, last)
+            .await
+            .join("work.txt")
+            .exists());
+        assert_eq!(
+            std::fs::read_to_string(workspace_root(&h.state, &old).await.join("work.txt")).unwrap(),
+            REAL_SHAPED,
+            "the parked worktree stays on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_work_from_an_in_place_deadline_park() {
+        discard_from_a_parked_in_place_recovery(1, true).await;
+    }
+
+    #[tokio::test]
+    async fn discard_work_from_an_in_place_capacity_wait() {
+        discard_from_a_parked_in_place_recovery(30, false).await;
+    }
+
     /// Final review N1: after an in-place launch fails, no worker is
     /// assigned, but the record still names the worktree: a retry of
     /// `--continue-in-place` uses it (it used to answer "no worktree").

@@ -128,27 +128,19 @@ impl Driver {
                 rec.state
             )));
         }
-        // A recovery already continuing in place may also be parked by its
-        // deadline or an unauthorized route: `--continue-in-place` (with
-        // `--extend-minutes`) is its way on, like from needs review.
-        let in_place_parked = rec.in_place.is_some() && is_parked(&rec.state);
+        // A recovery already continuing in place can also park at its deadline
+        // (its only route stayed blocked): both exits apply there, as from
+        // needs review. Its capacity wait also takes `--discard-work`, so a
+        // route that never comes back is not a dead end (final review R1).
+        let in_place_exit = rec.in_place.is_some()
+            && (is_parked(&rec.state) || (capacity && work == ResumeWork::DiscardWork));
         if work != ResumeWork::Checkpoint
-            && ((!matches!(rec.state, RecoveryState::NeedsReview { .. })
-                && !(work == ResumeWork::ContinueInPlace && in_place_parked))
+            && ((!matches!(rec.state, RecoveryState::NeedsReview { .. }) && !in_place_exit)
                 || rec.role_kind == Some(RoleKind::Coordinator))
         {
             return Err(ServerError::conflict(format!(
                 "`--continue-in-place` and `--discard-work` apply only to a quarantined (needs review) task recovery; task {task_id} is {:?}",
                 rec.state
-            )));
-        }
-        // Final review N1: a parked recovery continuing in place has no
-        // checkpoint; a plain resume would capture one next to the adopted
-        // worktree. Refused before anything changes: the operator picks an
-        // exit. (A capacity wait is re-evaluated, still in place.)
-        if work == ResumeWork::Checkpoint && rec.in_place.is_some() && !capacity {
-            return Err(ServerError::conflict(format!(
-                "task {task_id} continues in place on its original worktree: resume with `--continue-in-place` (add `--extend-minutes` if the deadline passed) or `--discard-work`"
             )));
         }
         if task.state.is_terminal() {
@@ -162,6 +154,15 @@ impl Driver {
             return Err(ServerError::conflict(format!(
                 "run {} is {:?}: resume the run first (`rookery resume {}`)",
                 run.id, run.state, run.id
+            )));
+        }
+        // Final review N1: a parked recovery continuing in place has no
+        // checkpoint; a plain resume would capture one next to the adopted
+        // worktree. Refused before anything changes: the operator picks an
+        // exit. (A capacity wait is re-evaluated, still in place.)
+        if work == ResumeWork::Checkpoint && rec.in_place.is_some() && !capacity {
+            return Err(ServerError::conflict(format!(
+                "task {task_id} continues in place on its original worktree: resume with `--continue-in-place` (add `--extend-minutes` if the deadline passed) or `--discard-work`"
             )));
         }
         let run = match extend_minutes.filter(|m| *m > 0) {
@@ -190,7 +191,7 @@ impl Driver {
                 deadline.to_rfc3339()
             )));
         }
-        if capacity {
+        if capacity && work == ResumeWork::Checkpoint {
             return self.resume(task_id).await.map(OperatorOutcome::Done);
         }
         if rec.role_kind == Some(RoleKind::Coordinator) {
