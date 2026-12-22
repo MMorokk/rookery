@@ -70,3 +70,26 @@ The ignored tests in `tests/live/adapters.rs` require explicit opt-in via
 * `disposable_qwen_turn` requires ROOKERY_LIVE_LOCAL=1 and ROOKERY_LIVE_QWEN.
   It uses a fresh temporary home and a fixed one-line prompt on a private
   Ollama instance serving qwen3.5:4b. Run only on an isolated test machine.
+
+## Error classification
+
+`rookery_adapters::classify_error(harness, payload, now)` returns the
+`FailureClass` and, for `RateLimited`, `QuotaExhausted`,
+`ApiBudgetExhausted` and `ModelRetired`, an `IncidentReport`. Structured
+fields (HTTP `status`, error `type`/`code`, `retry_after` or a `Retry-After`
+header, `resets_in_seconds`, `resets_at`) give `Confidence::Typed` and may set
+`retry_after` (validated by `parse_retry_after`). Message text gives
+`Confidence::Heuristic` and never sets `retry_after`. A bare 429 is
+`RateLimited`, never `QuotaExhausted`. Sessions stream every incident (typed or heuristic),
+immediately before the matching `Error`, with the assignment's provider and
+account as the bucket (model scope for `ModelRetired`). Heuristic incidents
+carry no `retry_after`.
+
+Live gate unverified for every harness: the error field names above are
+implemented against the fake-driver fixture and the providers' documented
+HTTP error conventions, not captured from real Claude Code, Codex,
+Antigravity, Qwen Code or OpenCode output. The fixture's `--mode` values
+(`ratelimit-seconds`, `ratelimit-date`, `quota-typed`, `context`, `refusal`,
+`outage`, `silent-exit`, `usage-threshold:<fraction>`) are set with
+`ROOKERY_FIXTURE`. `usage-threshold` only reports `quota_used_fraction` in the
+turn usage; no adapter or scheduler consumes it yet.

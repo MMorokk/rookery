@@ -16,7 +16,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
-repository = "https://example.invalid/rookery"
+repository = "https://github.com/MMorokk/rookery"
 publish = false
 
 # Versions shared by every crate. Crates inherit with `{ workspace = true }`
@@ -57,6 +57,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29.0"
 futures = "0.3.34"
 ratatui = "0.30.2"
+proptest = "1.12.0"
 reqwest = { version = "0.13.5", default-features = false }
 rmcp = "3.15.0"
 rust-embed = "8.14.0"
@@ -65,6 +66,8 @@ tempfile = "3.27.0"
 rustix = "1.1.6"
 tower = "0.5.3"
 tower-http = "0.7.1"
+# Zeroes secrets held in memory on drop (account proxy, ruling R6).
+zeroize = "1.9.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

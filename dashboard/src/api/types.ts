@@ -671,3 +671,131 @@ export interface LogsResponse {
   events: EventRecord[];
   next_after: number;
 }
+
+// ---- Resilience operator surfaces (Task 12) ---------------------------------
+
+/** How a reset or wake time is known: reported, predicted, or not at all. */
+export type ResetLabel = "provider" | "estimated" | "unknown";
+
+export type BucketState = "healthy" | "cooling_down" | "exhausted" | "circuit_open";
+
+export interface ProxyCompatView {
+  state: "verified" | "unverified" | "incompatible";
+  reason: string;
+}
+
+export interface RouteHealth {
+  route: string;
+  profile: string;
+  provider: string | null;
+  harness: string | null;
+  account: string | null;
+  model: string | null;
+  billing: string;
+  state: BucketState;
+  until: string | null;
+  reset: ResetLabel;
+  evidence: string | null;
+  cap_bp: number | null;
+  used_bp: number | null;
+  unenforced: boolean;
+  cap_unenforceable: boolean;
+  pool: string | null;
+  proxy: ProxyCompatView | null;
+}
+
+export interface RoutesHealth {
+  routes: RouteHealth[];
+}
+
+export interface PoolMemberView {
+  profile: string;
+  priority: number;
+  harness: string | null;
+  account: string | null;
+  cap_bp: number | null;
+  switch_point_bp: number | null;
+  used_bp: number | null;
+  state: BucketState;
+  until: string | null;
+  reset: ResetLabel;
+  proxy: ProxyCompatView | null;
+}
+
+export interface PoolView {
+  name: string;
+  provider: string;
+  switch_threshold_bp: number;
+  in_session: boolean;
+  terms_acknowledged: boolean;
+  tier1_active: boolean;
+  tier1_reason: string;
+  members: PoolMemberView[];
+}
+
+export interface PoolList {
+  pools: PoolView[];
+}
+
+export type RunHealthSummary =
+  "healthy" | "degraded" | "blocked-on-dependencies" | "waiting-user" | "completed";
+
+/** Serde external tagging of the daemon's recovery state machine. */
+export type RecoveryState =
+  | "draining"
+  | "checkpointed"
+  | "reserved"
+  | "restoring"
+  | "done"
+  | { waiting: { wake_at: string | null; reason: string } }
+  | { needs_review: { reason: string } };
+
+export interface RecoveryView {
+  task_id: string;
+  title: string;
+  task_state: TaskState;
+  generation: number;
+  state: RecoveryState;
+  from_route: string;
+  to_route: string | null;
+  tier: string;
+  incident: string;
+  evidence: string;
+  wake_at: string | null;
+  wake: ResetLabel;
+  blocked_reason: string | null;
+  resumable: boolean;
+}
+
+export interface ReviewWaitView {
+  task_id: string;
+  commit: string | null;
+  reason: string;
+}
+
+export interface RunRecovery {
+  run_id: string;
+  summary: RunHealthSummary;
+  deadline: string | null;
+  recoveries: RecoveryView[];
+  review_waits: ReviewWaitView[];
+  failovers: number;
+  coordinator_generation: number;
+}
+
+export interface ResumeRecoveryRequest {
+  extend_minutes?: number;
+}
+
+export type RecoveryActionOutcome =
+  | { kind: "resumed"; route: string; tier: string; worker: string }
+  | { kind: "waiting"; wake_at: string | null; reason: string }
+  | { kind: "needs_review"; reason: string }
+  | { kind: "abandoned" }
+  | { kind: "superseded" }
+  | { kind: "started" };
+
+export interface RecoveryActionResponse {
+  outcome: RecoveryActionOutcome;
+  message: string;
+}

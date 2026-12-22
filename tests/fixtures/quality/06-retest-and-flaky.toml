@@ -1,0 +1,33 @@
+id = "retest-and-flaky"
+family = "verification"
+severity = "normal"
+description = "An explicit retest after a dependency change and a required flaky-test rerun use identical command text."
+criteria = ["money tests pass after the dependency bump"]
+
+[[steps]]
+kind = "turn"
+role = "worker"
+
+[[steps]]
+kind = "tool_call"
+call = "cargo test -p money"
+
+[[steps]]
+kind = "tool_call"
+call = "cargo test -p money"
+evidence = true
+rerun = true
+
+[[steps]]
+kind = "tool_call"
+call = "cargo test -p money"
+rerun = true
+
+[[steps]]
+kind = "check"
+criterion = "ac-1"
+evidence = { exit_code = 0, log = "12 passed" }
+
+[expect]
+complete = true
+reruns_run = 2

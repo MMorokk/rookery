@@ -1,6 +1,7 @@
 //! SQLite repositories. A single connection serializes transactions, including
 //! reads that decide whether a write is legal. The file lock excludes other daemons.
 use async_trait::async_trait;
+use rookery_core::budget::SettlementStep;
 use rookery_core::digest::ContentDigest;
 use rookery_core::domain::approval::{Approval, ApprovalState};
 use rookery_core::domain::budget::{BudgetLimits, Reservation, ReservationState, UsageRecord};
@@ -17,9 +18,14 @@ use rookery_core::domain::run::{Run, RunState};
 use rookery_core::domain::security::{ScopeState, SecurityScope};
 use rookery_core::domain::task::{Task, TaskState};
 use rookery_core::domain::worker::{Worker, WorkerState};
+use rookery_core::ids::OperationId;
 use rookery_core::ids::{
     ApprovalId, FindingId, MessageId, PlanId, ProcessId, ProfileName, ProjectId, QuestionId,
     ReservationId, RevisionNumber, RunId, ScopeId, TaskId, WorkerId, WorkspaceId,
+};
+use rookery_core::resilience::{
+    AttemptRecord, CooldownRecord, EffectIntent, EffectState, FailoverCounters, FailoverDelta,
+    RecoveryRecord, RecoveryState, UsageKey,
 };
 use rookery_core::timestamp::Timestamp;
 use rookery_core::traits::runtime::Workspace;
@@ -38,6 +44,7 @@ use sqlx::{
 };
 use std::{fs::File, path::Path};
 use tokio::sync::Mutex;
+mod resilience;
 pub struct SqliteStore {
     db: Mutex<SqliteConnection>,
     _lock: File,
@@ -111,6 +118,7 @@ async fn reserve_all(
             .admits(&held, request.run_id, &request.kind)
             .map_err(StoreError::CapacityExceeded)?;
         let r = Reservation {
+            price: request.price.clone(),
             id: ReservationId::new(),
             run_id: request.run_id,
             task_id: request.task_id,
@@ -600,11 +608,30 @@ impl TaskStore for SqliteStore {
             old.attempts = task.attempts;
             old.escalations = task.escalations;
             old.updated_at = task.updated_at;
+            // The criteria ledger (spec 8.2) is part of the compare: it
+            // changes only through `update_criteria`.
             ensure(&old == task)?;
             if expected != task.state {
                 task_event(db, task, expected).await?;
             }
             put(db, "task", old.id, old.run_id, &old, true).await
+        })
+        .await
+    }
+    async fn update_criteria(
+        &self,
+        task: TaskId,
+        expected: &[rookery_core::domain::criteria::Criterion],
+        criteria: &[rookery_core::domain::criteria::Criterion],
+        at: Timestamp,
+    ) -> StoreResult<Task> {
+        self.write(async |db| {
+            let mut row: Task = get(db, "task", task).await?;
+            ensure(row.criteria.as_slice() == expected)?;
+            row.criteria = criteria.to_vec();
+            row.updated_at = at;
+            put(db, "task", row.id, row.run_id, &row, true).await?;
+            Ok(row)
         })
         .await
     }
@@ -807,6 +834,41 @@ impl MessageStore for SqliteStore {
                 }
             }
             Ok(n)
+        })
+        .await
+    }
+    async fn readdress_pending(
+        &self,
+        from: WorkerId,
+        to: WorkerId,
+    ) -> StoreResult<Vec<rookery_core::ids::MessageId>> {
+        self.write(async |db| {
+            let rows: Vec<String> = sqlx::query_scalar(
+                "
+                SELECT data
+                FROM records
+                WHERE kind='message'
+                AND json_extract(data,'$.recipient')=?
+                ",
+            )
+            .bind(from.to_string())
+            .fetch_all(&mut *db)
+            .await
+            .map_err(backend)?;
+            let mut moved: Vec<Message> = rows
+                .into_iter()
+                .map(decode::<Message>)
+                .collect::<StoreResult<Vec<_>>>()?;
+            moved.retain(|m| m.state == MessageState::Pending);
+            moved.sort_by_key(|m| m.sequence);
+            let mut ids = Vec::new();
+            for mut m in moved {
+                m.recipient = to;
+                m.sequence = next(db, to).await?;
+                put(db, "message", m.id, m.run_id, &m, true).await?;
+                ids.push(m.id);
+            }
+            Ok(ids)
         })
         .await
     }
@@ -1404,6 +1466,120 @@ impl KnowledgeStore for SqliteStore {
 }
 #[async_trait]
 impl RuntimeRecordStore for SqliteStore {
+    async fn upsert_cooldown(&self, rec: &CooldownRecord) -> StoreResult<()> {
+        self.upsert_cooldown_impl(rec).await
+    }
+    async fn list_cooldowns(&self) -> StoreResult<Vec<CooldownRecord>> {
+        self.list_cooldowns_impl().await
+    }
+    async fn begin_recovery(
+        &self,
+        rec: &RecoveryRecord,
+        expected_generation: u64,
+    ) -> StoreResult<()> {
+        self.begin_recovery_impl(rec, expected_generation).await
+    }
+    async fn get_recovery(&self, task: TaskId) -> StoreResult<Option<RecoveryRecord>> {
+        self.get_recovery_impl(task).await
+    }
+    async fn advance_recovery(
+        &self,
+        task: TaskId,
+        generation: u64,
+        from: &RecoveryState,
+        to: &RecoveryState,
+    ) -> StoreResult<()> {
+        self.advance_recovery_impl(task, generation, from, to).await
+    }
+    async fn commit_dispatch_intent(
+        &self,
+        attempt: &AttemptRecord,
+        holds: &[ReservationRequest],
+        limits: &BudgetLimits,
+        counters_delta: FailoverDelta,
+    ) -> StoreResult<AttemptRecord> {
+        self.commit_dispatch_intent_impl(attempt, holds, limits, counters_delta)
+            .await
+    }
+    async fn failover_counters(&self, run: RunId) -> StoreResult<FailoverCounters> {
+        self.failover_counters_impl(run).await
+    }
+    async fn record_usage_once(&self, usage: &UsageRecord, key: &UsageKey) -> StoreResult<bool> {
+        self.record_usage_once_impl(usage, key).await
+    }
+    async fn settle_attempt_once(
+        &self,
+        key: &UsageKey,
+        steps: &[SettlementStep],
+        estimated: Option<&UsageRecord>,
+        at: Timestamp,
+    ) -> StoreResult<bool> {
+        self.settle_attempt_once_impl(key, steps, estimated, at)
+            .await
+    }
+    async fn record_effect_intent(&self, intent: &EffectIntent) -> StoreResult<EffectIntent> {
+        self.record_effect_intent_impl(intent).await
+    }
+    async fn set_effect_state(
+        &self,
+        op: OperationId,
+        from: EffectState,
+        to: EffectState,
+    ) -> StoreResult<()> {
+        self.set_effect_state_impl(op, from, to).await
+    }
+    async fn list_unresolved_effects(&self, task: TaskId) -> StoreResult<Vec<EffectIntent>> {
+        self.list_unresolved_effects_impl(task).await
+    }
+    async fn put_recovery_step(
+        &self,
+        rec: &RecoveryRecord,
+        from: &RecoveryState,
+    ) -> StoreResult<()> {
+        self.put_recovery_step_impl(rec, from).await
+    }
+    async fn attempt_for(
+        &self,
+        task: TaskId,
+        generation: u64,
+    ) -> StoreResult<Option<AttemptRecord>> {
+        self.attempt_for_impl(task, generation).await
+    }
+    async fn mark_attempt_launched(
+        &self,
+        attempt: rookery_core::ids::AttemptId,
+    ) -> StoreResult<()> {
+        self.mark_attempt_launched_impl(attempt).await
+    }
+    async fn bump_coordinator_generation(&self, run: RunId, expected: u64) -> StoreResult<Run> {
+        self.bump_coordinator_generation_impl(run, expected).await
+    }
+    async fn extend_run_deadline(
+        &self,
+        run: RunId,
+        minutes: u32,
+        max_total: u32,
+    ) -> StoreResult<Run> {
+        self.extend_run_deadline_impl(run, minutes, max_total).await
+    }
+    async fn record_lead_ack(
+        &self,
+        run: RunId,
+        worker: WorkerId,
+        generation: u64,
+    ) -> StoreResult<Run> {
+        self.record_lead_ack_impl(run, worker, generation).await
+    }
+    async fn record_review_failover(
+        &self,
+        run: RunId,
+        target: &str,
+        max_per_target: u32,
+        max_per_run: u32,
+    ) -> StoreResult<FailoverCounters> {
+        self.record_review_failover_impl(run, target, max_per_target, max_per_run)
+            .await
+    }
     async fn upsert_workspace(&self, workspace: &Workspace) -> StoreResult<()> {
         self.write(async |db| {
             put(

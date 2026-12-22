@@ -27,14 +27,17 @@ use rookery_core::{
             CreateScopeRequest, DaemonStatus, DaemonStopRequest, DecisionList, DiscoverRequest,
             DiscoverResponse, DoctorCheck, DoctorReport, DryRunReport, DryRunRole,
             EventStreamQuery, LocalModelView, LogsQuery, LogsResponse, MessageAccepted,
-            ModelDoctorRequest, ModelList, OperatorMessageRequest, PlanView, ProfileList,
-            ReauthenticateResponse, RenameProfileRequest, ResolveApprovalRequest, RouteList,
-            RoutingExplanation, RunControlResponse, RunList, RunListQuery, RunStatus, RunUsage,
-            ScopeView, SimulateRoutingRequest, SimulateRoutingResponse, StopReport,
+            ModelDoctorRequest, ModelList, OperatorMessageRequest, PlanView, PoolList, ProfileList,
+            ReauthenticateResponse, RecoveryActionResponse, RenameProfileRequest,
+            ResolveApprovalRequest, ResumeRecoveryRequest, RouteList, RoutesHealth,
+            RoutingExplanation, RunControlResponse, RunList, RunListQuery, RunRecovery, RunStatus,
+            RunUsage, ScopeView, SimulateRecoveryRequest, SimulateRecoveryResponse,
+            SimulateRoutingRequest, SimulateRoutingResponse, StopReport, UsageQuery,
             VerifyProfileResponse, VerifyRouteResponse,
         },
         Ack, API_VERSION, MAX_REQUEST_BYTES,
     },
+    budget::{preflight, Preflight, PreflightInputs, PreflightRole, UsageVector},
     config::{
         EffectivePolicy, InferenceBackend, LocalFallback, LocalModelConfig, ProfileBinding,
         RouteSelection, RuntimeKind,
@@ -135,6 +138,18 @@ pub fn router(state: DaemonState) -> Router {
         .route(paths::APPROVAL_RESOLVE, post(resolve_approval))
         // Live SSE event stream
         .route(paths::EVENTS, get(events_stream))
+        // Resilience operator surfaces (Task 12).
+        .route(paths::ROUTES_HEALTH, get(routes_health))
+        .route(paths::POOLS, get(list_pools))
+        .route(paths::RUN_RECOVERY, get(run_recovery))
+        .route(paths::RUN_TASK_RECOVERY_RESUME, post(resume_recovery))
+        .route(paths::RECOVERY_SIMULATE, post(simulate_recovery))
+        .route(paths::RUN_LEAD_REPLACE, post(replace_lead))
+        .route(paths::RUN_TASK_REVIEWER_REPLACE, post(replace_reviewer))
+        .route(paths::PLAN_REVIEWER_REPLACE, post(replace_plan_reviewer))
+        .route(paths::TASK_CRITERION_WAIVE, post(waive_criterion))
+        .route(paths::TASK_CRITERIA_RECHECK, post(recheck_criteria))
+        .route(paths::TASK_RESUME, post(resume_task))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             operator_auth_middleware,
@@ -381,6 +396,7 @@ async fn add_profile(
                 model_ref: req.model_ref,
                 default_route: None,
                 executable: None,
+                usage_cap: None,
             },
         );
     }
@@ -612,6 +628,7 @@ async fn probe_profile_binding(
         permission_mode: PermissionMode::ReadOnly,
         mcp: None,
         env: Default::default(),
+        account_proxy: None,
     };
 
     let report = adapter
@@ -834,6 +851,7 @@ async fn models_doctor(
             permission_mode: PermissionMode::ReadOnly,
             mcp: None,
             env: Default::default(),
+            account_proxy: None,
         };
         match adapter.discover_models(&launcher, &assignment).await {
             Ok(models) => {
@@ -1055,6 +1073,7 @@ async fn discover_catalog(
         permission_mode: PermissionMode::ReadOnly,
         mcp: None,
         env: Default::default(),
+        account_proxy: None,
     };
 
     let models = match adapter.discover_models(&launcher, &assignment).await {
@@ -1436,6 +1455,11 @@ async fn create_run(
         state: RunState::Pending,
         created_at: now,
         updated_at: now,
+        coordinator_generation: 0,
+        lead_ack: None,
+        // A run is created to execute: once its plan is approved (ruling R26).
+        execute_on_approval: true,
+        deadline_extension_minutes: 0,
     };
 
     state.store.insert_run(&run).await?;
@@ -1496,6 +1520,7 @@ async fn resolve_run_policy(
                 routing: None,
                 plan_review: None,
                 security: None,
+                efficiency: None,
             },
         );
         let policy =
@@ -1556,13 +1581,94 @@ async fn build_dry_run_report(
         }
     }
 
+    let preflight = dry_run_preflight(state, policy, &cfg.machine).await;
+    let headroom = crate::operator_ops::headroom(state, &cfg.machine, policy);
+
     DryRunReport {
         policy: policy.clone(),
         roles,
         base_commit,
         repository: repo_path.map(|p| p.display().to_string()),
         warnings,
+        preflight: Some(preflight),
+        headroom,
     }
+}
+
+/// Preflight inputs for a dry run (spec 8.1): roles and their routes' billing
+/// from trusted config, and per-turn usage measured on this project and
+/// team's earlier runs. Store reads only: no inference, discovery or probing.
+async fn dry_run_preflight(
+    state: &DaemonState,
+    policy: &EffectivePolicy,
+    machine: &rookery_core::config::MachineConfig,
+) -> Preflight {
+    let route_billing = |routes: &[RouteId]| {
+        let configs: Option<Vec<_>> = routes.iter().map(|r| machine.model_routes.get(r)).collect();
+        let Some(first) = configs.as_ref().and_then(|c| c.first().copied()) else {
+            return (None, None);
+        };
+        let all = configs.unwrap_or_default();
+        // Candidates that disagree leave billing or price unknown.
+        let billing = all
+            .iter()
+            .all(|c| c.billing_mode == first.billing_mode)
+            .then_some(first.billing_mode);
+        let price = all
+            .iter()
+            .all(|c| c.api_price == first.api_price)
+            .then(|| first.api_price.clone())
+            .flatten();
+        (billing, price)
+    };
+    let roles = policy
+        .roles
+        .iter()
+        .map(|(name, resolved)| {
+            let (billing, price) = match &resolved.selection {
+                RouteSelection::Fixed { route, .. } => route_billing(std::slice::from_ref(route)),
+                RouteSelection::Auto { candidates } => route_billing(candidates),
+            };
+            PreflightRole {
+                role: name.clone(),
+                // Required reviews stay mandatory (spec 8.2); no role of a
+                // preset is optional work by itself.
+                optional: false,
+                billing,
+                price,
+            }
+        })
+        .collect();
+    let mut prior_turns = Vec::new();
+    let runs = state
+        .store
+        .list_runs(&RunFilter {
+            project: Some(policy.project.clone()),
+            states: Vec::new(),
+            limit: Some(20),
+        })
+        .await
+        .unwrap_or_default();
+    for run in runs.iter().filter(|r| r.team == policy.team) {
+        for u in state.store.list_usage(run.id).await.unwrap_or_default() {
+            if !u.plan_review
+                && !u.cumulative
+                && (u.input_tokens.is_some() || u.output_tokens.is_some())
+            {
+                prior_turns.push(UsageVector::from_record(&u));
+            }
+        }
+    }
+    let resilience = policy.limits.resilience.as_ref().filter(|r| r.enabled);
+    preflight(&PreflightInputs {
+        roles,
+        include_optional: false,
+        context_tokens: None,
+        prior_turns,
+        turns: (1, 3),
+        likely_retries: policy.limits.max_restarts_per_worker,
+        recovery_turns: resilience.map_or(0, |r| r.max_failovers_per_task),
+    })
 }
 
 async fn get_run(
@@ -1650,14 +1756,177 @@ async fn cleanup_run(
 async fn run_usage(
     State(state): State<DaemonState>,
     ApiPath(run_id): ApiPath<RunId>,
+    ApiQuery(query): ApiQuery<UsageQuery>,
 ) -> Result<Json<RunUsage>, ServerError> {
     let _ = state.store.get_run(run_id).await?;
     let records = state.store.list_usage(run_id).await?;
     let reservations = state.store.list_reservations(run_id, None).await?;
+    let breakdown = match query.by {
+        Some(by) => crate::operator_ops::usage_breakdown(&state, run_id, &records, by).await,
+        None => Vec::new(),
+    };
     Ok(Json(RunUsage {
         run_id,
         records,
         reservations,
+        by: query.by,
+        breakdown,
+    }))
+}
+
+// ---- Resilience operator surfaces (Task 12) ---------------------------------
+
+async fn routes_health(State(state): State<DaemonState>) -> Json<RoutesHealth> {
+    Json(crate::operator_ops::routes_health(&state).await)
+}
+
+async fn list_pools(State(state): State<DaemonState>) -> Json<PoolList> {
+    Json(crate::operator_ops::pools(&state).await)
+}
+
+async fn run_recovery(
+    State(state): State<DaemonState>,
+    ApiPath(run_id): ApiPath<RunId>,
+) -> Result<Json<RunRecovery>, ServerError> {
+    Ok(Json(
+        crate::operator_ops::run_recovery(&state, run_id).await?,
+    ))
+}
+
+/// The task, checked to belong to `run_id`.
+async fn run_task(
+    state: &DaemonState,
+    run_id: RunId,
+    task_id: TaskId,
+) -> Result<rookery_core::domain::task::Task, ServerError> {
+    let task = state.store.get_task(task_id).await?;
+    if task.run_id != run_id {
+        return Err(ServerError::not_found(format!(
+            "task `{task_id}` does not belong to run `{run_id}`"
+        )));
+    }
+    Ok(task)
+}
+
+async fn resume_recovery(
+    State(state): State<DaemonState>,
+    ApiPath((run_id, task_id)): ApiPath<(RunId, TaskId)>,
+    ApiJson(req): ApiJson<ResumeRecoveryRequest>,
+) -> Result<Json<RecoveryActionResponse>, ServerError> {
+    run_task(&state, run_id, task_id).await?;
+    use crate::recovery::ResumeWork;
+    let work = match (req.continue_in_place, req.discard_work) {
+        (true, true) => {
+            return Err(ServerError::bad_request(
+                "`continue_in_place` and `discard_work` are mutually exclusive",
+            ))
+        }
+        (true, false) => ResumeWork::ContinueInPlace,
+        (false, true) => ResumeWork::DiscardWork,
+        (false, false) => ResumeWork::Checkpoint,
+    };
+    let outcome = state
+        .scheduler
+        .recovery_driver()
+        .operator_resume(task_id, req.extend_minutes, work)
+        .await?;
+    Ok(Json(crate::operator_ops::operator_response(outcome)))
+}
+
+async fn simulate_recovery(
+    State(state): State<DaemonState>,
+    ApiJson(req): ApiJson<SimulateRecoveryRequest>,
+) -> Result<Json<SimulateRecoveryResponse>, ServerError> {
+    Ok(Json(crate::operator_ops::simulate(&state, &req).await?))
+}
+
+/// Operator lead replacement (carry 2): fenced on the coordinator
+/// generation the operator saw.
+async fn replace_lead(
+    State(state): State<DaemonState>,
+    ApiPath(run_id): ApiPath<RunId>,
+    ApiJson(req): ApiJson<rookery_core::api::operator::ReplaceLeadRequest>,
+) -> Result<Json<RecoveryActionResponse>, ServerError> {
+    let outcome = state
+        .scheduler
+        .recovery_driver()
+        .operator_replace_lead(run_id, req.expected_generation)
+        .await?;
+    Ok(Json(crate::operator_ops::operator_response(outcome)))
+}
+
+/// Operator code-reviewer replacement (carry 2): review gate epoch and the
+/// independent-reviewer exclusions, like the automatic path.
+async fn replace_reviewer(
+    State(state): State<DaemonState>,
+    ApiPath((run_id, task_id)): ApiPath<(RunId, TaskId)>,
+    ApiJson(req): ApiJson<rookery_core::api::operator::ReplaceReviewerRequest>,
+) -> Result<Json<RecoveryActionResponse>, ServerError> {
+    run_task(&state, run_id, task_id).await?;
+    let outcome = state
+        .scheduler
+        .recovery_driver()
+        .operator_replace_code_reviewer(task_id, req.commit)
+        .await?;
+    Ok(Json(crate::operator_ops::action_response(outcome)))
+}
+
+/// Operator plan-reviewer replacement (carry 2): only at the current
+/// revision.
+async fn replace_plan_reviewer(
+    State(state): State<DaemonState>,
+    ApiPath(plan_id): ApiPath<rookery_core::ids::PlanId>,
+    ApiJson(req): ApiJson<rookery_core::api::operator::ReplacePlanReviewerRequest>,
+) -> Result<Json<RecoveryActionResponse>, ServerError> {
+    let outcome = state
+        .scheduler
+        .recovery_driver()
+        .replace_reviewer(
+            crate::recovery::ReviewTarget::Plan(plan_id),
+            crate::recovery::ReviewVersion::Revision(req.revision),
+        )
+        .await?;
+    Ok(Json(crate::operator_ops::action_response(outcome)))
+}
+
+/// Operator waiver of one acceptance criterion (ruling R36): recorded with
+/// its reason, shown as "waived by operator", never "passed".
+async fn waive_criterion(
+    State(state): State<DaemonState>,
+    ApiPath((task_id, criterion)): ApiPath<(TaskId, rookery_core::ids::CriterionId)>,
+    ApiJson(req): ApiJson<rookery_core::api::operator::WaiveCriterionRequest>,
+) -> Result<Json<rookery_core::api::operator::TaskActionResponse>, ServerError> {
+    let (task, message) = state
+        .scheduler
+        .operator_waive_criterion(task_id, &criterion, &req.reason)
+        .await?;
+    Ok(Json(rookery_core::api::operator::TaskActionResponse {
+        task,
+        message,
+    }))
+}
+
+/// Operator recheck of a task's criteria ledger (ruling R36).
+async fn recheck_criteria(
+    State(state): State<DaemonState>,
+    ApiPath(task_id): ApiPath<TaskId>,
+) -> Result<Json<rookery_core::api::operator::TaskActionResponse>, ServerError> {
+    let (task, message) = state.scheduler.operator_recheck(task_id).await?;
+    Ok(Json(rookery_core::api::operator::TaskActionResponse {
+        task,
+        message,
+    }))
+}
+
+/// Operator resume of a parked task (ruling R36).
+async fn resume_task(
+    State(state): State<DaemonState>,
+    ApiPath(task_id): ApiPath<TaskId>,
+) -> Result<Json<rookery_core::api::operator::TaskActionResponse>, ServerError> {
+    let (task, message) = state.scheduler.operator_task_resume(task_id).await?;
+    Ok(Json(rookery_core::api::operator::TaskActionResponse {
+        task,
+        message,
     }))
 }
 
@@ -1840,6 +2109,10 @@ async fn create_plan(
             state: RunState::Pending,
             created_at: now,
             updated_at: now,
+            coordinator_generation: 0,
+            lead_ack: None,
+            execute_on_approval: false,
+            deadline_extension_minutes: 0,
         };
         state.store.insert_run(&run).await?;
         let planning = state

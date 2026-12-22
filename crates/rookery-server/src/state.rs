@@ -67,6 +67,7 @@ impl Default for DaemonConfigState {
                 local_models: BTreeMap::new(),
                 model_routes: BTreeMap::new(),
                 projects: BTreeMap::new(),
+                account_pools: BTreeMap::new(),
             },
             manifest: WorkspaceManifest {
                 schema_version: SCHEMA_VERSION,
@@ -237,6 +238,11 @@ impl DaemonState {
         let bind_addr = Arc::new(RwLock::new(opts.machine.daemon.bind.to_string()));
         let worker_bind_addr = Arc::new(RwLock::new(opts.worker_api_url));
 
+        let health =
+            Arc::new(crate::health::Registry::load(Arc::clone(&store), Arc::clone(&clock)).await?);
+        for warning in unenforceable_caps(&opts.machine, &health.usage()) {
+            tracing::warn!("{warning}");
+        }
         let scheduler = Arc::new(crate::scheduler::Scheduler::new(
             Arc::clone(&store),
             Arc::clone(&runtime),
@@ -248,6 +254,8 @@ impl DaemonState {
             Arc::clone(&plans),
             Arc::clone(&worker_bind_addr),
             opts.mcp_command.clone(),
+            health,
+            runtime_root.join("checkpoints"),
         ));
 
         Ok(Self {
@@ -345,4 +353,80 @@ async fn seed_profiles_from_bindings(
         store.upsert_profile(&profile).await?;
     }
     Ok(())
+}
+
+/// Startup warnings for capped bindings whose account usage is unreported
+/// (final review I3): no shipped harness reports it, so such a cap either
+/// blocks its account for good or, with `allow_unknown_usage`, is never
+/// enforced. Names profiles only, never an account reference or credential.
+fn unenforceable_caps(
+    machine: &MachineConfig,
+    usage: &BTreeMap<rookery_core::ids::ProfileName, rookery_core::resilience::AccountUsage>,
+) -> Vec<String> {
+    machine
+        .bindings
+        .iter()
+        .filter_map(|(profile, binding)| {
+            let cap = binding.usage_cap?;
+            if usage
+                .get(profile)
+                .is_some_and(|u| u.used_fraction.is_some())
+            {
+                return None;
+            }
+            Some(if cap.allow_unknown_usage {
+                format!(
+                    "usage_cap on profile {profile} is not enforced: its harness reports no \
+                     account usage and allow_unknown_usage is set"
+                )
+            } else {
+                format!(
+                    "usage_cap on profile {profile} cannot be enforced: its harness reports no \
+                     account usage, so the cap blocks the account until usage is reported \
+                     (set allow_unknown_usage to run it unenforced)"
+                )
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod cap_warning_tests {
+    use super::*;
+    use rookery_core::config::UsageCap;
+
+    #[test]
+    fn capped_bindings_without_reported_usage_are_warned_about() {
+        let mut machine: MachineConfig =
+            toml::from_str(include_str!("../../../config/machine.example.toml")).unwrap();
+        let mut profiles = machine.bindings.keys().cloned();
+        let blocked = profiles.next().unwrap();
+        let unenforced = profiles.next().unwrap();
+        let reported = profiles.next().unwrap();
+        for b in machine.bindings.values_mut() {
+            b.usage_cap = None;
+        }
+        for (p, allow) in [(&blocked, false), (&unenforced, true), (&reported, false)] {
+            machine.bindings.get_mut(p).unwrap().usage_cap = Some(UsageCap {
+                max_fraction: 0.5,
+                allow_unknown_usage: allow,
+            });
+        }
+        let usage = BTreeMap::from([(
+            reported.clone(),
+            rookery_core::resilience::AccountUsage {
+                used_fraction: Some(0.1),
+                observed_at: Timestamp::now_utc(),
+            },
+        )]);
+        let warnings = unenforceable_caps(&machine, &usage);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains(&format!("profile {unenforced} is not enforced"))));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains(&format!("profile {blocked} cannot be enforced"))));
+        assert!(!warnings.iter().any(|w| w.contains(&reported.to_string())));
+    }
 }

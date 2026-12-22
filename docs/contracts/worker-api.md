@@ -37,6 +37,7 @@ Status: accepted contract (Task 1). DTOs: `rookery_core::api::worker`
 | `respond_finding(finding_id, disposition, response)` | `POST /worker/v1/plan/findings/{finding_id}/response` | `RespondFindingRequest` → `Ack` | assigned lead only |
 | `request_clarification(questions)` | `POST /worker/v1/plan/clarifications` | `RequestClarificationRequest` → `RequestClarificationResponse` | assigned lead only |
 | `read_decision(question_id)` | `GET /worker/v1/plan/questions/{question_id}/decision` | → `DecisionResponse` | lead / plan reviewer |
+| `ack_lead(plan_id, revision, coordinator_generation)` | `POST /worker/v1/lead/ack` | `AckLeadRequest` (strict) → `Ack` | the replacement lead named by the run's lead handover only; values must equal the run's plan id, current revision and coordinator generation, else 409. The ack is persisted (`Run.lead_ack`). Until it succeeds, `request_worker`, `submit_plan`, `respond_finding`, `request_clarification`, `send_message` and `publish_knowledge` return 409 for that lead, and they always do for a fenced (older-generation) lead. |
 
 Plan approval, scope approval and approval resolution are **not** available
 here; they exist only on the operator API.

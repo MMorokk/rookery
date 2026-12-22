@@ -32,6 +32,10 @@ import type {
   StopMode,
   VerifyProfileResponse,
   VerifyRouteResponse,
+  RoutesHealth,
+  PoolList,
+  RunRecovery,
+  RecoveryActionResponse,
 } from "./types";
 
 export class ApiClientError extends Error {
@@ -320,6 +324,30 @@ export class OperatorApiClient {
     return this.request<VerifyRouteResponse>(
       "POST",
       `/v1/catalog/routes/${encodeSeg(routeId)}/verify`,
+      {},
+    );
+  }
+
+  // ---- Resilience (Task 12): read-only views plus one resume action ------
+
+  getRoutesHealth(): Promise<RoutesHealth> {
+    return this.request<RoutesHealth>("GET", "/v1/routes/health");
+  }
+
+  /** Read-only: pools are configured in the trusted machine config only. */
+  getPools(): Promise<PoolList> {
+    return this.request<PoolList>("GET", "/v1/pools");
+  }
+
+  getRunRecovery(runId: string): Promise<RunRecovery> {
+    return this.request<RunRecovery>("GET", `/v1/runs/${encodeSeg(runId)}/recovery`);
+  }
+
+  /** Resume a capacity-blocked recovery now (re-evaluated by the daemon). */
+  resumeRecovery(runId: string, taskId: string): Promise<RecoveryActionResponse> {
+    return this.request<RecoveryActionResponse>(
+      "POST",
+      `/v1/runs/${encodeSeg(runId)}/tasks/${encodeSeg(taskId)}/recovery/resume`,
       {},
     );
   }

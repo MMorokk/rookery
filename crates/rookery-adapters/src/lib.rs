@@ -9,6 +9,9 @@ use rookery_core::{
     },
     ids::{LocalModelRef, ProcessId, ProviderRequestId, SessionId},
     redact::redact,
+    resilience::{
+        parse_retry_after, BucketScope, Confidence, IncidentReport, QuotaBucket, ResetSource,
+    },
     timestamp::Timestamp,
     traits::{adapter::*, runtime::*},
 };
@@ -19,6 +22,7 @@ use FailureClass as F;
 mod command;
 mod session;
 mod wire;
+pub use wire::classify_error;
 
 type Result<T> = std::result::Result<T, AdapterError>;
 fn error(class: F) -> AdapterError {

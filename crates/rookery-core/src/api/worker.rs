@@ -15,8 +15,8 @@ use crate::domain::review::{
 use crate::domain::task::{Task, TaskState};
 use crate::domain::worker::{RoleKind, WorkerState};
 use crate::ids::{
-    ApprovalId, CommitSha, CorrelationId, IdempotencyKey, MessageId, ProfileName, QuestionId,
-    RevisionNumber, RoleName, TaskId, WorkerId,
+    ApprovalId, CommitSha, CorrelationId, IdempotencyKey, MessageId, PlanId, ProfileName,
+    QuestionId, RevisionNumber, RoleName, TaskId, WorkerId,
 };
 use crate::timestamp::Timestamp;
 
@@ -56,6 +56,9 @@ pub mod tools {
     pub const REQUEST_CLARIFICATION: &str = "request_clarification";
     /// `read_decision(question_id)`.
     pub const READ_DECISION: &str = "read_decision";
+    /// `ack_lead(plan_id, revision, coordinator_generation)` — a replacement
+    /// lead acknowledges the exact plan state before coordinating.
+    pub const ACK_LEAD: &str = "ack_lead";
 }
 
 /// Endpoint paths.
@@ -90,6 +93,8 @@ pub mod paths {
     pub const PLAN_CLARIFICATIONS: &str = "/worker/v1/plan/clarifications";
     /// `GET` decision for an answered question.
     pub const PLAN_DECISION: &str = "/worker/v1/plan/questions/{question_id}/decision";
+    /// `POST` replacement lead acknowledgement.
+    pub const LEAD_ACK: &str = "/worker/v1/lead/ack";
 }
 
 /// A peer visible to the caller (same run only).
@@ -278,6 +283,11 @@ pub enum RequestWorkerResponse {
     Queued {
         /// Reason.
         reason: String,
+        /// The task created for the request when it was inserted and waits
+        /// in the queue (the daemon starts it); absent when nothing was
+        /// inserted and the caller must ask again. Added by Task 11.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<TaskId>,
     },
     /// Waiting for operator approval.
     ApprovalRequired {
@@ -350,6 +360,21 @@ pub struct SubmitPlanRequest {
     pub content: PlanContent,
     /// Revision this one is based on (0 for the first draft); stale → conflict.
     pub based_on: RevisionNumber,
+}
+
+/// `ack_lead` (replacement lead only, spec 7.3): the exact plan, revision and
+/// coordinator generation the replacement takes over. Any mismatch is a
+/// conflict; until it succeeds the replacement cannot decompose work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AckLeadRequest {
+    /// Plan of the run (`None` for a run without a plan).
+    #[serde(default)]
+    pub plan_id: Option<PlanId>,
+    /// Current plan revision (0 without a plan).
+    pub revision: RevisionNumber,
+    /// Coordinator generation from the handover.
+    pub coordinator_generation: u64,
 }
 
 /// `submit_plan` result.

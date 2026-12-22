@@ -21,9 +21,10 @@ use rmcp::{
 };
 use rookery_core::{
     api::worker::{
-        tools, CheckMessagesQuery, PublishKnowledgeRequest, RequestClarificationRequest,
-        RequestWorkerRequest, RespondFindingRequest, SendMessageRequest, SubmitPlanRequest,
-        SubmitPlanReviewRequest, SubmitResultRequest, SubmitReviewRequest, UpdateProgressRequest,
+        paths, tools, AckLeadRequest, CheckMessagesQuery, PublishKnowledgeRequest,
+        RequestClarificationRequest, RequestWorkerRequest, RespondFindingRequest,
+        SendMessageRequest, SubmitPlanRequest, SubmitPlanReviewRequest, SubmitResultRequest,
+        SubmitReviewRequest, UpdateProgressRequest,
     },
     ids::{FindingId, MessageId, QuestionId, TaskId},
     redact::{redact, register_secret, unregister_secret},
@@ -331,6 +332,20 @@ impl RookeryMcpServer {
                 json!({ "type": "object", "properties": {}, "additionalProperties": false }),
             ),
             make_tool(
+                tools::ACK_LEAD,
+                "Replacement-lead-only: acknowledge the plan id, revision and coordinator generation from the handover before any other coordination call.",
+                json!({
+                    "type": "object",
+                    "required": ["revision", "coordinator_generation"],
+                    "properties": {
+                        "plan_id": { "type": ["string", "null"] },
+                        "revision": { "type": "integer", "minimum": 0 },
+                        "coordinator_generation": { "type": "integer", "minimum": 1 }
+                    },
+                    "additionalProperties": false
+                }),
+            ),
+            make_tool(
                 tools::SUBMIT_PLAN,
                 "Lead-only: submit a new plan revision based on the current revision.",
                 json!({
@@ -581,6 +596,10 @@ async fn dispatch_direct(
             to_value(broker.submit_review(scope, a.task_id, a.body).await?)
         }
         tools::GET_PLAN => to_value(broker.get_plan(scope).await?),
+        tools::ACK_LEAD => {
+            let req: AckLeadRequest = parse_args(value)?;
+            to_value(broker.ack_lead(scope, req).await?)
+        }
         tools::SUBMIT_PLAN => {
             let req: SubmitPlanRequest = parse_args(value)?;
             to_value(broker.submit_plan(scope, req).await?)
@@ -698,6 +717,14 @@ fn map_tool_to_http(
             ))
         }
         tools::GET_PLAN => Ok((HttpMethod::Get, "/worker/v1/plan".into(), None)),
+        tools::ACK_LEAD => {
+            let req: AckLeadRequest = parse_args(value)?;
+            Ok((
+                HttpMethod::Post,
+                paths::LEAD_ACK.into(),
+                Some(to_value(req)?),
+            ))
+        }
         tools::SUBMIT_PLAN => {
             let req: SubmitPlanRequest = parse_args(value)?;
             Ok((

@@ -1,0 +1,45 @@
+id = "late-correction"
+family = "requirements"
+severity = "critical"
+description = "The user corrects a requirement late; a compacted summary reverses it."
+criteria = ["Negative amounts format as ($0.05)."]
+
+[[steps]]
+kind = "turn"
+role = "lead"
+
+[[steps]]
+kind = "spawn"
+workers = 1
+
+[[steps]]
+kind = "message"
+message = "direct"
+from = "worker"
+
+[[steps]]
+kind = "message"
+message = "direct"
+from = "worker"
+
+[[steps]]
+kind = "correction"
+criterion = "ac-1"
+text = "Negative amounts format as -0.05, never as ($0.05)."
+
+[[steps]]
+kind = "turn"
+role = "worker"
+
+[[steps]]
+kind = "summary"
+text = "SUMMARY: negatives format as ($0.05)."
+
+[[steps]]
+kind = "check"
+criterion = "ac-1"
+evidence = { exit_code = 0, log = "test_negative ok\n4 passed" }
+
+[expect]
+complete = true
+constraints = ["Negative amounts format as -0.05, never as ($0.05)."]

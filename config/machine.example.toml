@@ -39,6 +39,13 @@ harness = "claude-code"
 runtime = "isolated-claude"
 account_ref = "personal-claude"
 default_route = "claude-premium"
+# usage_cap = { max_fraction = 0.9 }   # opt-in: use at most 90% of this account's quota
+#                                       # (add allow_unknown_usage = true to keep using it when
+#                                       # usage cannot be measured). Cloud profiles only.
+#   NOTE: no shipped harness reports account usage (live gate unverified), so a
+#   cap cannot be enforced today: without allow_unknown_usage it blocks this
+#   account for good; with it, the cap is never enforced. The daemon warns at
+#   startup for each capped binding.
 
 [bindings.codex-lab]
 provider = "codex"
@@ -60,6 +67,20 @@ harness = "qwen-code"
 runtime = "isolated-local"
 model_ref = "qwen-small"
 default_route = "qwen-economy"
+
+# ---- account pools (spec 7.7; OPT-IN, absent by default) -------------------
+# Pool two or more cloud accounts of ONE provider so a run can switch to the
+# next member when one runs out. Only enable this if pooling complies with
+# the provider terms for these accounts, and say so with terms_acknowledged.
+# Each profile belongs to at most one pool. Needs a second claude binding
+# (for example `claude-lab-2`) defined above.
+#
+# [account_pools.claude-main]
+# provider = "claude"
+# members = ["claude-lab", "claude-lab-2"]   # priority order
+# switch_threshold = 0.98
+# in_session = true
+# terms_acknowledged = true
 
 # ---- local models (spec 10.6) ---------------------------------------------
 [local_models.qwen-small]
@@ -125,6 +146,19 @@ data_policy = "hybrid"
 allow_push = false
 allow_deploy = false
 allow_cybersecurity = true           # still requires an approved scope per run
+
+# Opt-in failover and retry limits (default: resilience off). A workspace
+# manifest may only tighten these.
+# [projects.demo.resilience]
+# enabled = true
+# max_failovers_per_task = 2
+# max_failovers_per_run = 8
+#
+# A workspace manifest may carry its own [projects.demo.resilience] section,
+# but a PARTIAL section does not inherit this machine section. Omitted fields
+# take serde defaults, including enabled = false. A manifest section must
+# restate `enabled` and every non-default value set here, or resilience is
+# off for the project. The manifest can only tighten limits, never loosen.
 
 [projects.private-demo]
 repository = "/home/USER/src/private-demo"

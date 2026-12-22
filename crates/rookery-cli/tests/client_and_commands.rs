@@ -245,6 +245,10 @@ fn sample_run(id: RunId, state: RunState) -> Run {
         state,
         created_at: ts(),
         updated_at: ts(),
+        coordinator_generation: 0,
+        lead_ack: None,
+        execute_on_approval: false,
+        deadline_extension_minutes: 0,
     }
 }
 
@@ -739,6 +743,8 @@ async fn full_operator_command_surface_and_json_snapshots() {
                         run_id,
                         records: vec![],
                         reservations: vec![],
+                        by: None,
+                        breakdown: vec![],
                     },
                 ),
                 ("POST", "/v1/runs") => {
@@ -765,11 +771,13 @@ async fn full_operator_command_surface_and_json_snapshots() {
                                 allow_deploy: false,
                                 allow_cybersecurity: false,
                                 repository: None,
+                                resilience: None,
                             },
                             roles: BTreeMap::new(),
                             routing: None,
                             plan_review: PlanReviewConfig::default(),
                             security: None,
+                            efficiency: None,
                             version: ContentDigest::of_bytes(b"policy"),
                         };
                         MockReply::json(
@@ -788,6 +796,8 @@ async fn full_operator_command_surface_and_json_snapshots() {
                                     base_commit: None,
                                     repository: Some("/srv/demo".into()),
                                     warnings: vec![],
+                                    preflight: None,
+                                    headroom: vec![],
                                 }),
                             },
                         )

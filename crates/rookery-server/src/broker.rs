@@ -21,6 +21,7 @@ use rookery_core::{
         Ack,
     },
     domain::{
+        criteria::{self, CriterionStatus},
         event::EventKind,
         message::{
             KnowledgeEntry, MessageKind, MessageState, NewMessage, MAX_KNOWLEDGE_VALUE_BYTES,
@@ -104,6 +105,8 @@ impl WorkerBroker {
         caller: &WorkerScope,
         req: SendMessageRequest,
     ) -> Result<SendMessageResponse, ServerError> {
+        // A fenced or not yet acknowledged lead does not message peers.
+        let _fence = self.state.scheduler.check_coordinator(caller).await?;
         if req.body.len() > MAX_MESSAGE_BODY_BYTES {
             return Err(ServerError::bad_request(format!(
                 "message body exceeds {} byte limit",
@@ -398,6 +401,8 @@ impl WorkerBroker {
                 "only the coordinator/lead role may request additional workers",
             ));
         }
+        let _fence = self.state.scheduler.check_coordinator(caller).await?;
+        self.state.scheduler.pause_at("coordinator-checked").await;
         self.state
             .scheduler
             .handle_worker_request(caller, req)
@@ -412,6 +417,8 @@ impl WorkerBroker {
         key: String,
         req: PublishKnowledgeRequest,
     ) -> Result<KnowledgeResponse, ServerError> {
+        // Nor does it publish shared knowledge.
+        let _fence = self.state.scheduler.check_coordinator(caller).await?;
         if key.trim().is_empty() || key.len() > 256 {
             return Err(ServerError::bad_request(
                 "knowledge key must be 1..=256 characters",
@@ -492,11 +499,21 @@ impl WorkerBroker {
             .await?;
         let now = self.state.clock.now();
         let prev = task.state;
-        let updated = self
+        let mut updated = self
             .state
             .store
             .transition_task(task_id, prev, TaskState::PendingReview, now)
             .await?;
+        // A new source revision: results established at another revision
+        // no longer apply (spec 8.2).
+        let mut ledger = updated.criteria.clone();
+        if !criteria::invalidate(&mut ledger, req.commit.as_str()).is_empty() {
+            updated = self
+                .state
+                .store
+                .update_criteria(task_id, &updated.criteria, &ledger, now)
+                .await?;
+        }
         self.state
             .events
             .emit(
@@ -516,6 +533,16 @@ impl WorkerBroker {
                 },
             )
             .await?;
+        // A task with acceptance criteria or of high risk is never complete
+        // without the daemon's independent review: dispatched here (R36),
+        // deferred by the efficiency ceiling, never dropped.
+        if crate::scheduler::Scheduler::review_required(&updated) {
+            let sched = self.state.scheduler.clone();
+            let commit = req.commit.clone();
+            tokio::spawn(async move {
+                sched.request_review(task_id, commit).await;
+            });
+        }
         Ok(TaskUpdateResponse {
             task_id: updated.id,
             state: updated.state,
@@ -546,6 +573,14 @@ impl WorkerBroker {
                 "review credential is not scoped to this task",
             ));
         }
+        // Only the reviewer the daemon dispatched for this task (it holds
+        // the review gate) may review: no gate means no review was dispatched.
+        Self::check_review_gate(
+            self.state.scheduler.review_gates.lock().await.get(&task_id),
+            caller.worker_id,
+            None,
+        )?;
+        self.state.scheduler.pause_at("review-checked").await;
         if task.assigned_worker == Some(caller.worker_id) {
             return Err(ServerError::forbidden(
                 "a worker cannot review its own implementation",
@@ -606,18 +641,64 @@ impl WorkerBroker {
             findings: req.findings,
             reviewed_at: now,
         };
+        // Checked again at the write, under the gate lock held across it: a
+        // replacement that took the gate since the check above wins.
+        let mut gates = self.state.scheduler.review_gates.lock().await;
+        Self::check_review_gate(gates.get(&task_id), caller.worker_id, Some(&req.commit))?;
         self.state.store.insert_code_review(&review).await?;
 
-        let target = match req.verdict {
+        let mut target = match req.verdict {
             ReviewVerdict::Approve => TaskState::Complete,
             ReviewVerdict::Revise => TaskState::Running,
             ReviewVerdict::Reject => TaskState::Failed,
         };
-        let updated = self
-            .state
-            .store
-            .transition_task(task_id, TaskState::PendingReview, target, now)
-            .await?;
+        // The criteria ledger (spec 8.2, R36): an independent approval of
+        // this exact commit passes the review criteria only. A check
+        // criterion passes only from a check the daemon runs itself; none
+        // exists in this release, so one still pending is recorded as
+        // unverified and the task waits, pending review, for the operator
+        // (Task 12). A result a daemon check established at this commit
+        // (failed, blocked) stands, and the task goes back for revision.
+        let mut unverified_checks = false;
+        if req.verdict == ReviewVerdict::Approve && !task.criteria.is_empty() {
+            let mut ledger = task.criteria.clone();
+            let evidence = format!(
+                "independent review by worker {} approved commit {}",
+                caller.worker_id, req.commit
+            );
+            criteria::approve_by_review(&mut ledger, &evidence, req.commit.as_str(), true);
+            if !criteria::all_passed(&ledger) {
+                let established_failure = ledger.iter().any(|c| {
+                    matches!(c.status, CriterionStatus::Failed | CriterionStatus::Blocked)
+                });
+                if established_failure {
+                    target = TaskState::Running;
+                } else {
+                    target = TaskState::PendingReview;
+                    unverified_checks = true;
+                }
+            }
+            self.state
+                .store
+                .update_criteria(task_id, &task.criteria, &ledger, now)
+                .await?;
+        }
+        let updated = if target == TaskState::PendingReview {
+            self.state.store.get_task(task_id).await?
+        } else {
+            self.state
+                .store
+                .transition_task(task_id, TaskState::PendingReview, target, now)
+                .await?
+        };
+        // The review is complete: the gate is closed (a tombstone, never
+        // removed), so no former reviewer can review a later commit it was
+        // never dispatched for. The next commit opens a new epoch.
+        if let Some(g) = gates.get_mut(&task_id) {
+            g.worker = None;
+            g.replacing = false;
+        }
+        drop(gates);
         self.state
             .events
             .emit(
@@ -639,11 +720,41 @@ impl WorkerBroker {
         if target == TaskState::Complete {
             self.state.scheduler.notify_run(caller.run_id);
         }
+        if unverified_checks {
+            self.state
+                .scheduler
+                .notify_lead_blocker(
+                    caller.run_id,
+                    &format!("unverified:{task_id}:{}", req.commit),
+                    format!(
+                        "Daemon blocker: task {task_id} cannot complete at commit {}: a check criterion needs a daemon-run check and none is available; it is recorded as unverified and the operator decides.",
+                        req.commit
+                    ),
+                )
+                .await;
+        }
 
         Ok(TaskUpdateResponse {
             task_id: updated.id,
             state: updated.state,
         })
+    }
+
+    /// The review gate admits only its current reviewer (at its commit).
+    fn check_review_gate(
+        gate: Option<&crate::scheduler::ReviewGate>,
+        caller: WorkerId,
+        commit: Option<&rookery_core::ids::CommitSha>,
+    ) -> Result<(), ServerError> {
+        let Some(gate) = gate else {
+            return Err(ServerError::conflict("no review dispatched for this task"));
+        };
+        if gate.worker != Some(caller) || commit.is_some_and(|c| *c != gate.commit) {
+            return Err(ServerError::conflict(
+                "stale reviewer: this review was handed to another reviewer",
+            ));
+        }
+        Ok(())
     }
 
     async fn latest_submitted_commit(
@@ -748,6 +859,8 @@ impl WorkerBroker {
                 "only the assigned lead may submit plan revisions",
             ));
         }
+        let _fence = self.state.scheduler.check_coordinator(caller).await?;
+        self.state.scheduler.pause_at("coordinator-checked").await;
         let plan_id = Self::require_plan_id(caller)?;
         let mut plan = self.state.store.get_plan(plan_id).await?;
         if req.based_on != plan.current_revision {
@@ -773,7 +886,9 @@ impl WorkerBroker {
         if run.plan_id != Some(plan_id)
             || run.project != plan.project
             || run.team != plan.team
-            || run.state != rookery_core::domain::run::RunState::Planning
+            || !(run.state == rookery_core::domain::run::RunState::Planning
+                || (run.state == rookery_core::domain::run::RunState::Running
+                    && plan.state.awaits_approval()))
         {
             return Err(ServerError::forbidden("not an active planning assignment"));
         }
@@ -830,6 +945,18 @@ impl WorkerBroker {
 
         reg.debates.insert(plan_id, debate);
         drop(reg);
+        // A plan revision during execution: criteria results established
+        // under the earlier revision no longer apply (spec 8.2).
+        if run.state == rookery_core::domain::run::RunState::Running {
+            self.state
+                .scheduler
+                .invalidate_criteria(
+                    run.id,
+                    None,
+                    &format!("plan revision {} submitted", revision.revision),
+                )
+                .await;
+        }
         self.state
             .events
             .emit(
@@ -996,6 +1123,8 @@ impl WorkerBroker {
                 "only the assigned lead may respond to plan review findings",
             ));
         }
+        let _fence = self.state.scheduler.check_coordinator(caller).await?;
+        self.state.scheduler.pause_at("coordinator-checked").await;
         let plan_id = Self::require_plan_id(caller)?;
         let response = redact(req.response.trim()).into_owned();
         if response.is_empty() {
@@ -1034,6 +1163,8 @@ impl WorkerBroker {
                 "only the assigned lead may request clarifications",
             ));
         }
+        let _fence = self.state.scheduler.check_coordinator(caller).await?;
+        self.state.scheduler.pause_at("coordinator-checked").await;
         if req.questions.is_empty() {
             return Err(ServerError::bad_request(
                 "at least one clarification question is required",
@@ -1219,6 +1350,20 @@ async fn verify_current_commit(
         ));
     }
     Ok(())
+}
+
+impl WorkerBroker {
+    /// `ack_lead(plan_id, revision, coordinator_generation)`: a replacement
+    /// lead acknowledges the exact plan state it takes over before any
+    /// coordination (spec 7.3). A mismatch is a `Conflict`.
+    pub async fn ack_lead(
+        &self,
+        caller: &WorkerScope,
+        req: rookery_core::api::worker::AckLeadRequest,
+    ) -> Result<Ack, ServerError> {
+        self.state.scheduler.ack_lead(caller, &req).await?;
+        Ok(Ack { ok: true })
+    }
 }
 
 #[cfg(test)]

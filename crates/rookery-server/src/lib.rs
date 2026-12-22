@@ -11,13 +11,18 @@
 //! - `docs/contracts/routing.md`
 //! - `docs/contracts/planning-and-scope.md`
 
+pub mod account_proxy;
 pub mod auth;
 pub mod broker;
 pub mod dashboard;
+pub mod efficiency;
 pub mod error;
 pub mod events;
+pub mod health;
 pub mod mcp;
 pub mod operator_api;
+pub(crate) mod operator_ops;
+pub mod recovery;
 pub mod scheduler;
 pub mod state;
 pub mod worker_api;

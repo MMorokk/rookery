@@ -42,6 +42,10 @@ fn records_round_trip() {
         state: RunState::Running,
         created_at: t(),
         updated_at: t(),
+        coordinator_generation: 0,
+        lead_ack: None,
+        execute_on_approval: false,
+        deadline_extension_minutes: 0,
     };
     round_trip(&run);
 
@@ -64,8 +68,25 @@ fn records_round_trip() {
         escalations: 0,
         created_at: t(),
         updated_at: t(),
+        generation: 0,
+        criteria: Vec::new(),
     };
     round_trip(&task);
+    // An empty criteria ledger leaves the record's shape unchanged (ADR
+    // 0005 §7), and records written before the ledger existed still load.
+    let json = serde_json::to_value(&task).unwrap();
+    assert!(json.get("criteria").is_none(), "{json}");
+    let mut old = json.clone();
+    old.as_object_mut().unwrap().remove("generation");
+    let back: Task = serde_json::from_value(old).unwrap();
+    assert!(back.criteria.is_empty());
+    let mut with = task.clone();
+    with.criteria =
+        rookery_core::domain::criteria::ledger_from_acceptance(&with.acceptance.clone());
+    round_trip(&with);
+    let json = serde_json::to_value(&with).unwrap();
+    assert_eq!(json["criteria"][0]["id"], "ac-1");
+    assert_eq!(json["criteria"][0]["status"], "pending");
 
     let msg = Message {
         id: MessageId::new(),
@@ -87,6 +108,7 @@ fn records_round_trip() {
     round_trip(&msg);
 
     let reservation = Reservation {
+        price: None,
         id: ReservationId::new(),
         run_id: run.id,
         task_id: Some(task.id),
@@ -190,6 +212,10 @@ fn api_dtos_round_trip() {
             state: RunState::Pending,
             created_at: t(),
             updated_at: t(),
+            coordinator_generation: 0,
+            lead_ack: None,
+            execute_on_approval: false,
+            deadline_extension_minutes: 0,
         },
     };
     round_trip(&resp);

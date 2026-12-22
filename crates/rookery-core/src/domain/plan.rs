@@ -91,6 +91,20 @@ impl PlanState {
     pub fn permits_writers(&self) -> bool {
         matches!(self, PlanState::Approved | PlanState::Executing)
     }
+
+    /// Being planned and not approved yet: drafted, under review, waiting
+    /// for a clarification, revised or ready for approval.
+    pub fn awaits_approval(&self) -> bool {
+        matches!(
+            self,
+            PlanState::Draft
+                | PlanState::ReviewPending
+                | PlanState::Reviewing
+                | PlanState::WaitingClarification
+                | PlanState::Revised
+                | PlanState::Ready
+        )
+    }
 }
 
 /// One task inside a plan's DAG.

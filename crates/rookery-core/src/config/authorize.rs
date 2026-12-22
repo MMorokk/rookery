@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    finish, ConfigError, ConfigIssue, MachineConfig, PlanApproval, PlanReviewConfig, ProjectPolicy,
-    RoleRouting, SecurityPresetConfig, TeamRouting, WorkspaceManifest,
+    finish, ConfigError, ConfigIssue, EfficiencyPolicy, MachineConfig, PlanApproval,
+    PlanReviewConfig, ProjectPolicy, RoleRouting, SecurityPresetConfig, TeamRouting,
+    WorkspaceManifest,
 };
 use crate::digest::ContentDigest;
 use crate::domain::worker::RoleKind;
@@ -57,6 +58,9 @@ pub struct EffectivePolicy {
     pub plan_review: PlanReviewConfig,
     /// Security preset.
     pub security: Option<SecurityPresetConfig>,
+    /// Token-economy settings (absent in digests when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efficiency: Option<EfficiencyPolicy>,
     /// Digest of everything above; plan digests and routing decisions
     /// reference it as the applied policy version.
     pub version: ContentDigest,
@@ -71,6 +75,8 @@ struct VersionInput<'a> {
     routing: &'a Option<TeamRouting>,
     plan_review: &'a PlanReviewConfig,
     security: &'a Option<SecurityPresetConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    efficiency: &'a Option<EfficiencyPolicy>,
 }
 
 const SOURCE: &str = "policy authorization";
@@ -240,6 +246,7 @@ pub fn authorize(
         routing: &preset.routing,
         plan_review: &plan_review,
         security: &preset.security,
+        efficiency: &preset.efficiency,
     })
     .expect("policy types always serialize");
     Ok(EffectivePolicy {
@@ -250,6 +257,7 @@ pub fn authorize(
         routing: preset.routing.clone(),
         plan_review,
         security: preset.security.clone(),
+        efficiency: preset.efficiency.clone(),
         version,
     })
 }
@@ -366,11 +374,22 @@ fn merge_limits(
             "requests \"risk-based\" but the machine policy is \"manual\"".to_owned(),
         ));
     }
+    let resilience = match (&req.resilience, &max.resilience) {
+        (None, inherited) => inherited.clone(),
+        (Some(r), m) => {
+            let baseline = m.clone().unwrap_or_default();
+            for (field, detail) in r.loosening_vs(&baseline) {
+                issues.push(looser(&format!("resilience.{field}"), detail));
+            }
+            Some(r.clone())
+        }
+    };
     // Every requested value is now known to be within the maximum, so the
     // request is the effective policy; only the trusted repository path comes
     // from the machine.
     ProjectPolicy {
         repository: max.repository.clone(),
+        resilience,
         ..req.clone()
     }
 }

@@ -243,10 +243,16 @@ pub fn recovery(
         return Recovery::Pause;
     }
     match failure {
-        FailureClass::Transport | FailureClass::Crashed if retries_exhausted => Recovery::LocalOnly,
+        FailureClass::Transport | FailureClass::Crashed | FailureClass::RateLimited
+            if retries_exhausted =>
+        {
+            Recovery::LocalOnly
+        }
         FailureClass::ModelUnavailable
         | FailureClass::UnsupportedCapability
         | FailureClass::ContextOverflow
+        | FailureClass::ModelRetired
+        | FailureClass::ApiBudgetExhausted
         | FailureClass::QuotaExhausted => Recovery::LocalOnly,
         _ => Recovery::Pause,
     }

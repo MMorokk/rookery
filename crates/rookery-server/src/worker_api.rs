@@ -17,7 +17,7 @@ use axum::{
 use rookery_core::{
     api::{
         worker::{
-            paths, AckMessageResponse, CheckMessagesQuery, CheckMessagesResponse,
+            paths, AckLeadRequest, AckMessageResponse, CheckMessagesQuery, CheckMessagesResponse,
             CurrentPlanResponse, DecisionResponse, KnowledgeResponse, PeerList,
             PublishKnowledgeRequest, RequestClarificationRequest, RequestClarificationResponse,
             RequestWorkerRequest, RequestWorkerResponse, RespondFindingRequest, SendMessageRequest,
@@ -78,6 +78,7 @@ fn router_with_pin(daemon: DaemonState, pinned_worker: Option<WorkerId>) -> Rout
         .route(paths::PLAN, get(get_plan))
         .route(paths::PLAN_REVISIONS, post(submit_plan))
         .route(paths::PLAN_REVIEWS, post(submit_plan_review))
+        .route(paths::LEAD_ACK, post(ack_lead))
         .route(paths::PLAN_FINDING_RESPONSE, post(respond_finding))
         .route(paths::PLAN_CLARIFICATIONS, post(request_clarification))
         .route(paths::PLAN_DECISION, get(read_decision))
@@ -292,6 +293,14 @@ async fn submit_plan(
     ApiJson(req): ApiJson<SubmitPlanRequest>,
 ) -> Result<Json<SubmitPlanResponse>, ServerError> {
     state.broker.submit_plan(&caller, req).await.map(Json)
+}
+
+async fn ack_lead(
+    State(state): State<WorkerApiState>,
+    Extension(caller): Extension<WorkerScope>,
+    ApiJson(req): ApiJson<AckLeadRequest>,
+) -> Result<Json<Ack>, ServerError> {
+    state.broker.ack_lead(&caller, req).await.map(Json)
 }
 
 async fn submit_plan_review(

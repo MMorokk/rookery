@@ -10,7 +10,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::provider::BillingMode;
-use crate::ids::{LocalModelRef, ReservationId, RouteId, RunId, TaskId, WorkerId};
+use crate::ids::{
+    AttemptId, LocalModelRef, ReservationId, RouteId, RunId, SessionId, TaskId, WorkerId,
+};
 use crate::timestamp::Timestamp;
 
 /// ISO 4217 currency code (three upper-case ASCII letters).
@@ -149,6 +151,11 @@ pub struct Reservation {
     pub created_at: Timestamp,
     /// Last state change.
     pub updated_at: Timestamp,
+    /// For a metered spend hold: the verified price it was estimated at.
+    /// Settlement estimates unreported cost at this price, not at whatever
+    /// the configuration says by then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<crate::domain::catalog::ApiPrice>,
 }
 
 /// Limits a reservation request is checked against.
@@ -266,6 +273,42 @@ pub struct UsageRecord {
     pub plan_review: bool,
     /// When recorded.
     pub recorded_at: Timestamp,
+    /// Input tokens served from a prompt cache: a share of `input_tokens`,
+    /// never added to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    /// Image units, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_units: Option<u64>,
+    /// Tool calls, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<u64>,
+    /// Subscription quota units, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_units: Option<u64>,
+    /// The record holds running totals rather than an increment. The daemon
+    /// never writes one: it converts cumulative reports to increments first
+    /// (`budget::incremental`), so ledger sums never double count.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cumulative: bool,
+    /// Settlement key of the launch that produced the record (the recovery
+    /// attempt, or the launch's process-derived key), so estimates can be
+    /// reconciled per attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<AttemptId>,
+    /// Provider session the usage was reported in, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// The session's running totals as reported with this increment (the
+    /// persisted high-water mark of a cumulative counter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_totals: Option<crate::budget::UsageVector>,
+    /// Growth of the serving account's reported quota window, in basis
+    /// points, as the account proxy observed it (spec 7.7 tier 1). Its own
+    /// dimension: never `quota_units`, never counted by preflight or
+    /// quota holds. Approximate when several workers share the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_quota_bp: Option<u64>,
 }
 
 #[cfg(test)]

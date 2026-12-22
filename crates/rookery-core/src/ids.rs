@@ -123,6 +123,12 @@ generated_id!(
     /// A budget or capacity reservation.
     ReservationId, "rsv", "reservation ID");
 generated_id!(
+    /// One dispatch attempt of a task at a given generation.
+    AttemptId, "attempt", "attempt ID");
+generated_id!(
+    /// An externally visible operation, stable across attempts and providers.
+    OperationId, "op", "operation ID");
+generated_id!(
     /// A plan-review finding.
     FindingId, "finding", "finding ID");
 generated_id!(
@@ -224,6 +230,9 @@ name_id!(
     /// Logical profile alias, e.g. `claude-lab` (bound to an account on each machine).
     ProfileName, "profile name");
 name_id!(
+    /// Account pool name from the machine config, e.g. `claude-main`.
+    PoolName, "pool name");
+name_id!(
     /// Model route catalog entry, e.g. `codex-premium`.
     RouteId, "route ID");
 name_id!(
@@ -247,6 +256,10 @@ name_id!(
 name_id!(
     /// Plan-local task key used inside plan content DAGs, e.g. `impl-1`.
     TaskKey, "task key");
+name_id!(
+    /// Stable acceptance-criterion ID within a task, e.g. `ac-1` (spec 8.2).
+    /// It never changes when a correction rewrites the criterion's wording.
+    CriterionId, "criterion ID");
 
 /// Revision number of a plan or security scope. Starts at 1, increments by 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

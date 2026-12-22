@@ -95,6 +95,7 @@ async fn inference_pool_is_shared_across_runs() {
         jobs.spawn(async move {
             db.reserve(
                 &ReservationRequest {
+                    price: None,
                     run_id: RunId::new(),
                     task_id: None,
                     route: None,
@@ -125,6 +126,7 @@ async fn inference_pool_is_shared_across_runs() {
         .is_err());
     db.reserve(
         &ReservationRequest {
+            price: None,
             run_id: RunId::new(),
             task_id: None,
             route: None,
@@ -225,6 +227,7 @@ async fn bundle_rolls_back_and_task_cas_is_audited() {
     let db = SqliteStore::open(dir.path()).await.unwrap();
     let run = RunId::new();
     let request = ReservationRequest {
+        price: None,
         run_id: run,
         task_id: None,
         route: None,
@@ -261,6 +264,8 @@ async fn bundle_rolls_back_and_task_cas_is_audited() {
         escalations: 0,
         created_at: at(0),
         updated_at: at(0),
+        generation: 0,
+        criteria: Vec::new(),
     };
     assert!(db
         .insert_tasks(&[task.clone(), task.clone()])
@@ -276,6 +281,30 @@ async fn bundle_rolls_back_and_task_cas_is_audited() {
         Err(StoreError::Conflict(_))
     ));
     assert_eq!(db.read_events(0, Some(run), 10).await.unwrap().len(), 1);
+    // The criteria ledger (spec 8.2) is never changed by `update_task`: a
+    // snapshot whose ledger differs from the stored one is a conflict.
+    let mut ledger = db.get_task(task.id).await.unwrap();
+    ledger.criteria = rookery_core::domain::criteria::ledger_from_acceptance(&["a".into()]);
+    assert!(matches!(
+        db.update_task(&ledger, TaskState::Assigned).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(db.get_task(task.id).await.unwrap().criteria.is_empty());
+    // `update_criteria` is the compare-and-set that changes it.
+    db.update_criteria(task.id, &[], &ledger.criteria, at(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.get_task(task.id).await.unwrap().criteria,
+        ledger.criteria
+    );
+    assert!(matches!(
+        db.update_criteria(task.id, &[], &[], at(3)).await,
+        Err(StoreError::Conflict(_))
+    ));
+    // A snapshot carrying the stored ledger still updates.
+    let current = db.get_task(task.id).await.unwrap();
+    db.update_task(&current, TaskState::Assigned).await.unwrap();
 }
 
 #[test]
@@ -343,6 +372,7 @@ async fn route_and_holds_commit_together() {
         decided_at: at(1),
     };
     let r = ReservationRequest {
+        price: None,
         run_id: d.run_id,
         task_id: Some(d.task_id),
         route: d.selected.clone(),
@@ -403,6 +433,7 @@ async fn stale_dispatch_cannot_reuse_quota_or_settled_spend() {
             decided_at: at(1),
         };
         let r = ReservationRequest {
+            price: None,
             run_id,
             task_id: Some(d.task_id),
             route: d.selected.clone(),

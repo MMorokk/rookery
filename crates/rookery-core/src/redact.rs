@@ -126,6 +126,74 @@ pub fn redact(input: &str) -> Cow<'_, str> {
     out
 }
 
+/// High-confidence credential shapes for blocking gates (ADR 0018).
+///
+/// Unlike `RULES`, which over-match on purpose (safe for logs), these only
+/// match shapes that are almost never ordinary code: private-key blocks with
+/// a key body, provider key prefixes, JWTs and URL user-info with a literal
+/// password. `key = value` heuristics are deliberately absent.
+static CREDENTIALS: LazyLock<Vec<(Regex, Check)>> = LazyLock::new(|| {
+    let rule = |pattern: &str, check: Check| {
+        (
+            Regex::new(pattern).expect("credential pattern compiles"),
+            check,
+        )
+    };
+    vec![
+        // A key header followed (within a few header lines) by a key body.
+        rule(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,200}?[A-Za-z0-9+/]{40,}",
+            Check::Any,
+        ),
+        rule(r"\bsk-[A-Za-z0-9_-]{20,}", Check::Digit),
+        rule(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}", Check::Digit),
+        rule(r"\bgithub_pat_[A-Za-z0-9_]{20,}", Check::Digit),
+        rule(r"\bAKIA[0-9A-Z]{16}\b", Check::Any),
+        rule(r"\bxox[abprs]-[A-Za-z0-9-]{10,}", Check::Digit),
+        rule(r"\bAIza[0-9A-Za-z_-]{35}", Check::Any),
+        rule(r"\bya29\.[0-9A-Za-z_-]{20,}", Check::Any),
+        rule(
+            r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+            Check::Any,
+        ),
+        // scheme://user:password@ with a literal (not templated) password.
+        rule(
+            r"(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@]+:([^/\s@]+)@",
+            Check::LiteralPassword,
+        ),
+    ]
+});
+
+#[derive(Clone, Copy)]
+enum Check {
+    Any,
+    /// Generated keys carry digits; prose and identifiers rarely do.
+    Digit,
+    /// `${VAR}`, `{}` and `<placeholder>` are templates, not passwords.
+    LiteralPassword,
+}
+
+/// Whether `input` holds a high-confidence credential: a shape listed in
+/// ADR 0018 or a value registered with [`register_secret`]. Meant for
+/// blocking gates (checkpoint capture), where [`redact`]'s deliberate
+/// over-matching would refuse ordinary code such as `max_tokens: 1024`.
+/// [`redact`] itself is unchanged and stays the rule for logs.
+pub fn contains_credential(input: &str) -> bool {
+    {
+        let registered = REGISTERED.read().unwrap_or_else(|e| e.into_inner());
+        if registered.iter().any(|s| input.contains(s.as_str())) {
+            return true;
+        }
+    }
+    CREDENTIALS.iter().any(|(re, check)| {
+        re.captures_iter(input).any(|c| match check {
+            Check::Any => true,
+            Check::Digit => c[0].bytes().any(|b| b.is_ascii_digit()),
+            Check::LiteralPassword => !c[1].contains(['$', '{', '<']),
+        })
+    })
+}
+
 /// A writer that buffers one formatted log record and writes it redacted on
 /// flush/drop.
 pub struct RedactingWriter<W: Write> {

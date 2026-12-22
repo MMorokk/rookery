@@ -43,8 +43,13 @@ use crate::domain::task::{Task, TaskState};
 use crate::domain::worker::{Worker, WorkerState};
 use crate::error::{ErrorCode, InvalidTransition};
 use crate::ids::{
-    ApprovalId, FindingId, MessageId, PlanId, ProcessId, ProfileName, ProjectId, QuestionId,
-    ReservationId, RevisionNumber, RouteId, RunId, ScopeId, TaskId, WorkerId, WorkspaceId,
+    ApprovalId, AttemptId, FindingId, MessageId, OperationId, PlanId, ProcessId, ProfileName,
+    ProjectId, QuestionId, ReservationId, RevisionNumber, RouteId, RunId, ScopeId, TaskId,
+    WorkerId, WorkspaceId,
+};
+use crate::resilience::{
+    AttemptRecord, CooldownRecord, EffectIntent, EffectState, FailoverCounters, FailoverDelta,
+    RecoveryRecord, RecoveryState, UsageKey,
 };
 use crate::timestamp::Timestamp;
 use crate::traits::runtime::{ProcessIdentity, Workspace};
@@ -153,6 +158,19 @@ pub trait TaskStore: Send + Sync {
     async fn insert_code_review(&self, review: &CodeReview) -> StoreResult<()>;
     /// Code reviews of a task, oldest first.
     async fn list_code_reviews(&self, task: TaskId) -> StoreResult<Vec<CodeReview>>;
+    /// Compare-and-set the task's criteria ledger: `Conflict` unless the
+    /// stored ledger equals `expected`. The only write that changes a
+    /// ledger (`update_task` refuses a snapshot whose ledger differs).
+    /// Added by Task 11 fix round 1.
+    async fn update_criteria(
+        &self,
+        _task: TaskId,
+        _expected: &[crate::domain::criteria::Criterion],
+        _criteria: &[crate::domain::criteria::Criterion],
+        _at: Timestamp,
+    ) -> StoreResult<Task> {
+        unsupported()
+    }
 }
 
 /// Workers.
@@ -212,6 +230,16 @@ pub trait MessageStore: Send + Sync {
     /// per-recipient sequence exactly as [`Message::requeued`] does, so it
     /// reappears after any `after_sequence` cursor. Returns how many.
     async fn requeue_unacked(&self, run: RunId, before: Timestamp) -> StoreResult<u64>;
+    /// Re-address every `Pending` message of `from` to `to`, keeping each
+    /// message id and giving it the next per-recipient sequence of `to`
+    /// (recovery handoff, spec 7.9). Returns the ids moved, oldest first.
+    async fn readdress_pending(
+        &self,
+        _from: WorkerId,
+        _to: WorkerId,
+    ) -> StoreResult<Vec<MessageId>> {
+        unsupported()
+    }
     /// Messages of a run (dashboard), ascending by creation.
     async fn list_messages(&self, run: RunId, limit: u32) -> StoreResult<Vec<Message>>;
 }
@@ -340,6 +368,10 @@ pub struct ReservationRequest {
     pub route: Option<RouteId>,
     /// What to hold.
     pub kind: ReservationKind,
+    /// For a metered spend hold: the verified price it was estimated at
+    /// (kept on the reservation for settlement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<crate::domain::catalog::ApiPrice>,
 }
 
 /// Budgets, reservations, usage and routing decisions.
@@ -473,6 +505,161 @@ pub trait RuntimeRecordStore: Send + Sync {
     async fn mark_process_exited(&self, id: ProcessId) -> StoreResult<()>;
     /// All records still `Running` (to reconcile at startup).
     async fn list_running_processes(&self) -> StoreResult<Vec<ProcessRecord>>;
+    // Resilience state (migration 0002): health registry, recovery fence,
+    // dispatch intents, usage idempotency, effect intents. Defaults report the
+    // store as unsupported so existing implementors stay source compatible.
+    /// Insert or replace the health of a bucket.
+    async fn upsert_cooldown(&self, _rec: &CooldownRecord) -> StoreResult<()> {
+        unsupported()
+    }
+    /// All bucket health records.
+    async fn list_cooldowns(&self) -> StoreResult<Vec<CooldownRecord>> {
+        unsupported()
+    }
+    /// CAS on the task generation: `Conflict` unless it equals
+    /// `expected_generation`. Bumps the generation by one and writes the
+    /// record (stamped with the new generation) in one transaction.
+    async fn begin_recovery(
+        &self,
+        _rec: &RecoveryRecord,
+        _expected_generation: u64,
+    ) -> StoreResult<()> {
+        unsupported()
+    }
+    /// The task's recovery record, if one exists.
+    async fn get_recovery(&self, _task: TaskId) -> StoreResult<Option<RecoveryRecord>> {
+        unsupported()
+    }
+    /// CAS the recovery state: `Conflict` unless the record's generation is
+    /// `generation` and its state is `from`.
+    async fn advance_recovery(
+        &self,
+        _task: TaskId,
+        _generation: u64,
+        _from: &RecoveryState,
+        _to: &RecoveryState,
+    ) -> StoreResult<()> {
+        unsupported()
+    }
+    /// Reservation holds, the attempt row and counter increments in one
+    /// transaction. A second commit for the same `(task, generation)` changes
+    /// nothing and returns the stored attempt.
+    async fn commit_dispatch_intent(
+        &self,
+        _attempt: &AttemptRecord,
+        _holds: &[ReservationRequest],
+        _limits: &BudgetLimits,
+        _counters_delta: FailoverDelta,
+    ) -> StoreResult<AttemptRecord> {
+        unsupported()
+    }
+    /// Failover and retry counters of a run.
+    async fn failover_counters(&self, _run: RunId) -> StoreResult<FailoverCounters> {
+        unsupported()
+    }
+    /// Record usage once per `(attempt, provider_event)`; `false` for a
+    /// duplicate.
+    async fn record_usage_once(&self, _usage: &UsageRecord, _key: &UsageKey) -> StoreResult<bool> {
+        unsupported()
+    }
+    /// Settle an attempt's reservations once, in one transaction, keyed by
+    /// `key` (`provider_event` = `budget::SETTLEMENT_EVENT`). Each step whose
+    /// reservation is still `Held` becomes `Consumed` with the step's amount
+    /// (plus a `Released` row for any remainder) or `Released` whole; a step
+    /// whose reservation is no longer held changes nothing. `estimated` (an
+    /// estimate charged for unreported spend) is recorded in the same
+    /// transaction. `false`, with nothing changed, when the attempt was
+    /// already settled.
+    async fn settle_attempt_once(
+        &self,
+        _key: &UsageKey,
+        _steps: &[crate::budget::SettlementStep],
+        _estimated: Option<&UsageRecord>,
+        _at: Timestamp,
+    ) -> StoreResult<bool> {
+        unsupported()
+    }
+    /// Record an intended effect. The same `op` with the same digest returns
+    /// the stored record; a different digest is `Conflict`.
+    async fn record_effect_intent(&self, _intent: &EffectIntent) -> StoreResult<EffectIntent> {
+        unsupported()
+    }
+    /// CAS an effect's state.
+    async fn set_effect_state(
+        &self,
+        _op: OperationId,
+        _from: EffectState,
+        _to: EffectState,
+    ) -> StoreResult<()> {
+        unsupported()
+    }
+    /// `Dispatched` and `Unknown` effects of a task.
+    async fn list_unresolved_effects(&self, _task: TaskId) -> StoreResult<Vec<EffectIntent>> {
+        unsupported()
+    }
+    /// Replace the task's recovery record with `rec` (state, route, tier,
+    /// checkpoint, timestamp). A CAS: `Conflict` unless the stored record has
+    /// `rec.generation` and state `from`, and `from` may advance to
+    /// `rec.state` ([`RecoveryState::can_advance_to`]).
+    async fn put_recovery_step(
+        &self,
+        _rec: &RecoveryRecord,
+        _from: &RecoveryState,
+    ) -> StoreResult<()> {
+        unsupported()
+    }
+    /// The dispatch intent committed for `(task, generation)`, if any.
+    async fn attempt_for(
+        &self,
+        _task: TaskId,
+        _generation: u64,
+    ) -> StoreResult<Option<AttemptRecord>> {
+        unsupported()
+    }
+    /// Mark an attempt's worker as launched (idempotent).
+    async fn mark_attempt_launched(&self, _attempt: AttemptId) -> StoreResult<()> {
+        unsupported()
+    }
+    /// CAS on [`Run::coordinator_generation`] (spec 7.3, 7.5): `Conflict`
+    /// unless it equals `expected`; otherwise bumps it by one and returns the
+    /// updated run. Only one lead replacement wins a race.
+    async fn bump_coordinator_generation(&self, _run: RunId, _expected: u64) -> StoreResult<Run> {
+        unsupported()
+    }
+    /// Add `minutes` to [`Run::deadline_extension_minutes`] (operator deadline
+    /// extension, spec 7.6), saturating at `max_total`. Returns the updated run.
+    async fn extend_run_deadline(
+        &self,
+        _run: RunId,
+        _minutes: u32,
+        _max_total: u32,
+    ) -> StoreResult<Run> {
+        unsupported()
+    }
+    /// Persist that `worker` acknowledged the plan state at coordinator
+    /// `generation`. `Conflict` unless the run is still at that generation.
+    async fn record_lead_ack(
+        &self,
+        _run: RunId,
+        _worker: WorkerId,
+        _generation: u64,
+    ) -> StoreResult<Run> {
+        unsupported()
+    }
+    /// Count one reviewer replacement against the reviewed `target`
+    /// (`plan:<id>` or `change:<task>@<sha>`; ruling R25), without a dispatch
+    /// intent. Atomic with the cap check: `CapacityExceeded` and nothing
+    /// counted when the target already has `max_per_target` or the run
+    /// `max_per_run` failovers. Returns the counters after the increment.
+    async fn record_review_failover(
+        &self,
+        _run: RunId,
+        _target: &str,
+        _max_per_target: u32,
+        _max_per_run: u32,
+    ) -> StoreResult<FailoverCounters> {
+        unsupported()
+    }
 }
 
 /// Maintenance.
@@ -482,6 +669,9 @@ pub trait StoreMaintenance: Send + Sync {
     async fn backup_to(&self, dest: &Path) -> StoreResult<()>;
 }
 
+fn unsupported<T>() -> StoreResult<T> {
+    Err(StoreError::Backend("unsupported by this store".into()))
+}
 /// The complete store.
 pub trait Store:
     RunStore

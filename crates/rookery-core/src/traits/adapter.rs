@@ -61,6 +61,12 @@ pub enum FailureClass {
     Canceled,
     /// Process crashed.
     Crashed,
+    /// Provider rate limit (typically short-lived, e.g. HTTP 429).
+    RateLimited,
+    /// Pay-as-you-go API budget or credit balance exhausted.
+    ApiBudgetExhausted,
+    /// The requested model has been retired by the provider.
+    ModelRetired,
 }
 
 /// What the scheduler may do after a failure (spec 6.12.3 table).
@@ -87,12 +93,15 @@ impl FailureClass {
     /// The permitted automatic action for this failure class.
     pub fn permitted_action(self) -> FailureAction {
         match self {
-            Self::Transport | Self::Crashed => FailureAction::RetryThenFallback,
+            Self::Transport | Self::Crashed | Self::RateLimited => FailureAction::RetryThenFallback,
             Self::ModelUnavailable
+            | Self::ModelRetired
             | Self::ContextOverflow
             | Self::UnsupportedCapability
             | Self::ProtocolMismatch => FailureAction::Reroute,
-            Self::QuotaExhausted | Self::AuthRequired => FailureAction::PauseAccount,
+            Self::QuotaExhausted | Self::ApiBudgetExhausted | Self::AuthRequired => {
+                FailureAction::PauseAccount
+            }
             Self::MalformedOutput | Self::MalformedToolCall => FailureAction::EscalateOrClarify,
             Self::ContentRefusal => FailureAction::StopTask,
             Self::AmbiguousDenial => FailureAction::PauseForClarification,
@@ -250,6 +259,29 @@ impl std::fmt::Debug for McpServerSpec {
     }
 }
 
+/// The daemon-owned loopback account proxy a worker sends its provider API
+/// traffic through (spec 7.7 tier 1; `docs/contracts/account-proxy.md`).
+/// The adapter maps it to the harness's base-URL and credential variables
+/// in the command environment, never argv. The token is a per-worker proxy
+/// secret, not a provider credential: `Debug` never prints it and the field
+/// that holds this type is never serialized.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccountProxyEndpoint {
+    /// Loopback base URL of the worker's proxy listener (`http://127.0.0.1:<port>`).
+    pub base_url: String,
+    /// Per-worker proxy token the harness presents to the proxy.
+    pub token: String,
+}
+
+impl std::fmt::Debug for AccountProxyEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountProxyEndpoint")
+            .field("base_url", &self.base_url)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
 /// Fully resolved, authorized worker assignment (spec 6.8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerAssignment {
@@ -287,6 +319,10 @@ pub struct WorkerAssignment {
     pub mcp: Option<McpServerSpec>,
     /// Non-secret extra environment.
     pub env: BTreeMap<String, String>,
+    /// Account proxy to send provider traffic through (spec 7.7 tier 1).
+    /// Never serialized: it carries a per-worker secret.
+    #[serde(skip)]
+    pub account_proxy: Option<AccountProxyEndpoint>,
 }
 
 /// Launch or resume request.
@@ -394,6 +430,34 @@ pub struct UsageReport {
     pub cost: Option<Money>,
     /// Model actually used.
     pub model: Option<String>,
+    /// Share of the account's provider quota window used, in basis points
+    /// (0..=10000), when the harness reports it (spec 7.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_used_bp: Option<u32>,
+    /// Input tokens served from a provider prompt cache. A share of
+    /// `input_tokens`, never added on top of it (spec 8.1): adapters whose
+    /// protocol reports cache reads separately fold them into
+    /// `input_tokens` first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    /// Image units sent, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_units: Option<u64>,
+    /// Tool calls made, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<u64>,
+    /// Subscription quota units consumed, if reported. Never derived from
+    /// token counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_units: Option<u64>,
+    /// The counters are running totals for the session, not this turn's
+    /// share. The daemon converts them to increments before debiting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cumulative: bool,
+    /// `cost` alone is a running session total (e.g. Claude Code's
+    /// `total_cost_usd`) while the token counters are per turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_cumulative: bool,
 }
 
 /// How a turn ended.
@@ -413,6 +477,8 @@ pub enum TurnOutcome {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AdapterEvent {
+    /// Typed incident, emitted immediately before the matching [`AdapterEvent::Error`].
+    Incident(crate::resilience::IncidentReport),
     /// Session established; identity as reported.
     SessionStarted {
         /// Session ID for resume.

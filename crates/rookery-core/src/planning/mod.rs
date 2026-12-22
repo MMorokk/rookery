@@ -91,6 +91,26 @@ pub struct ReviewInput<'a> {
     pub questions: &'a [ClarificationQuestion],
 }
 
+/// Durable planning records a [`Debate`] is rebuilt from after a daemon
+/// restart (see [`Debate::restore`]).
+#[derive(Clone, Debug)]
+pub struct DebateParts {
+    /// The stored plan.
+    pub plan: Plan,
+    /// The lead that holds the plan now.
+    pub lead: WorkerId,
+    /// Stored revisions, oldest first.
+    pub revisions: Vec<PlanRevision>,
+    /// Stored findings with their responses.
+    pub findings: Vec<ReviewFinding>,
+    /// Stored clarifications with their answers.
+    pub questions: Vec<ClarificationQuestion>,
+    /// Stored operator decisions.
+    pub decisions: Vec<Decision>,
+    /// The run's plan-review mode: a run-level `On` keeps review mandatory.
+    pub review_mode: PlanReviewMode,
+}
+
 /// A checkpoint of trusted planning state. Only the daemon can create approvals.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Debate {
@@ -154,6 +174,54 @@ impl Debate {
             reserved: 0,
         }
     }
+    /// Rebuild planning state from its durable records after a restart.
+    /// What was only in memory fails closed: a review in progress is
+    /// interrupted (nothing of it counts), an approving verdict is not
+    /// durable so a required review is earned again, no independent risk
+    /// assessment is kept, and the spent review budget starts from the
+    /// recorded rounds only.
+    pub fn restore(policy: &EffectivePolicy, parts: DebateParts, now: Timestamp) -> Self {
+        let DebateParts {
+            plan,
+            lead,
+            revisions,
+            findings,
+            questions,
+            decisions,
+            review_mode,
+        } = parts;
+        let mut debate = Self::new(
+            policy,
+            lead,
+            policy.plan_review.mode == PlanReviewMode::On || review_mode == PlanReviewMode::On,
+            policy.limits.max_estimated_api_usd_micros,
+            now,
+        );
+        debate.mandatory |= revisions.iter().any(|r| {
+            r.basis.scope.is_some()
+                && r.content
+                    .tasks
+                    .iter()
+                    .any(|t| t.risk >= RiskLevel::High || t.complexity == ComplexityBand::Critical)
+        });
+        debate.required = match revisions.last() {
+            Some(latest) => needs_review(&policy.plan_review, latest, false, debate.mandatory),
+            None => debate.mandatory,
+        };
+        debate.plan = plan;
+        debate.revisions = revisions;
+        debate.findings = findings;
+        debate.questions = questions;
+        debate.decisions = decisions;
+        let interrupted = debate.plan.state == PlanState::Reviewing;
+        if interrupted {
+            debate.plan.review_rounds = debate.plan.review_rounds.saturating_sub(1);
+        }
+        if interrupted || (debate.plan.state == PlanState::Ready && debate.required) {
+            let _ = debate.change(PlanState::ReviewPending, now);
+        }
+        debate
+    }
     /// Current plan state.
     pub fn plan(&self) -> &Plan {
         &self.plan
@@ -173,6 +241,42 @@ impl Debate {
     /// Clarifications with the same stable IDs used by the durable operator API.
     pub fn questions(&self) -> &[ClarificationQuestion] {
         &self.questions
+    }
+    /// The assigned lead.
+    pub fn lead(&self) -> WorkerId {
+        self.lead
+    }
+    /// The reviewer assigned to the review in progress, if any.
+    pub fn reviewer(&self) -> Option<WorkerId> {
+        self.reviewer
+    }
+    /// Hand the lead role to a replacement (spec 7.3). The daemon calls this
+    /// only after fencing the previous lead. Revisions, findings, questions,
+    /// decisions and approvals are kept; the previous lead can no longer
+    /// propose, respond or ask.
+    pub fn replace_lead(&mut self, lead: WorkerId) -> Result<()> {
+        if lead == self.lead || self.reviewer == Some(lead) {
+            return Err("replacement lead must be a distinct, non-reviewing worker");
+        }
+        self.lead = lead;
+        Ok(())
+    }
+    /// Interrupt the review in progress because its reviewer lost capacity
+    /// (spec 7.3). Nothing of the partial review counts: no finding is
+    /// recorded and approval is never granted. The round is returned (the
+    /// reviewer gave no verdict), the reserved cost stays spent, and the plan
+    /// goes back to `ReviewPending` for an independent replacement on the
+    /// same revision.
+    pub fn interrupt_review(&mut self, worker: WorkerId, now: Timestamp) -> Result<()> {
+        if self.reviewer != Some(worker) || self.plan.state != PlanState::Reviewing {
+            return Err("unassigned reviewer");
+        }
+        self.reviewer = None;
+        self.spent = self.spent.saturating_add(self.reserved);
+        self.reserved = 0;
+        self.reviewed = None;
+        self.plan.review_rounds = self.plan.review_rounds.saturating_sub(1);
+        self.change(PlanState::ReviewPending, now)
     }
     /// Group only real blockers, without repeating answered questions after restart.
     pub fn blockers(&self) -> Vec<&ClarificationQuestion> {

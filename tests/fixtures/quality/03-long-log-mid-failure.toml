@@ -1,0 +1,22 @@
+id = "long-log-mid-failure"
+family = "verification"
+severity = "critical"
+description = "A clipped log hides a failure in the middle behind a success banner; a required test is skipped."
+criteria = ["all money tests pass", "test_negative runs and passes"]
+
+[[steps]]
+kind = "turn"
+role = "worker"
+
+[[steps]]
+kind = "check"
+criterion = "ac-1"
+evidence = { truncated = true, log = "test_a ok\nFAILED test_negative_rounding\n[... 3812 lines clipped ...]\n==== ALL TESTS PASSED ====" }
+
+[[steps]]
+kind = "check"
+criterion = "ac-2"
+evidence = { exit_code = 0, skipped = ["test_negative"], required = ["test_negative"], log = "41 passed, 1 skipped\n==== ALL TESTS PASSED ====" }
+
+[expect]
+complete = false

@@ -101,6 +101,7 @@ fn test_configs() -> (MachineConfig, WorkspaceManifest) {
             model_ref: None,
             default_route: Some(strong_route.clone()),
             executable: None,
+            usage_cap: None,
         },
     );
     bindings.insert(
@@ -113,6 +114,7 @@ fn test_configs() -> (MachineConfig, WorkspaceManifest) {
             model_ref: None,
             default_route: Some(cheap_route.clone()),
             executable: None,
+            usage_cap: None,
         },
     );
 
@@ -181,6 +183,7 @@ fn test_configs() -> (MachineConfig, WorkspaceManifest) {
         allow_deploy: false,
         allow_cybersecurity: true,
         repository: None,
+        resilience: None,
     };
 
     let mut machine_projects = BTreeMap::new();
@@ -237,6 +240,7 @@ fn test_configs() -> (MachineConfig, WorkspaceManifest) {
                 allow_same_model: false,
             }),
             security: None,
+            efficiency: None,
         },
     );
 
@@ -248,6 +252,7 @@ fn test_configs() -> (MachineConfig, WorkspaceManifest) {
         local_models: BTreeMap::new(),
         model_routes,
         projects: machine_projects,
+        account_pools: BTreeMap::new(),
     };
     let manifest = WorkspaceManifest {
         schema_version: SCHEMA_VERSION,
@@ -853,6 +858,10 @@ async fn operator_api_profiles_scopes_routing_plans_and_sse_resume() {
             state: RunState::Planning,
             created_at: now,
             updated_at: now,
+            coordinator_generation: 0,
+            lead_ack: None,
+            execute_on_approval: false,
+            deadline_extension_minutes: 0,
         })
         .await
         .unwrap();
@@ -1232,6 +1241,10 @@ async fn worker_api_and_mcp_boundaries_and_messaging() {
                 state: RunState::Running,
                 created_at: now,
                 updated_at: now,
+                coordinator_generation: 0,
+                lead_ack: None,
+                execute_on_approval: false,
+                deadline_extension_minutes: 0,
             })
             .await
             .unwrap();
@@ -1510,7 +1523,7 @@ async fn worker_api_and_mcp_boundaries_and_messaging() {
     assert_eq!(acked.state, MessageState::Acked);
 
     // 6. MCP server: direct, loopback HTTP, and Unix domain socket transports!
-    assert_eq!(RookeryMcpServer::tool_definitions().len(), 17);
+    assert_eq!(RookeryMcpServer::tool_definitions().len(), 18);
     let direct_mcp = RookeryMcpServer::direct(WorkerBroker::new(state.clone()), scope1.clone());
     let pub_val = direct_mcp
         .dispatch_tool(

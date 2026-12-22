@@ -17,7 +17,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::config::RuntimeKind;
 use crate::error::ErrorCode;
-use crate::ids::{CommitSha, ProcessId, RunId, RuntimeLabel, WorkerId, WorkspaceId};
+use crate::ids::{CommitSha, ProcessId, RunId, RuntimeLabel, TaskId, WorkerId, WorkspaceId};
+use crate::resilience::checkpoint::CheckpointManifest;
 use crate::timestamp::Timestamp;
 
 /// Runtime error category.
@@ -41,6 +42,8 @@ pub enum RuntimeErrorKind {
     Unsupported,
     /// I/O failure.
     Io,
+    /// A checkpoint artifact or manifest failed verification.
+    CorruptCheckpoint,
 }
 
 /// Runtime error (messages are redacted before construction).
@@ -67,6 +70,8 @@ impl RuntimeError {
         match self.kind {
             RuntimeErrorKind::NotFound => ErrorCode::NotFound,
             RuntimeErrorKind::Dirty => ErrorCode::Conflict,
+            // Not retryable: the artifact will not heal by waiting.
+            RuntimeErrorKind::CorruptCheckpoint => ErrorCode::Internal,
             _ => ErrorCode::DependencyUnavailable,
         }
     }
@@ -297,6 +302,53 @@ pub trait RuntimeManager: Send + Sync {
     async fn reconcile(&self, identity: &ProcessIdentity) -> Result<ProcessLiveness, RuntimeError>;
     /// Preserve the workspace state (commit or patch).
     async fn checkpoint(&self, workspace: &Workspace) -> Result<Checkpoint, RuntimeError>;
+    /// Capture a verifiable manifest of the workspace (staged, unstaged and
+    /// untracked state) from the workspace alone. Default: unsupported.
+    async fn capture_checkpoint(
+        &self,
+        workspace: &Workspace,
+        task: TaskId,
+        generation: u64,
+    ) -> Result<CheckpointManifest, RuntimeError> {
+        let _ = (workspace, task, generation);
+        Err(RuntimeError::new(
+            RuntimeErrorKind::Unsupported,
+            "checkpoint capture unsupported",
+        ))
+    }
+    /// Restore a manifest into a fresh workspace, verifying every artifact
+    /// before changing it and the resulting tree and index afterwards.
+    /// After any error the target workspace is in an undefined state and must
+    /// be discarded, never reused or handed to a worker.
+    async fn restore_checkpoint(
+        &self,
+        workspace: &Workspace,
+        manifest: &CheckpointManifest,
+    ) -> Result<(), RuntimeError> {
+        let _ = (workspace, manifest);
+        Err(RuntimeError::new(
+            RuntimeErrorKind::Unsupported,
+            "checkpoint restore unsupported",
+        ))
+    }
+    /// Take an existing, quiescent workspace back for a new worker in place
+    /// (operator `recovery resume --continue-in-place`, ADR 0018), also after
+    /// a daemon restart. `repository` is the trusted project repository it
+    /// must belong to. Ownership moves to `worker` (the returned workspace
+    /// carries it); the previous owner must be stopped. Nothing is captured
+    /// or persisted. Default: unsupported.
+    async fn adopt_workspace(
+        &self,
+        workspace: &Workspace,
+        repository: &std::path::Path,
+        worker: crate::ids::WorkerId,
+    ) -> Result<Workspace, RuntimeError> {
+        let _ = (workspace, repository, worker);
+        Err(RuntimeError::new(
+            RuntimeErrorKind::Unsupported,
+            "continuing a workspace in place is unsupported",
+        ))
+    }
     /// Remove a workspace safely.
     async fn cleanup(
         &self,

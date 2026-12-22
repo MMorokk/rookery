@@ -39,10 +39,41 @@ async fn output(cmd: &mut Command) -> Result<Vec<u8>> {
     }
     Ok(out.stdout)
 }
-async fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(super) async fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     output(command(dir).args(args)).await
 }
-async fn head(dir: &Path) -> Result<CommitSha> {
+/// `git` whose stdout may not exceed `cap` bytes: past it the command is
+/// killed and `over` is returned, so a huge output is never buffered whole.
+pub(super) async fn git_capped(
+    dir: &Path,
+    args: &[&str],
+    cap: u64,
+    over: impl FnOnce() -> RuntimeError,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut child = command(dir)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(io)?;
+    let stdout = child.stdout.take().ok_or_else(isolation)?;
+    let mut bytes = Vec::new();
+    stdout
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(io)?;
+    if bytes.len() as u64 > cap {
+        let _ = child.kill().await;
+        return Err(over());
+    }
+    if !child.wait().await.map_err(io)?.success() {
+        return Err(RuntimeError::new(Git, "Git operation failed"));
+    }
+    Ok(bytes)
+}
+pub(super) async fn head(dir: &Path) -> Result<CommitSha> {
     let out = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
     CommitSha::new(String::from_utf8_lossy(&out).trim()).map_err(|_| isolation())
 }
@@ -68,7 +99,7 @@ async fn metadata(root: &Path, kind: CheckoutIsolation) -> Result<Vec<u8>> {
     }
     fs::read(file).await.map_err(io)
 }
-async fn verify(slot: &Slot) -> Result<CommitSha> {
+pub(super) async fn verify(slot: &Slot) -> Result<CommitSha> {
     let root = &slot.workspace.root;
     if metadata(root, slot.isolation).await? != slot.metadata {
         return Err(isolation());
@@ -185,7 +216,58 @@ pub(super) async fn provision(base: &Path, r: WorkspaceRequest, kind: RuntimeKin
         broker: Default::default(),
     })
 }
-async fn status(dir: &Path) -> Result<Vec<u8>> {
+/// Re-register an existing native worktree slot (continue in place after a
+/// restart). Fails closed unless the directories are exactly the ones
+/// `provision` lays out under `base`, the checkout is a worktree of
+/// `repository`, it is on its recorded branch and descends from its base.
+pub(super) async fn adopt(base: &Path, w: &Workspace, repository: &Path) -> Result<Slot> {
+    let repository = fs::canonicalize(repository).await.map_err(io)?;
+    let dir = base.join(w.id.to_string());
+    if base.starts_with(&repository)
+        || w.branch.is_none()
+        || w.root != dir.join("repo")
+        || w.temp_dir != dir.join("tmp")
+        || w.config_dir != dir.join("config")
+    {
+        return Err(isolation());
+    }
+    for path in [&w.root, &w.temp_dir, &w.config_dir] {
+        if fs::canonicalize(path).await.map_err(io)? != *path {
+            return Err(isolation());
+        }
+    }
+    let metadata = metadata(&w.root, CheckoutIsolation::Worktree).await?;
+    let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    if git(&w.root, &common).await? != git(&repository, &common).await? {
+        return Err(isolation());
+    }
+    let slot = Slot {
+        workspace: w.clone(),
+        repository,
+        isolation: CheckoutIsolation::Worktree,
+        metadata,
+        active: None,
+        restarts: 0,
+        integrated: None,
+        removed: false,
+        #[cfg(unix)]
+        broker: Default::default(),
+    };
+    verify(&slot).await?;
+    git(
+        &w.root,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            w.base_commit.as_str(),
+            "HEAD",
+        ],
+    )
+    .await
+    .map_err(|_| isolation())?;
+    Ok(slot)
+}
+pub(super) async fn status(dir: &Path) -> Result<Vec<u8>> {
     git(
         dir,
         &[
@@ -285,6 +367,7 @@ pub(super) async fn checkpoint(slot: &Slot) -> Result<Checkpoint> {
             "diff",
             "--no-ext-diff",
             "--no-textconv",
+            "--binary",
             "--full-index",
             "HEAD",
             "--",
@@ -292,7 +375,7 @@ pub(super) async fn checkpoint(slot: &Slot) -> Result<Checkpoint> {
         .await?;
         fs::remove_file(index).await.map_err(io)?;
         let text = std::str::from_utf8(&patch).map_err(|_| dirty())?;
-        if text.contains("Binary files ") || redact(text) != text {
+        if redact(text) != text {
             return Err(dirty());
         }
         if !patch.is_empty() {
@@ -365,4 +448,27 @@ pub(super) async fn cleanup(slot: &Slot, mode: CleanupMode) -> Result<CleanupRep
         removed: true,
         preserved_patch,
     })
+}
+
+/// Apply already-verified patch bytes fed on stdin (no re-read of a path, so
+/// the verified bytes are exactly what is applied). `index` also stages;
+/// otherwise new files are marked intent-to-add so `git add -N` state survives.
+pub(super) async fn apply(dir: &Path, patch: &[u8], index: bool) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = command(dir);
+    cmd.args(["apply", "--binary", "--whitespace=nowarn"]);
+    cmd.arg(if index { "--index" } else { "--intent-to-add" });
+    cmd.arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(io)?;
+    let mut stdin = child.stdin.take().ok_or_else(isolation)?;
+    let write = stdin.write_all(patch).await;
+    drop(stdin);
+    let status = child.wait().await.map_err(io)?;
+    if write.is_err() || !status.success() {
+        return Err(RuntimeError::new(Git, "Git operation failed"));
+    }
+    Ok(())
 }

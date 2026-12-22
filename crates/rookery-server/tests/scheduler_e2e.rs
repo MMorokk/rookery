@@ -387,6 +387,7 @@ fn build_single_harness_config(
             model_ref: model_ref.clone(),
             default_route: Some(route.clone()),
             executable: Some(executable),
+            usage_cap: None,
         },
     );
 
@@ -437,6 +438,7 @@ fn build_single_harness_config(
         allow_deploy: false,
         allow_cybersecurity: false,
         repository: Some(repo),
+        resilience: None,
     };
 
     let mut m_projects = BTreeMap::new();
@@ -476,6 +478,7 @@ fn build_single_harness_config(
             }),
             plan_review: None,
             security: None,
+            efficiency: None,
         },
     );
 
@@ -488,6 +491,7 @@ fn build_single_harness_config(
             local_models,
             model_routes,
             projects: m_projects,
+            account_pools: BTreeMap::new(),
         },
         WorkspaceManifest {
             schema_version: SCHEMA_VERSION,
@@ -1325,6 +1329,10 @@ async fn e2e_local_inference_saturation_queues_without_cloud_fallback() {
             state: RunState::Running,
             created_at: now,
             updated_at: now,
+            coordinator_generation: 0,
+            lead_ack: None,
+            execute_on_approval: false,
+            deadline_extension_minutes: 0,
         })
         .await
         .unwrap();
@@ -1348,6 +1356,8 @@ async fn e2e_local_inference_saturation_queues_without_cloud_fallback() {
         escalations: 0,
         created_at: now,
         updated_at: now,
+        generation: 0,
+        criteria: Vec::new(),
     };
     let mut t2 = t1.clone();
     t2.id = TaskId::new();
@@ -1420,6 +1430,10 @@ async fn e2e_dynamic_spawning_and_pause_stop_patch_retention() {
             state: RunState::Running,
             created_at: now,
             updated_at: now,
+            coordinator_generation: 0,
+            lead_ack: None,
+            execute_on_approval: false,
+            deadline_extension_minutes: 0,
         })
         .await
         .unwrap();
@@ -1591,6 +1605,10 @@ async fn e2e_restart_reconciliation_marks_interrupted_and_requeues_messages() {
                 state: RunState::Running,
                 created_at: now,
                 updated_at: now,
+                coordinator_generation: 0,
+                lead_ack: None,
+                execute_on_approval: false,
+                deadline_extension_minutes: 0,
             })
             .await
             .unwrap();
@@ -1636,6 +1654,8 @@ async fn e2e_restart_reconciliation_marks_interrupted_and_requeues_messages() {
                 escalations: 0,
                 created_at: now,
                 updated_at: now,
+                generation: 0,
+                criteria: Vec::new(),
             }])
             .await
             .unwrap();
@@ -1792,6 +1812,8 @@ async fn e2e_dag_cycle_rejected_and_dependency_order_enforced() {
         escalations: 0,
         created_at: now,
         updated_at: now,
+        generation: 0,
+        criteria: Vec::new(),
     };
     let mut cyclic_b = cyclic_a.clone();
     cyclic_b.id = id_b;
@@ -1815,6 +1837,10 @@ async fn e2e_dag_cycle_rejected_and_dependency_order_enforced() {
             state: RunState::Running,
             created_at: now,
             updated_at: now,
+            coordinator_generation: 0,
+            lead_ack: None,
+            execute_on_approval: false,
+            deadline_extension_minutes: 0,
         })
         .await
         .unwrap();
@@ -1838,6 +1864,8 @@ async fn e2e_dag_cycle_rejected_and_dependency_order_enforced() {
         escalations: 0,
         created_at: now,
         updated_at: now,
+        generation: 0,
+        criteria: Vec::new(),
     };
     let mut task_b = task_a.clone();
     task_b.id = id_b;
@@ -1990,6 +2018,10 @@ async fn e2e_plan_gate_blocks_writers_until_approved_and_daemon_stop_checkpoints
             state: RunState::Running,
             created_at: now,
             updated_at: now,
+            coordinator_generation: 0,
+            lead_ack: None,
+            execute_on_approval: false,
+            deadline_extension_minutes: 0,
         })
         .await
         .unwrap();
@@ -2015,6 +2047,8 @@ async fn e2e_plan_gate_blocks_writers_until_approved_and_daemon_stop_checkpoints
             escalations: 0,
             created_at: now,
             updated_at: now,
+            generation: 0,
+            criteria: Vec::new(),
         }])
         .await
         .unwrap();

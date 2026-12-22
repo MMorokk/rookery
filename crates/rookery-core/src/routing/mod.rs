@@ -1,11 +1,12 @@
 //! Deterministic task routing. Inputs come from the daemon's authorized policy,
 //! fresh probes and store snapshot. Selection grants no permission to dispatch.
 mod classify;
+mod failover;
 mod rank;
 
 use crate::{
     api::operator::{SimulateRoutingRequest, SimulateRoutingResponse, SimulatedRoute},
-    config::{EffectivePolicy, MachineConfig, RouteSelection, RoutingStrategy},
+    config::{EffectivePolicy, MachineConfig, ProfileBinding, RouteSelection, RoutingStrategy},
     digest::ContentDigest,
     domain::*,
     ids::*,
@@ -18,6 +19,8 @@ use crate::{
     },
 };
 pub use classify::{classify, Classification, Signals};
+use failover::Rejection;
+pub use failover::{FailoverDecision, FailoverRequest, QualityEvidence, RejectCode};
 pub use rank::Weights;
 use rank::{estimate, rank, Candidate};
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,6 +48,12 @@ pub struct Status {
 pub fn binding_digest(machine: &MachineConfig, id: &RouteId) -> Option<ContentDigest> {
     let route = machine.model_routes.get(id)?;
     let binding = machine.bindings.get(&route.profile)?;
+    // A usage cap is operator policy, not route identity: changing it must
+    // not invalidate probes (spec 7.8).
+    let binding = &ProfileBinding {
+        usage_cap: None,
+        ..binding.clone()
+    };
     let runtime = machine.runtimes.get(&binding.runtime)?;
     let local = route
         .model_ref
@@ -108,12 +117,19 @@ pub struct Requirements {
     pub input: u32,
     /// Upper bound on output tokens.
     pub output: u32,
+    /// Tokens a turn is expected to bill, used only to size a metered
+    /// spend hold (measured turns may exceed any one request). `None`:
+    /// `input` and `output`. Never used for the context check.
+    pub hold: Option<(u32, u32)>,
     /// Optional task deadline.
     pub deadline: Option<Timestamp>,
     /// Optional maximum tier.
     pub ceiling: Option<QualityTier>,
     /// Previous failed assignment, if any.
     pub escalation: Option<Escalation>,
+    /// Operator authorized failover to a lower quality band than the
+    /// previous route (spec 7.2). The task floor still applies.
+    pub downgrade_authorized: bool,
 }
 
 /// A proposed dispatch. Persist the decision even on denial. Reserve the entire
@@ -276,6 +292,13 @@ impl<'a> Router<'a> {
         }
         match entry.billing_mode {
             BillingMode::Api => {
+                // An unreconciled overrun or an exceeded API limit stops metered
+                // routes only; subscription and local routes keep working.
+                if self.snapshot.overrun
+                    || self.snapshot.spent > self.policy.limits.max_estimated_api_usd_micros
+                {
+                    return Err("reconcile spending before dispatch".into());
+                }
                 let amount = amount.ok_or("metered cost unknown, approval required")?;
                 if !PolicyEngine::new(self.policy, self.machine)
                     .check_spend(entry.billing_mode, Some(amount), self.snapshot.spent)
@@ -333,16 +356,26 @@ impl<'a> Router<'a> {
             .into_iter()
             .map(|kind| {
                 limits.admits(&self.snapshot.held, task.run_id, &kind)?;
+                // A spend hold keeps the verified price it was estimated at.
+                let price = matches!(kind, ReservationKind::Spend { .. })
+                    .then(|| crate::budget::verified_price(entry.cost.api_price.as_ref()).cloned())
+                    .flatten();
                 Ok(ReservationRequest {
                     run_id: task.run_id,
                     task_id: Some(task.id),
                     route: Some(entry.id.clone()),
                     kind,
+                    price,
                 })
             })
             .collect()
     }
 
+    /// Hard filters shared by normal and failover selection. `hook` adds
+    /// failover filters (pins, cooldowns, caps, pool rules) after the
+    /// authorization and destination checks, so a disallowed destination is
+    /// always reported as such.
+    #[allow(clippy::too_many_arguments)] // the hook is the eighth: failover filters
     fn qualify<'b>(
         &'b self,
         entry: &'b RouteEntry,
@@ -351,14 +384,22 @@ impl<'a> Router<'a> {
         req: &Requirements,
         class: Classification,
         amount: Option<Money>,
-    ) -> Result<Candidate<'b>, String> {
-        let role = self.policy.roles.get(role).ok_or("unauthorized role")?;
+        hook: &dyn Fn(&RouteEntry) -> Result<(), Rejection>,
+    ) -> Result<Candidate<'b>, Rejection> {
+        use RejectCode as C;
+        let no = |code: RejectCode, reason: &str| (code, reason.to_owned());
+        let role = self
+            .policy
+            .roles
+            .get(role)
+            .ok_or_else(|| no(C::NotAuthorized, "unauthorized role"))?;
         let permitted = match &role.selection {
             RouteSelection::Fixed { profile, route } => {
                 *profile == entry.profile && *route == entry.id
             }
             RouteSelection::Auto { candidates } => candidates.contains(&entry.id),
         };
+        const OUTSIDE: &str = "outside role or candidate restrictions";
         if !permitted
             || self
                 .policy
@@ -369,36 +410,51 @@ impl<'a> Router<'a> {
                 .candidates
                 .as_ref()
                 .is_some_and(|ids| !ids.contains(&entry.id))
-            || req.exclude.contains(&entry.profile)
         {
-            return Err("outside role or candidate restrictions".into());
+            return Err(no(C::NotAuthorized, OUTSIDE));
+        }
+        if req.exclude.contains(&entry.profile) {
+            return Err(no(C::ReviewIndependence, OUTSIDE));
+        }
+        const DESTINATION: &str = "project, billing or destination policy";
+        if (req.local_only || self.policy.limits.data_policy == DataPolicy::LocalOnly)
+            && !entry.is_local()
+        {
+            return Err(no(C::LocalOnly, DESTINATION));
         }
         if !PolicyEngine::new(self.policy, self.machine)
             .check_route(&entry.id)
             .is_allowed()
-            || req.local_only && !entry.is_local()
         {
-            return Err("project, billing or destination policy".into());
+            return Err(no(C::NotAuthorized, DESTINATION));
         }
         if let Some(model) = &self.machine.bindings[&entry.profile].model_ref {
             let lm = self
                 .machine
                 .local_models
                 .get(model)
-                .ok_or("missing bound local model")?;
+                .ok_or_else(|| no(C::NotAuthorized, "missing bound local model"))?;
             if !lm.allowed_projects.is_empty()
                 && !lm.allowed_projects.contains(&self.policy.project)
             {
-                return Err("profile model project restriction".into());
+                return Err(no(C::NotAuthorized, "profile model project restriction"));
             }
         }
+        hook(entry)?;
         if !matches!(&entry.verification,VerificationStatus::Verified{at,evidence} if !evidence.trim().is_empty() && *at<=self.now)
         {
-            return Err("unverified or changed binding, probe required".into());
+            return Err(no(
+                C::Capability,
+                "unverified or changed binding, probe required",
+            ));
         }
-        let status = self.snapshot.status.get(&entry.id).ok_or("no probe")?;
+        let status = self
+            .snapshot
+            .status
+            .get(&entry.id)
+            .ok_or_else(|| no(C::Capability, "no probe"))?;
         if !status.ready {
-            return Err("account or runtime unavailable".into());
+            return Err(no(C::Capacity, "account or runtime unavailable"));
         }
         let q = &status.quality;
         if q.samples == 0
@@ -406,7 +462,7 @@ impl<'a> Router<'a> {
             || !(1..=1000).contains(&q.success_permille)
             || !(1..=1000).contains(&q.tool_reliability_permille)
         {
-            return Err("missing or failed calibration".into());
+            return Err(no(C::QualityBelowFloor, "missing or failed calibration"));
         }
         let required = match role.kind {
             RoleKind::Coordinator => ModelCapability::Coordinate,
@@ -416,14 +472,14 @@ impl<'a> Router<'a> {
         if !entry.capabilities.contains(&required)
             || !task.required_capabilities.is_subset(&entry.capabilities)
         {
-            return Err("missing required capability".into());
+            return Err(no(C::Capability, "missing required capability"));
         }
         let context = req
             .input
             .checked_add(req.output)
-            .ok_or("context overflow")?;
+            .ok_or_else(|| no(C::Context, "context overflow"))?;
         if context == 0 || entry.context_limit.is_none_or(|limit| context > limit) {
-            return Err("insufficient verified context".into());
+            return Err(no(C::Context, "insufficient verified context"));
         }
         if let Some(deadline) = req.deadline {
             if deadline <= self.now
@@ -431,23 +487,35 @@ impl<'a> Router<'a> {
                     .latency_ms
                     .is_none_or(|ms| u128::from(ms) > deadline.since(self.now).as_millis())
             {
-                return Err("deadline cannot be verified".into());
+                return Err(no(C::Capacity, "deadline cannot be verified"));
             }
         }
         let tier = entry.tier_for(task.family.as_deref());
         if tier < class.floor || req.ceiling.is_some_and(|max| tier > max) {
-            return Err("outside quality floor or ceiling".into());
+            return Err(no(C::QualityBelowFloor, "outside quality floor or ceiling"));
         }
         if let Some(e) = &req.escalation {
             let previous = self
                 .catalog
                 .get(&e.from)
-                .ok_or("previous assignment unavailable")?;
+                .ok_or_else(|| no(C::NotAuthorized, "previous assignment unavailable"))?;
             if tier <= previous.tier_for(task.family.as_deref()) {
-                return Err("escalation requires a stronger tier".into());
+                return Err(no(
+                    C::QualityBelowFloor,
+                    "escalation requires a stronger tier",
+                ));
             }
         }
-        let requests = self.reservations(task, entry, amount.as_ref())?;
+        let requests = self
+            .reservations(task, entry, amount.as_ref())
+            .map_err(|reason| {
+                let code = if reason == "quota exhausted" {
+                    C::Exhausted
+                } else {
+                    C::Budget
+                };
+                (code, reason)
+            })?;
         Ok(Candidate {
             entry,
             status,
@@ -494,15 +562,17 @@ impl<'a> Router<'a> {
         };
         let mut candidates = Vec::new();
         for entry in self.catalog.values() {
-            let amount = estimate(entry, req.input, req.output);
-            let rejected_reason = match self.qualify(entry, task, role, req, class, amount.clone())
-            {
-                Ok(c) => {
-                    candidates.push(c);
-                    None
-                }
-                Err(message) => Some(message),
-            };
+            let (hold_in, hold_out) = req.hold.unwrap_or((req.input, req.output));
+            let amount = estimate(entry, hold_in, hold_out);
+            let rejection =
+                match self.qualify(entry, task, role, req, class, amount.clone(), &|_| Ok(())) {
+                    Ok(c) => {
+                        candidates.push(c);
+                        None
+                    }
+                    Err(rejection) => Some(rejection),
+                };
+            let (code, rejected_reason) = rejection.unzip();
             decision.candidates.push(CandidateEvaluation {
                 route: entry.id.clone(),
                 tier: entry.tier_for(task.family.as_deref()),
@@ -510,6 +580,7 @@ impl<'a> Router<'a> {
                 rejected_reason,
                 estimated_cost: amount,
                 relative_cost: entry.cost.relative_cost,
+                code,
             });
         }
         let mut requests = Vec::new();
@@ -533,11 +604,6 @@ impl<'a> Router<'a> {
         }
         if task.state != TaskState::Queued {
             gate = Err("task must be queued");
-        }
-        if self.snapshot.overrun
-            || self.snapshot.spent > self.policy.limits.max_estimated_api_usd_micros
-        {
-            gate = Err("reconcile spending before dispatch");
         }
         if req.signals.tool_sufficient {
             gate = Err("use deterministic tool without inference");
@@ -616,6 +682,8 @@ impl<'a> Router<'a> {
                 escalations: 0,
                 created_at: self.now,
                 updated_at: self.now,
+                generation: 0,
+                criteria: Vec::new(),
             };
             let Proposal {
                 classification,

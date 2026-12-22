@@ -14,10 +14,7 @@ pub(super) fn estimate(entry: &RouteEntry, input: u32, output: u32) -> Option<Mo
     if entry.billing_mode != BillingMode::Api || input == 0 || output == 0 {
         return None;
     }
-    let p = entry.cost.api_price.as_ref()?;
-    if p.provenance.trim().is_empty() || p.as_of.trim().is_empty() {
-        return None;
-    }
+    let p = crate::budget::verified_price(entry.cost.api_price.as_ref())?;
     let total = u128::from(input) * u128::from(p.input_micros_per_mtok)
         + u128::from(output) * u128::from(p.output_micros_per_mtok);
     Some(Money {

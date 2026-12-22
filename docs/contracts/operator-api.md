@@ -51,7 +51,19 @@ Status: accepted contract (Task 1). DTOs: `rookery_core::api::operator`
 | `run ... [--dry-run] [--goal/--goal-file/--plan] [--mode] [--scope] [--plan-review] [--profile]` | `POST /v1/runs` | `CreateRunRequest` → `CreateRunResponse` (`created` or `dry_run`) |
 | `routing simulate --project --team --goal` | `POST /v1/routing/simulate` | `SimulateRoutingRequest` → `SimulateRoutingResponse` (no inference) |
 | `routing explain RUN_ID TASK_ID` | `GET /v1/runs/{run_id}/tasks/{task_id}/routing` | → `RoutingExplanation` |
-| `usage RUN_ID` | `GET /v1/runs/{run_id}/usage` | → `RunUsage` |
+| `usage RUN_ID [--by task\|route\|phase\|account]` | `GET /v1/runs/{run_id}/usage?by=` | → `RunUsage` (`by` + `breakdown` only when grouped; account rows name the profile and pool; 400 for an unknown grouping) |
+| `routes health [--json]` | `GET /v1/routes/health` | → `RoutesHealth` (bucket state, reset labelled `provider`/`estimated`/`unknown`, operator cap and `unenforced` flag, pool, account-proxy compatibility with reason) |
+| `pools show [--json]` | `GET /v1/pools` | → `PoolList` (read-only; members, caps, switch points, tier-1 state and reason; never credentials, paths or tokens; no write method exists) |
+| `recovery status RUN_ID` | `GET /v1/runs/{run_id}/recovery` | → `RunRecovery` (summary `healthy \| degraded \| blocked-on-dependencies \| waiting-user \| completed`, open recoveries with blocked reason and labelled wake time, review waits) |
+| `recovery resume RUN_ID TASK_ID [--extend-minutes N] [--continue-in-place \| --discard-work]` | `POST /v1/runs/{run_id}/tasks/{task_id}/recovery/resume` | `ResumeRecoveryRequest` → `RecoveryActionResponse` (capacity wait: re-evaluated now; `Waiting{Deadline}`/`NeedsReview`: revalidated, re-entered at a new generation; closed merge gate: reviewer replacement; 409 with the reason when revalidation fails) |
+| `recovery simulate --fixture quota-exhaustion\|quota-and-budget --project P --team T` | `POST /v1/recovery/simulate` | `SimulateRecoveryRequest` → `SimulateRecoveryResponse` (synthetic incidents through the failover router; `adapter_launches` is always 0; `quality-baseline` is 400 here) |
+| `recovery simulate --fixture quality-baseline [--fixtures-dir D] [--report F]` | — (local: `efficiency::quality::record_baseline`; no daemon, no provider call) | — |
+| `recovery replace-lead RUN_ID --generation G` | `POST /v1/runs/{run_id}/lead/replace` | `ReplaceLeadRequest` → `RecoveryActionResponse` (`started`; 409 when G is not the current coordinator generation or the run is not running or planning) |
+| `recovery replace-reviewer RUN_ID TASK_ID [--commit SHA]` | `POST /v1/runs/{run_id}/tasks/{task_id}/reviewer/replace` | `ReplaceReviewerRequest` → `RecoveryActionResponse` (submitted commit only; new review-gate epoch; old, failed and deferred-excluded reviewer routes and authors never used) |
+| `recovery replace-plan-reviewer PLAN_ID --revision R` | `POST /v1/plans/{plan_id}/reviewer/replace` | `ReplacePlanReviewerRequest` → `RecoveryActionResponse` (409 unless R is current) |
+| `criteria waive TASK_ID CRITERION --reason "..."` | `POST /v1/tasks/{task_id}/criteria/{criterion_id}/waive` | `WaiveCriterionRequest` → `TaskActionResponse` (recorded with its reason; shown as "waived by operator", never "passed") |
+| `criteria recheck TASK_ID` | `POST /v1/tasks/{task_id}/criteria/recheck` | → `TaskActionResponse` (executes nothing; completes only an approved or completion-parked task whose criteria are all met) |
+| `task resume TASK_ID` | `POST /v1/tasks/{task_id}/resume` | → `TaskActionResponse` (a writer's clarification park → fenced handover at a new generation, work carried over; lead/reviewer task, no worker or an open recovery → 409; pending review → recheck, reviewer if none ran) |
 | `daemon start` | — (local: spawns the daemon, waits for `GET /v1/daemon/status`) | — |
 | `daemon status` | `GET /v1/daemon/status` | → `DaemonStatus` |
 | `daemon stop` | `POST /v1/daemon/stop` | `DaemonStopRequest { mode: checkpoint \| stop_workers }` → `StopReport` |

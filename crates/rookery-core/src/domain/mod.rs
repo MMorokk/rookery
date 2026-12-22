@@ -3,6 +3,7 @@
 pub mod approval;
 pub mod budget;
 pub mod catalog;
+pub mod criteria;
 pub mod event;
 pub mod message;
 pub mod plan;
@@ -24,6 +25,7 @@ pub use catalog::{
     ApiPrice, CandidateEvaluation, CostInfo, LocalComputeCost, MeasuredQuality, ModelSelector,
     QuotaStatus, RouteDecision, RouteEntry,
 };
+pub use criteria::{CheckEvidence, Criterion, CriterionKind, CriterionStatus};
 pub use event::{Event, EventKind, NewEvent, OutputStream};
 pub use message::{
     KnowledgeEntry, Message, MessageKind, MessageState, NewMessage, MAX_KNOWLEDGE_VALUE_BYTES,

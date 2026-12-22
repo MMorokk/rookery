@@ -66,6 +66,47 @@ integration fixes; don't build on them. Before pruning:
 
 The full commands, evidence and caveats are in `docs/verification-report.md`.
 
+### Resilience and account pooling (branch `resilience`, Tasks 1-13)
+
+The resilience plan (`docs/superpowers/plans/2026-12-20-resilience-and-account-pooling.md`; spec
+`docs/computer-use-and-resilience-plan.md`) is implemented on the `resilience`
+branch, not yet merged and never pushed. Typed incidents feed a persisted
+health registry; a fenced recovery transaction (drain, checkpoint, reserve,
+restore) replaces the old "pause the account" branch; lead and reviewer
+replacement, usage settlement, efficiency profiles and the criteria ledger
+build on it. See ADR 0016 and 0017, `docs/contracts/resilience.md` and
+`docs/contracts/account-proxy.md`.
+
+- `resilience.enabled` defaults to false. With it off, quota and pause
+  routing is unchanged (a failed route pauses its task, nothing falls back),
+  but these default-path behaviours did change (see the README):
+  - checkpoint stop hands every live writer over through the fenced recovery
+    transaction and resumes it on `rookery resume`; a credential-shaped or
+    over-cap checkpoint quarantines the task, with the operator exits
+    `recovery resume --continue-in-place` and `--discard-work` (R28, ADR 0018);
+  - High and Critical tasks get an automatic independent review (R37);
+  - metered turns without a reported cost are charged an estimated spend, and
+    spend over the API limit rejects metered routes (R31, R33);
+  - a `usage_cap` blocks its account while usage is unknown, which it always
+    is with the shipped adapters (or is never enforced with
+    `allow_unknown_usage`); a startup warning names each such binding;
+  - a configured pool rotates within the pool on the same model (tier 2, R21).
+  Account pools exist only when defined in trusted machine config.
+- **Tier 1 is dormant.** Every harness is `ProxyCompat::Unverified`, so
+  in-session switching through the loopback account proxy never engages.
+  Route switching (tiers 2 and 3) is the active path. The Step 0 findings and
+  the attended live checklist are in `docs/contracts/account-proxy.md`.
+- **Carry 1.** A partial `[resilience]` section in a manifest takes serde
+  defaults (`enabled = false`), not the machine's values. It must restate
+  `enabled` and any non-default machine values. Documented in the README and
+  `config/machine.example.toml`; the behaviour itself is unchanged.
+- Verification status is in `docs/verification-report.md` ("Resilience and
+  account pooling"). Live gates are unverified: no live request was
+  authorized, there is one account per provider, and no harness is verified for
+  the proxy. `rf10_long_run_restart_restore` was added in Task 13.
+- Known load-sensitive tests (fail once under a full parallel run, pass alone):
+  see the gate record in the verification report.
+
 ### Not verified
 
 Do not treat the repository as production-release verified. These were not

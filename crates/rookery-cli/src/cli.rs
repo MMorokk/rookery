@@ -72,6 +72,21 @@ pub enum Command {
     /// Show usage records and budget reservations for a run.
     Usage(UsageArgs),
 
+    /// Show route health: cooldowns, resets, operator caps and proxy compatibility.
+    Routes(RoutesArgs),
+
+    /// Show account pools from machine config (read-only; never credentials).
+    Pools(PoolsArgs),
+
+    /// Inspect, resume or simulate task recovery; replace a lead or reviewer.
+    Recovery(RecoveryArgs),
+
+    /// Waive or re-check a task's acceptance criteria (operator only).
+    Criteria(CriteriaArgs),
+
+    /// Resume a parked task (operator only).
+    Task(TaskArgs),
+
     /// Start, inspect, or stop the local orchestration daemon.
     Daemon(DaemonArgs),
 
@@ -410,6 +425,201 @@ pub enum RoutingCommand {
 pub struct UsageArgs {
     /// Run ID.
     pub run_id: RunId,
+    /// Group the totals by task, route, phase or account.
+    #[arg(long, value_enum)]
+    pub by: Option<UsageByArg>,
+}
+
+/// `rookery usage --by`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UsageByArg {
+    /// By task.
+    Task,
+    /// By route.
+    Route,
+    /// By phase.
+    Phase,
+    /// By account (pool members separately).
+    Account,
+}
+
+impl From<UsageByArg> for rookery_core::api::operator::UsageGrouping {
+    fn from(v: UsageByArg) -> Self {
+        match v {
+            UsageByArg::Task => Self::Task,
+            UsageByArg::Route => Self::Route,
+            UsageByArg::Phase => Self::Phase,
+            UsageByArg::Account => Self::Account,
+        }
+    }
+}
+
+/// Arguments for `rookery routes`.
+#[derive(Debug, Args)]
+pub struct RoutesArgs {
+    /// Routes subcommand.
+    #[command(subcommand)]
+    pub command: RoutesCommand,
+}
+
+/// Subcommands under `rookery routes`.
+#[derive(Debug, Subcommand)]
+pub enum RoutesCommand {
+    /// Show each route's health, reset time, cap and proxy compatibility.
+    Health,
+}
+
+/// Arguments for `rookery pools`.
+#[derive(Debug, Args)]
+pub struct PoolsArgs {
+    /// Pools subcommand.
+    #[command(subcommand)]
+    pub command: PoolsCommand,
+}
+
+/// Subcommands under `rookery pools`.
+#[derive(Debug, Subcommand)]
+pub enum PoolsCommand {
+    /// Show pools, member order, thresholds and per-member state.
+    Show,
+}
+
+/// `rookery recovery simulate --fixture`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FixtureArg {
+    /// Each candidate route exhausted in turn.
+    QuotaExhaustion,
+    /// As above, with the metered budget spent.
+    QuotaAndBudget,
+    /// The efficiency quality baseline (local, no daemon).
+    QualityBaseline,
+}
+
+/// Arguments for `rookery recovery`.
+#[derive(Debug, Args)]
+pub struct RecoveryArgs {
+    /// Recovery subcommand.
+    #[command(subcommand)]
+    pub command: RecoveryCommand,
+}
+
+/// Subcommands under `rookery recovery`.
+#[derive(Debug, Subcommand)]
+pub enum RecoveryCommand {
+    /// Show the run's recovery state, waits and summary.
+    Status {
+        /// Run ID.
+        run_id: RunId,
+    },
+    /// Resume a parked recovery (deadline, review, needs review) after revalidation.
+    Resume {
+        /// Run ID.
+        run_id: RunId,
+        /// Task ID.
+        task_id: TaskId,
+        /// Minutes to add to the run deadline first.
+        #[arg(long)]
+        extend_minutes: Option<u32>,
+        /// Quarantined task: relaunch on its original worktree without
+        /// capturing a checkpoint (after you reviewed the refused content).
+        #[arg(long, conflicts_with = "discard_work")]
+        continue_in_place: bool,
+        /// Quarantined task: relaunch fresh from the run base. Deletes the
+        /// task's saved checkpoint, if any (irreversible); the parked
+        /// worktree is left on disk, untouched.
+        #[arg(long)]
+        discard_work: bool,
+    },
+    /// Simulate recovery on synthetic fixtures (no provider calls).
+    Simulate {
+        /// Fixture.
+        #[arg(long, value_enum)]
+        fixture: FixtureArg,
+        /// Project (quota fixtures).
+        #[arg(long)]
+        project: Option<ProjectId>,
+        /// Team (quota fixtures).
+        #[arg(long)]
+        team: Option<TeamName>,
+        /// Quality fixtures directory (default: `tests/fixtures/quality` in the workspace).
+        #[arg(long)]
+        fixtures_dir: Option<PathBuf>,
+        /// Report to update (default: `docs/verification-report.md` in the workspace).
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
+    /// Replace the run's lead (compare-and-set on the coordinator generation).
+    ReplaceLead {
+        /// Run ID.
+        run_id: RunId,
+        /// The coordinator generation shown by `recovery status`.
+        #[arg(long)]
+        generation: u64,
+    },
+    /// Replace a task's code reviewer at its submitted commit.
+    ReplaceReviewer {
+        /// Run ID.
+        run_id: RunId,
+        /// Task ID.
+        task_id: TaskId,
+        /// Submitted commit under review (default: the latest submission).
+        #[arg(long, value_parser = parse_commit)]
+        commit: Option<rookery_core::ids::CommitSha>,
+    },
+    /// Replace a plan's reviewer at its current revision.
+    ReplacePlanReviewer {
+        /// Plan ID.
+        plan_id: PlanId,
+        /// Revision under review.
+        #[arg(long, value_parser = parse_revision)]
+        revision: RevisionNumber,
+    },
+}
+
+/// Arguments for `rookery criteria`.
+#[derive(Debug, Args)]
+pub struct CriteriaArgs {
+    /// Criteria subcommand.
+    #[command(subcommand)]
+    pub command: CriteriaCommand,
+}
+
+/// Subcommands under `rookery criteria`.
+#[derive(Debug, Subcommand)]
+pub enum CriteriaCommand {
+    /// Waive one criterion with a recorded reason (shown as "waived by operator").
+    Waive {
+        /// Task ID.
+        task_id: TaskId,
+        /// Criterion ID (e.g. `check-1`).
+        criterion: rookery_core::ids::CriterionId,
+        /// Why (required, recorded).
+        #[arg(long)]
+        reason: String,
+    },
+    /// Re-check a task's criteria against the daemon's evidence.
+    Recheck {
+        /// Task ID.
+        task_id: TaskId,
+    },
+}
+
+/// Arguments for `rookery task`.
+#[derive(Debug, Args)]
+pub struct TaskArgs {
+    /// Task subcommand.
+    #[command(subcommand)]
+    pub command: TaskCommand,
+}
+
+/// Subcommands under `rookery task`.
+#[derive(Debug, Subcommand)]
+pub enum TaskCommand {
+    /// Resume a parked task (waiting for clarification or a review).
+    Resume {
+        /// Task ID.
+        task_id: TaskId,
+    },
 }
 
 /// Arguments for `rookery daemon`.
@@ -856,4 +1066,9 @@ fn parse_profile_rebind(raw: &str) -> Result<(ProfileName, ProfileName), String>
     let old = ProfileName::new(old).map_err(|e| e.to_string())?;
     let new = ProfileName::new(new).map_err(|e| e.to_string())?;
     Ok((old, new))
+}
+
+fn parse_commit(raw: &str) -> Result<rookery_core::ids::CommitSha, String> {
+    rookery_core::ids::CommitSha::new(raw)
+        .map_err(|_| format!("invalid commit `{raw}`: expected a full lower-case hex SHA"))
 }

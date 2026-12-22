@@ -2,7 +2,10 @@ use super::*;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use reqwest::{Client, RequestBuilder};
 use rookery_core::{
-    api::operator::{LogsResponse, PlanView, RunStatus, RunUsage},
+    api::operator::{
+        LogsResponse, PlanView, PoolList, RecoveryActionResponse, ResumeRecoveryRequest,
+        RoutesHealth, RunRecovery, RunStatus, RunUsage,
+    },
     domain::RunState,
 };
 use std::time::{Duration, Instant};
@@ -127,6 +130,56 @@ impl OperatorClient for Operator {
             Err(e) => d.usage.push(e),
         }
         match self
+            .get::<RunRecovery>(format!("/runs/{run}/recovery"))
+            .await
+        {
+            Ok(r) => {
+                d.health = r.summary.as_str().to_owned();
+                d.recoveries = r.recoveries.iter().map(recovery_row).collect();
+                d.review.extend(
+                    r.review_waits
+                        .into_iter()
+                        .map(|w| format!("review wait {}: {}", w.task_id, w.reason)),
+                );
+            }
+            Err(e) => d.health = e,
+        }
+        if let Ok(h) = self.get::<RoutesHealth>("/routes/health".into()).await {
+            d.routes.extend(h.routes.into_iter().map(|r| {
+                let cap = r.cap_bp.map_or(String::new(), |c| {
+                    format!(
+                        " cap {:.1}%{}",
+                        f64::from(c) / 100.0,
+                        if r.unenforced {
+                            " (unenforced: usage unknown)"
+                        } else {
+                            ""
+                        }
+                    )
+                });
+                format!(
+                    "{} {:?} reset {}{cap}{}",
+                    r.route,
+                    r.state,
+                    wake_text(r.until, r.reset),
+                    r.proxy
+                        .map(|p| format!(" proxy {:?}", p.state))
+                        .unwrap_or_default()
+                )
+            }));
+        }
+        if let Ok(p) = self.get::<PoolList>("/pools".into()).await {
+            d.routes.extend(p.pools.into_iter().map(|p| {
+                format!(
+                    "pool {} ({} members) tier 1 {}: {}",
+                    p.name,
+                    p.members.len(),
+                    if p.tier1_active { "active" } else { "off" },
+                    p.tier1_reason
+                )
+            }));
+        }
+        match self
             .get::<LogsResponse>(format!("/runs/{run}/logs?limit=100"))
             .await
         {
@@ -167,6 +220,14 @@ impl OperatorClient for Operator {
             .await
             .map(drop)
     }
+    async fn resume_recovery(&self, run: RunId, task: TaskId) -> Result<String, String> {
+        let r: RecoveryActionResponse = decode(
+            self.post(format!("/runs/{run}/tasks/{task}/recovery/resume"))
+                .json(&ResumeRecoveryRequest::default()),
+        )
+        .await?;
+        Ok(r.message)
+    }
 }
 enum Mode {
     Browse,
@@ -201,7 +262,7 @@ async fn drive(
             .unwrap_or("none");
         let prompt = match &mode {
             Mode::Browse => d.notice.clone().unwrap_or_else(|| {
-                format!("q quit | p pause/resume | a review | Tab select | m message {recipient}")
+                format!("q quit | p pause/resume | a review | r resume capacity wait | Tab select | m message {recipient}")
             }),
             Mode::Message(id, text) => format!("To {id} (Enter sends, Esc cancels) {text}"),
             Mode::Confirm(id, summary) => format!("Grant {id}? y confirms, Esc cancels. {summary}"),
@@ -248,6 +309,7 @@ async fn drive(
             (_, KeyCode::Esc) => mode = Mode::Browse,
             (Mode::Browse, KeyCode::Char('q')) => break,
             (Mode::Browse, KeyCode::Char('p')) => d.toggle_pause().await,
+            (Mode::Browse, KeyCode::Char('r')) => d.resume_capacity().await,
             (Mode::Browse, KeyCode::Tab) => worker = (worker + 1) % d.snapshot.workers.len().max(1),
             (Mode::Browse, KeyCode::Char('m')) => {
                 if let Ok(id) = recipient.parse() {
