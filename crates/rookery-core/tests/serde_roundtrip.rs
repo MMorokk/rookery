@@ -45,6 +45,7 @@ fn records_round_trip() {
         coordinator_generation: 0,
         lead_ack: None,
         execute_on_approval: false,
+        deadline_extension_minutes: 0,
     };
     round_trip(&run);
 
@@ -214,6 +215,7 @@ fn api_dtos_round_trip() {
             coordinator_generation: 0,
             lead_ack: None,
             execute_on_approval: false,
+            deadline_extension_minutes: 0,
         },
     };
     round_trip(&resp);

@@ -112,6 +112,30 @@ pub mod paths {
     pub const APPROVAL_RESOLVE: &str = "/v1/approvals/{approval_id}/resolve";
     /// `GET` SSE event stream (`?run=`; resume with `Last-Event-ID`).
     pub const EVENTS: &str = "/v1/events";
+    /// `GET` health of every configured route (cooldowns, caps, proxy
+    /// compatibility).
+    pub const ROUTES_HEALTH: &str = "/v1/routes/health";
+    /// `GET` account pools from machine config (never credentials).
+    pub const POOLS: &str = "/v1/pools";
+    /// `GET` recovery state of a run's tasks.
+    pub const RUN_RECOVERY: &str = "/v1/runs/{run_id}/recovery";
+    /// `POST` operator resume of a parked recovery.
+    pub const RUN_TASK_RECOVERY_RESUME: &str = "/v1/runs/{run_id}/tasks/{task_id}/recovery/resume";
+    /// `POST` synthetic recovery simulation (no adapter launch).
+    pub const RECOVERY_SIMULATE: &str = "/v1/recovery/simulate";
+    /// `POST` operator lead replacement.
+    pub const RUN_LEAD_REPLACE: &str = "/v1/runs/{run_id}/lead/replace";
+    /// `POST` operator code-reviewer replacement.
+    pub const RUN_TASK_REVIEWER_REPLACE: &str =
+        "/v1/runs/{run_id}/tasks/{task_id}/reviewer/replace";
+    /// `POST` operator plan-reviewer replacement.
+    pub const PLAN_REVIEWER_REPLACE: &str = "/v1/plans/{plan_id}/reviewer/replace";
+    /// `POST` operator waiver of one acceptance criterion.
+    pub const TASK_CRITERION_WAIVE: &str = "/v1/tasks/{task_id}/criteria/{criterion_id}/waive";
+    /// `POST` operator re-check of a task's criteria.
+    pub const TASK_CRITERIA_RECHECK: &str = "/v1/tasks/{task_id}/criteria/recheck";
+    /// `POST` operator resume of a parked task.
+    pub const TASK_RESUME: &str = "/v1/tasks/{task_id}/resume";
 }
 
 // ---- auth / daemon ---------------------------------------------------------
@@ -458,6 +482,10 @@ pub struct DryRunReport {
     /// inference, discovery or probing. Absent from older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight: Option<crate::budget::Preflight>,
+    /// Headroom of each fixed role's account against its operator cap
+    /// (`effective_cap()`), in basis points. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headroom: Vec<AccountHeadroom>,
 }
 
 /// `POST /v1/runs` response.
@@ -589,6 +617,12 @@ pub struct RunUsage {
     pub records: Vec<UsageRecord>,
     /// Reservations.
     pub reservations: Vec<Reservation>,
+    /// Grouping of `breakdown` (`?by=`); absent without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<UsageGrouping>,
+    /// Totals per group (`?by=`); empty without one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub breakdown: Vec<UsageBreakdownRow>,
 }
 
 /// `GET /v1/runs/{run_id}/decisions`.
@@ -752,4 +786,477 @@ pub struct ApprovalView {
 pub struct EventStreamQuery {
     /// Only this run.
     pub run: Option<RunId>,
+}
+
+// ---- resilience operator surfaces (Task 12) -------------------------------
+
+/// How a reset or wake time is known. A time the daemon predicts is
+/// "estimated"; a missing one is "unknown" (never a guessed time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetLabel {
+    /// Reported by the provider (header or body).
+    Provider,
+    /// Predicted by the daemon (e.g. its minimum cooldown).
+    Estimated,
+    /// Not known.
+    Unknown,
+}
+
+impl ResetLabel {
+    /// Label for a reset time `until` reported with `source`: a provider
+    /// time is `Provider`; a time the daemon computed (backoff, cooldown
+    /// floor) is `Estimated`; no time is `Unknown`.
+    pub fn of(until: Option<Timestamp>, source: crate::resilience::ResetSource) -> Self {
+        match (until, source) {
+            (None, _) => Self::Unknown,
+            (Some(_), crate::resilience::ResetSource::Unknown) => Self::Estimated,
+            (Some(_), _) => Self::Provider,
+        }
+    }
+
+    /// Label for a bucket's reset. An exhausted bucket whose reset the
+    /// provider did not report has an unknown reset: its `until` is only
+    /// the daemon's next capacity check, never a predicted reset.
+    pub fn for_bucket(
+        state: crate::resilience::BucketState,
+        until: Option<Timestamp>,
+        source: crate::resilience::ResetSource,
+    ) -> Self {
+        if state == crate::resilience::BucketState::Exhausted
+            && source == crate::resilience::ResetSource::Unknown
+        {
+            return Self::Unknown;
+        }
+        Self::of(until, source)
+    }
+
+    /// Human text.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::Estimated => "estimated",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Account-proxy (tier 1) compatibility of a harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyCompatState {
+    /// Verified live: in-session switching may be used.
+    Verified,
+    /// Not verified live: in-session switching is off.
+    Unverified,
+    /// Cannot use the proxy.
+    Incompatible,
+}
+
+/// A harness's proxy compatibility and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyCompatView {
+    /// State.
+    pub state: ProxyCompatState,
+    /// Why (fixed daemon text).
+    pub reason: String,
+}
+
+/// Health of one configured route (`GET /v1/routes/health`). Fractions are
+/// basis points (10000 = the whole quota window).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteHealth {
+    /// Route.
+    pub route: RouteId,
+    /// Profile it is bound to.
+    pub profile: ProfileName,
+    /// Provider.
+    pub provider: Option<ProviderKind>,
+    /// Harness.
+    pub harness: Option<HarnessKind>,
+    /// Account label (a reference, never a credential).
+    pub account: Option<AccountRef>,
+    /// Model.
+    pub model: Option<String>,
+    /// Billing.
+    pub billing: crate::domain::provider::BillingMode,
+    /// Bucket state.
+    pub state: crate::resilience::BucketState,
+    /// End of the cooldown, if known.
+    pub until: Option<Timestamp>,
+    /// How `until` is known.
+    pub reset: ResetLabel,
+    /// Redacted evidence of the last incident.
+    pub evidence: Option<String>,
+    /// Operator cap (`effective_cap()`), when one is configured.
+    pub cap_bp: Option<u32>,
+    /// Last reported usage of the account in the current window.
+    pub used_bp: Option<u32>,
+    /// Capped, usage unknown and `allow_unknown_usage` on: the cap is not
+    /// enforced.
+    pub unenforced: bool,
+    /// Capped, usage unknown and `allow_unknown_usage` off: the route is
+    /// not used.
+    pub cap_unenforceable: bool,
+    /// Pool the profile belongs to.
+    pub pool: Option<crate::ids::PoolName>,
+    /// Account-proxy compatibility of the harness.
+    pub proxy: Option<ProxyCompatView>,
+}
+
+/// `GET /v1/routes/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutesHealth {
+    /// Routes, by ID.
+    pub routes: Vec<RouteHealth>,
+}
+
+/// One member of a pool (`GET /v1/pools`). Never a credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolMemberView {
+    /// Profile.
+    pub profile: ProfileName,
+    /// Priority (0 = first).
+    pub priority: u32,
+    /// Harness.
+    pub harness: Option<HarnessKind>,
+    /// Account label.
+    pub account: Option<AccountRef>,
+    /// Operator cap.
+    pub cap_bp: Option<u32>,
+    /// Usage fraction at which the pool leaves this member.
+    pub switch_point_bp: Option<u32>,
+    /// Last reported usage.
+    pub used_bp: Option<u32>,
+    /// Bucket state.
+    pub state: crate::resilience::BucketState,
+    /// End of the cooldown, if known.
+    pub until: Option<Timestamp>,
+    /// How `until` is known.
+    pub reset: ResetLabel,
+    /// Account-proxy compatibility of the member's harness.
+    pub proxy: Option<ProxyCompatView>,
+}
+
+/// One account pool, from machine config only (read-only everywhere).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolView {
+    /// Name.
+    pub name: crate::ids::PoolName,
+    /// Provider.
+    pub provider: ProviderKind,
+    /// Switch threshold.
+    pub switch_threshold_bp: u32,
+    /// In-session switching requested by config.
+    pub in_session: bool,
+    /// Terms acknowledged by the operator.
+    pub terms_acknowledged: bool,
+    /// Whether tier 1 (in-session switching through the account proxy) is
+    /// active for this pool.
+    pub tier1_active: bool,
+    /// Why tier 1 is or is not active.
+    pub tier1_reason: String,
+    /// Members in priority order.
+    pub members: Vec<PoolMemberView>,
+}
+
+/// `GET /v1/pools`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolList {
+    /// Pools, by name.
+    pub pools: Vec<PoolView>,
+}
+
+/// Operator-facing summary of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunHealthSummary {
+    /// Nothing is recovering or waiting.
+    Healthy,
+    /// Work recovered or is recovering onto other routes.
+    Degraded,
+    /// Remaining work waits for capacity or dependencies.
+    BlockedOnDependencies,
+    /// An operator decision is needed.
+    WaitingUser,
+    /// The run finished.
+    Completed,
+}
+
+impl RunHealthSummary {
+    /// Human text.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::BlockedOnDependencies => "blocked-on-dependencies",
+            Self::WaitingUser => "waiting-user",
+            Self::Completed => "completed",
+        }
+    }
+}
+
+/// One task's recovery (`GET /v1/runs/{run_id}/recovery`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryView {
+    /// Task.
+    pub task_id: TaskId,
+    /// Task title (redacted).
+    pub title: String,
+    /// Task state.
+    pub task_state: crate::domain::task::TaskState,
+    /// Fence generation.
+    pub generation: u64,
+    /// Recovery step.
+    pub state: crate::resilience::RecoveryState,
+    /// Route that failed.
+    pub from_route: RouteId,
+    /// Replacement route.
+    pub to_route: Option<RouteId>,
+    /// Switch tier.
+    pub tier: crate::resilience::SwitchTier,
+    /// Failure class of the incident.
+    pub incident: crate::traits::adapter::FailureClass,
+    /// Redacted evidence.
+    pub evidence: String,
+    /// When the recovery looks again, if known.
+    pub wake_at: Option<Timestamp>,
+    /// How `wake_at` is known.
+    pub wake: ResetLabel,
+    /// What blocks it, for people.
+    pub blocked_reason: Option<String>,
+    /// Whether `recovery resume` applies.
+    pub resumable: bool,
+}
+
+/// A task whose review waits for a reviewer (`Waiting { Review }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewWaitView {
+    /// Task.
+    pub task_id: TaskId,
+    /// Submitted commit under review.
+    pub commit: Option<CommitSha>,
+    /// Why.
+    pub reason: String,
+}
+
+/// `GET /v1/runs/{run_id}/recovery`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRecovery {
+    /// Run.
+    pub run_id: RunId,
+    /// Summary.
+    pub summary: RunHealthSummary,
+    /// Run deadline (start + `max_minutes` + operator extension).
+    pub deadline: Option<Timestamp>,
+    /// Recoveries, by task.
+    pub recoveries: Vec<RecoveryView>,
+    /// Reviews waiting for a reviewer.
+    pub review_waits: Vec<ReviewWaitView>,
+    /// Failovers counted in the run.
+    pub failovers: u32,
+    /// Coordinator generation (pass it to `recovery replace-lead`).
+    pub coordinator_generation: u64,
+}
+
+/// `POST /v1/runs/{run_id}/tasks/{task_id}/recovery/resume`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeRecoveryRequest {
+    /// Minutes to add to the run deadline before resuming (needed when the
+    /// deadline passed).
+    #[serde(default)]
+    pub extend_minutes: Option<u32>,
+}
+
+/// Outcome of an operator recovery action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecoveryActionOutcome {
+    /// A replacement was launched.
+    Resumed {
+        /// Route.
+        route: RouteId,
+        /// Tier.
+        tier: crate::resilience::SwitchTier,
+        /// Worker.
+        worker: WorkerId,
+    },
+    /// Parked again.
+    Waiting {
+        /// Wake time, if known.
+        wake_at: Option<Timestamp>,
+        /// Reason.
+        reason: crate::resilience::RecoveryWait,
+    },
+    /// Quarantined again.
+    NeedsReview {
+        /// Why.
+        reason: String,
+    },
+    /// Nothing to recover (task finished or canceled).
+    Abandoned,
+    /// Another handler owns it; nothing was done.
+    Superseded,
+}
+
+/// Response of an operator recovery action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryActionResponse {
+    /// Outcome.
+    pub outcome: RecoveryActionOutcome,
+    /// Explanation.
+    pub message: String,
+}
+
+/// `POST /v1/runs/{run_id}/lead/replace`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceLeadRequest {
+    /// The coordinator generation the operator saw (compare-and-set).
+    pub expected_generation: u64,
+}
+
+/// `POST /v1/runs/{run_id}/tasks/{task_id}/reviewer/replace`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceReviewerRequest {
+    /// The submitted commit under review (default: the latest submission).
+    #[serde(default)]
+    pub commit: Option<CommitSha>,
+}
+
+/// `POST /v1/plans/{plan_id}/reviewer/replace`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacePlanReviewerRequest {
+    /// The plan revision under review.
+    pub revision: RevisionNumber,
+}
+
+/// Synthetic recovery fixtures (`rookery recovery simulate --fixture`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SimulationFixture {
+    /// Each route's bucket exhausted in turn.
+    QuotaExhaustion,
+    /// As above, with the metered budget spent.
+    QuotaAndBudget,
+    /// The efficiency quality baseline (run by the CLI, ruling R7).
+    QualityBaseline,
+}
+
+/// `POST /v1/recovery/simulate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulateRecoveryRequest {
+    /// Fixture.
+    pub fixture: SimulationFixture,
+    /// Project.
+    pub project: ProjectId,
+    /// Team.
+    pub team: TeamName,
+}
+
+/// One simulated failover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulatedFailover {
+    /// Route whose bucket is treated as exhausted.
+    pub exhausted: RouteId,
+    /// Replacement, if any.
+    pub selected: Option<RouteId>,
+    /// Tier.
+    pub tier: crate::resilience::SwitchTier,
+    /// Explanation.
+    pub reason: String,
+}
+
+/// Simulation response. Nothing is launched, reserved or recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimulateRecoveryResponse {
+    /// Fixture.
+    pub fixture: SimulationFixture,
+    /// One entry per candidate route of the task role.
+    pub steps: Vec<SimulatedFailover>,
+    /// Adapter launches made by the simulation (always 0).
+    pub adapter_launches: u32,
+}
+
+/// Grouping of `GET /v1/runs/{run_id}/usage?by=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageGrouping {
+    /// By task.
+    Task,
+    /// By route.
+    Route,
+    /// By phase (planning, plan review, execution, review).
+    Phase,
+    /// By account (pool members separately).
+    Account,
+}
+
+/// `GET /v1/runs/{run_id}/usage` query.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageQuery {
+    /// Grouping.
+    #[serde(default)]
+    pub by: Option<UsageGrouping>,
+}
+
+/// Totals of one group. A sum is `None` when no record of the group knew
+/// it; `incomplete` marks a group where some did not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageBreakdownRow {
+    /// Group key (task ID, route, phase or account label).
+    pub key: String,
+    /// Profile, for an account group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileName>,
+    /// Pool of the account, if pooled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<crate::ids::PoolName>,
+    /// Records.
+    pub records: u32,
+    /// Input tokens.
+    pub input_tokens: Option<u64>,
+    /// Output tokens.
+    pub output_tokens: Option<u64>,
+    /// Spend in USD micros.
+    pub cost_usd_micros: Option<u64>,
+    /// Account quota growth in basis points (account proxy).
+    pub account_quota_bp: Option<u64>,
+    /// Some records lacked a value.
+    pub incomplete: bool,
+}
+
+/// Account headroom against the operator cap, in basis points.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountHeadroom {
+    /// Role.
+    pub role: String,
+    /// Profile.
+    pub profile: ProfileName,
+    /// Operator cap (`effective_cap()`; 10000 when uncapped).
+    pub cap_bp: u32,
+    /// Last reported usage.
+    pub used_bp: Option<u32>,
+    /// `cap − used`; `None` when usage is unknown.
+    pub headroom_bp: Option<i64>,
+}
+
+/// `POST /v1/runs/{run_id}/tasks/{task_id}/criteria/{criterion_id}/waive`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaiveCriterionRequest {
+    /// Why the operator waives it (required, recorded).
+    pub reason: String,
+}
+
+/// Response of a criteria or task operator action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskActionResponse {
+    /// Task after the action.
+    pub task: Task,
+    /// Explanation.
+    pub message: String,
+}
+
+/// Fraction (0..=1, finite) as basis points; `None` otherwise.
+pub fn fraction_bp(f: f64) -> Option<u32> {
+    (f.is_finite() && (0.0..=1.0).contains(&f)).then(|| (f * 10_000.0).round() as u32)
 }

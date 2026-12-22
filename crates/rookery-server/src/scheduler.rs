@@ -81,6 +81,8 @@ use rookery_runtime::Manager as RuntimeManagerImpl;
 use rookery_store::SqliteStore;
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, RwLock};
 
+mod operator;
+
 #[derive(Clone)]
 struct IdentityCapturingLauncher {
     inner: BoundLauncher,
@@ -7597,20 +7599,9 @@ impl Scheduler {
             // lost the deferred set). Only `Failed` counts: a reviewer a
             // checkpoint stop or a restart merely interrupted ends `Exited`
             // and keeps its route.
-            let exclude: BTreeSet<RouteId> = self
-                .store
-                .list_workers(run_id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|w| {
-                    w.role_kind == RoleKind::Reviewer
-                        && w.task_id == Some(t.id)
-                        && w.state == WorkerState::Failed
-                        && w.created_at >= submitted_at
-                })
-                .filter_map(|w| w.route)
-                .collect();
+            let exclude = self
+                .review_exclusions(run_id, t.id, &commit, submitted_at)
+                .await;
             self.request_review_with(t.id, commit, &exclude, None).await;
         }
     }

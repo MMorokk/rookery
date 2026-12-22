@@ -27,10 +27,12 @@ use rookery_core::{
             CreateScopeRequest, DaemonStatus, DaemonStopRequest, DecisionList, DiscoverRequest,
             DiscoverResponse, DoctorCheck, DoctorReport, DryRunReport, DryRunRole,
             EventStreamQuery, LocalModelView, LogsQuery, LogsResponse, MessageAccepted,
-            ModelDoctorRequest, ModelList, OperatorMessageRequest, PlanView, ProfileList,
-            ReauthenticateResponse, RenameProfileRequest, ResolveApprovalRequest, RouteList,
-            RoutingExplanation, RunControlResponse, RunList, RunListQuery, RunStatus, RunUsage,
-            ScopeView, SimulateRoutingRequest, SimulateRoutingResponse, StopReport,
+            ModelDoctorRequest, ModelList, OperatorMessageRequest, PlanView, PoolList, ProfileList,
+            ReauthenticateResponse, RecoveryActionResponse, RenameProfileRequest,
+            ResolveApprovalRequest, ResumeRecoveryRequest, RouteList, RoutesHealth,
+            RoutingExplanation, RunControlResponse, RunList, RunListQuery, RunRecovery, RunStatus,
+            RunUsage, ScopeView, SimulateRecoveryRequest, SimulateRecoveryResponse,
+            SimulateRoutingRequest, SimulateRoutingResponse, StopReport, UsageQuery,
             VerifyProfileResponse, VerifyRouteResponse,
         },
         Ack, API_VERSION, MAX_REQUEST_BYTES,
@@ -136,6 +138,12 @@ pub fn router(state: DaemonState) -> Router {
         .route(paths::APPROVAL_RESOLVE, post(resolve_approval))
         // Live SSE event stream
         .route(paths::EVENTS, get(events_stream))
+        // Resilience operator surfaces (Task 12).
+        .route(paths::ROUTES_HEALTH, get(routes_health))
+        .route(paths::POOLS, get(list_pools))
+        .route(paths::RUN_RECOVERY, get(run_recovery))
+        .route(paths::RUN_TASK_RECOVERY_RESUME, post(resume_recovery))
+        .route(paths::RECOVERY_SIMULATE, post(simulate_recovery))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             operator_auth_middleware,
@@ -1445,6 +1453,7 @@ async fn create_run(
         lead_ack: None,
         // A run is created to execute: once its plan is approved (ruling R26).
         execute_on_approval: true,
+        deadline_extension_minutes: 0,
     };
 
     state.store.insert_run(&run).await?;
@@ -1567,6 +1576,7 @@ async fn build_dry_run_report(
     }
 
     let preflight = dry_run_preflight(state, policy, &cfg.machine).await;
+    let headroom = crate::operator_ops::headroom(state, &cfg.machine, policy);
 
     DryRunReport {
         policy: policy.clone(),
@@ -1575,6 +1585,7 @@ async fn build_dry_run_report(
         repository: repo_path.map(|p| p.display().to_string()),
         warnings,
         preflight: Some(preflight),
+        headroom,
     }
 }
 
@@ -1739,15 +1750,77 @@ async fn cleanup_run(
 async fn run_usage(
     State(state): State<DaemonState>,
     ApiPath(run_id): ApiPath<RunId>,
+    ApiQuery(query): ApiQuery<UsageQuery>,
 ) -> Result<Json<RunUsage>, ServerError> {
     let _ = state.store.get_run(run_id).await?;
     let records = state.store.list_usage(run_id).await?;
     let reservations = state.store.list_reservations(run_id, None).await?;
+    let breakdown = match query.by {
+        Some(by) => crate::operator_ops::usage_breakdown(&state, run_id, &records, by).await,
+        None => Vec::new(),
+    };
     Ok(Json(RunUsage {
         run_id,
         records,
         reservations,
+        by: query.by,
+        breakdown,
     }))
+}
+
+// ---- Resilience operator surfaces (Task 12) ---------------------------------
+
+async fn routes_health(State(state): State<DaemonState>) -> Json<RoutesHealth> {
+    Json(crate::operator_ops::routes_health(&state).await)
+}
+
+async fn list_pools(State(state): State<DaemonState>) -> Json<PoolList> {
+    Json(crate::operator_ops::pools(&state).await)
+}
+
+async fn run_recovery(
+    State(state): State<DaemonState>,
+    ApiPath(run_id): ApiPath<RunId>,
+) -> Result<Json<RunRecovery>, ServerError> {
+    Ok(Json(
+        crate::operator_ops::run_recovery(&state, run_id).await?,
+    ))
+}
+
+/// The task, checked to belong to `run_id`.
+async fn run_task(
+    state: &DaemonState,
+    run_id: RunId,
+    task_id: TaskId,
+) -> Result<rookery_core::domain::task::Task, ServerError> {
+    let task = state.store.get_task(task_id).await?;
+    if task.run_id != run_id {
+        return Err(ServerError::not_found(format!(
+            "task `{task_id}` does not belong to run `{run_id}`"
+        )));
+    }
+    Ok(task)
+}
+
+async fn resume_recovery(
+    State(state): State<DaemonState>,
+    ApiPath((run_id, task_id)): ApiPath<(RunId, TaskId)>,
+    ApiJson(req): ApiJson<ResumeRecoveryRequest>,
+) -> Result<Json<RecoveryActionResponse>, ServerError> {
+    run_task(&state, run_id, task_id).await?;
+    let outcome = state
+        .scheduler
+        .recovery_driver()
+        .operator_resume(task_id, req.extend_minutes)
+        .await?;
+    Ok(Json(crate::operator_ops::action_response(outcome)))
+}
+
+async fn simulate_recovery(
+    State(state): State<DaemonState>,
+    ApiJson(req): ApiJson<SimulateRecoveryRequest>,
+) -> Result<Json<SimulateRecoveryResponse>, ServerError> {
+    Ok(Json(crate::operator_ops::simulate(&state, &req).await?))
 }
 
 async fn run_decisions(
@@ -1932,6 +2005,7 @@ async fn create_plan(
             coordinator_generation: 0,
             lead_ack: None,
             execute_on_approval: false,
+            deadline_extension_minutes: 0,
         };
         state.store.insert_run(&run).await?;
         let planning = state

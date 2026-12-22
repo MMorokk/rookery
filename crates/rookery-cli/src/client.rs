@@ -735,8 +735,131 @@ impl OperatorClient {
 
     /// `GET /v1/runs/{run_id}/usage`.
     pub async fn run_usage(&self, run_id: &RunId) -> CliResult<RunUsage> {
+        self.run_usage_by(run_id, None).await
+    }
+
+    /// `GET /v1/runs/{run_id}/usage?by=`.
+    pub async fn run_usage_by(
+        &self,
+        run_id: &RunId,
+        by: Option<rookery_core::api::operator::UsageGrouping>,
+    ) -> CliResult<RunUsage> {
         let path = format!("/v1/runs/{run_id}/usage");
+        let mut query = Vec::new();
+        if let Some(by) = by {
+            let v = serde_json::to_string(&by)
+                .unwrap_or_default()
+                .trim_matches('"')
+                .to_owned();
+            query.push(("by", v));
+        }
+        self.request_json::<(), _>(Method::GET, &path, &query, None)
+            .await
+    }
+
+    // ---- resilience (Task 12) ----------------------------------------------
+
+    /// `GET /v1/routes/health`.
+    pub async fn routes_health(&self) -> CliResult<rookery_core::api::operator::RoutesHealth> {
+        self.request_json::<(), _>(Method::GET, paths::ROUTES_HEALTH, &[], None)
+            .await
+    }
+
+    /// `GET /v1/pools`.
+    pub async fn pools(&self) -> CliResult<rookery_core::api::operator::PoolList> {
+        self.request_json::<(), _>(Method::GET, paths::POOLS, &[], None)
+            .await
+    }
+
+    /// `GET /v1/runs/{run_id}/recovery`.
+    pub async fn run_recovery(
+        &self,
+        run_id: &RunId,
+    ) -> CliResult<rookery_core::api::operator::RunRecovery> {
+        let path = format!("/v1/runs/{run_id}/recovery");
         self.request_json::<(), _>(Method::GET, &path, &[], None)
+            .await
+    }
+
+    /// `POST /v1/runs/{run_id}/tasks/{task_id}/recovery/resume`.
+    pub async fn recovery_resume(
+        &self,
+        run_id: &RunId,
+        task_id: &TaskId,
+        req: &rookery_core::api::operator::ResumeRecoveryRequest,
+    ) -> CliResult<rookery_core::api::operator::RecoveryActionResponse> {
+        let path = format!("/v1/runs/{run_id}/tasks/{task_id}/recovery/resume");
+        self.request_json(Method::POST, &path, &[], Some(req)).await
+    }
+
+    /// `POST /v1/recovery/simulate`.
+    pub async fn recovery_simulate(
+        &self,
+        req: &rookery_core::api::operator::SimulateRecoveryRequest,
+    ) -> CliResult<rookery_core::api::operator::SimulateRecoveryResponse> {
+        self.request_json(Method::POST, paths::RECOVERY_SIMULATE, &[], Some(req))
+            .await
+    }
+
+    /// `POST /v1/runs/{run_id}/lead/replace`.
+    pub async fn replace_lead(
+        &self,
+        run_id: &RunId,
+        req: &rookery_core::api::operator::ReplaceLeadRequest,
+    ) -> CliResult<rookery_core::api::operator::RecoveryActionResponse> {
+        let path = format!("/v1/runs/{run_id}/lead/replace");
+        self.request_json(Method::POST, &path, &[], Some(req)).await
+    }
+
+    /// `POST /v1/runs/{run_id}/tasks/{task_id}/reviewer/replace`.
+    pub async fn replace_reviewer(
+        &self,
+        run_id: &RunId,
+        task_id: &TaskId,
+        req: &rookery_core::api::operator::ReplaceReviewerRequest,
+    ) -> CliResult<rookery_core::api::operator::RecoveryActionResponse> {
+        let path = format!("/v1/runs/{run_id}/tasks/{task_id}/reviewer/replace");
+        self.request_json(Method::POST, &path, &[], Some(req)).await
+    }
+
+    /// `POST /v1/plans/{plan_id}/reviewer/replace`.
+    pub async fn replace_plan_reviewer(
+        &self,
+        plan_id: &PlanId,
+        req: &rookery_core::api::operator::ReplacePlanReviewerRequest,
+    ) -> CliResult<rookery_core::api::operator::RecoveryActionResponse> {
+        let path = format!("/v1/plans/{plan_id}/reviewer/replace");
+        self.request_json(Method::POST, &path, &[], Some(req)).await
+    }
+
+    /// `POST /v1/tasks/{task_id}/criteria/{criterion_id}/waive`.
+    pub async fn criteria_waive(
+        &self,
+        task_id: &TaskId,
+        criterion: &rookery_core::ids::CriterionId,
+        req: &rookery_core::api::operator::WaiveCriterionRequest,
+    ) -> CliResult<rookery_core::api::operator::TaskActionResponse> {
+        let path = format!("/v1/tasks/{task_id}/criteria/{criterion}/waive");
+        self.request_json(Method::POST, &path, &[], Some(req)).await
+    }
+
+    /// `POST /v1/tasks/{task_id}/criteria/recheck`.
+    pub async fn criteria_recheck(
+        &self,
+        task_id: &TaskId,
+    ) -> CliResult<rookery_core::api::operator::TaskActionResponse> {
+        let path = format!("/v1/tasks/{task_id}/criteria/recheck");
+        self.request_json::<(), _>(Method::POST, &path, &[], None)
+            .await
+    }
+
+    /// `POST /v1/tasks/{task_id}/resume`.
+    pub async fn task_resume(
+        &self,
+        task_id: &TaskId,
+    ) -> CliResult<rookery_core::api::operator::TaskActionResponse> {
+        let path = format!("/v1/tasks/{task_id}/resume");
+        self.request_json::<(), _>(Method::POST, &path, &[], None)
             .await
     }
 

@@ -122,6 +122,11 @@ pub struct Run {
     /// false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub execute_on_approval: bool,
+    /// Minutes the operator added to the run deadline (`max_minutes`) with
+    /// `recovery resume --extend-minutes` (spec 7.6). Omitted while zero, so
+    /// runs that were never extended serialize as before.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub deadline_extension_minutes: u32,
 }
 
 /// A durable lead acknowledgement.
@@ -134,6 +139,10 @@ pub struct LeadAck {
 }
 
 fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
@@ -180,11 +189,13 @@ mod tests {
             coordinator_generation: 0,
             lead_ack: None,
             execute_on_approval: false,
+            deadline_extension_minutes: 0,
         };
         let old = serde_json::to_value(&run).unwrap();
         assert!(old.get("coordinator_generation").is_none());
         assert!(old.get("lead_ack").is_none());
         assert!(old.get("execute_on_approval").is_none());
+        assert!(old.get("deadline_extension_minutes").is_none());
         let back: Run = serde_json::from_value(old).unwrap();
         assert_eq!(back, run);
         run.coordinator_generation = 2;

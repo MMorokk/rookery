@@ -21,6 +21,7 @@ pub mod events;
 pub mod health;
 pub mod mcp;
 pub mod operator_api;
+pub(crate) mod operator_ops;
 pub mod recovery;
 pub mod scheduler;
 pub mod state;

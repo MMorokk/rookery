@@ -41,6 +41,9 @@ use rookery_core::traits::store::{
 use crate::error::ServerError;
 use crate::scheduler::{LaunchRecovery, LeadGate, PlannerDispatch, ReviewGate, Scheduler};
 
+mod operator;
+pub use operator::{is_parked, MAX_DEADLINE_EXTENSION_MINUTES};
+
 /// Result of one pass of the recovery driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryOutcome {
@@ -1499,12 +1502,13 @@ impl Driver {
     }
 }
 
-/// The run's deadline: its start plus the effective `max_minutes`. Recovery
-/// never extends it (spec 7.6).
+/// The run's deadline: its start plus the effective `max_minutes` plus the
+/// operator's extension. Recovery itself never extends it (spec 7.6); only
+/// `recovery resume --extend-minutes` does.
 pub(crate) fn run_deadline(run: &Run, policy: &EffectivePolicy) -> Timestamp {
-    run.created_at.add(Duration::from_secs(
-        u64::from(policy.limits.max_minutes).saturating_mul(60),
-    ))
+    let minutes = u64::from(policy.limits.max_minutes) + u64::from(run.deadline_extension_minutes);
+    run.created_at
+        .add(Duration::from_secs(minutes.saturating_mul(60)))
 }
 
 /// Remove a capture directory (the parent of its artifacts), but only a strict

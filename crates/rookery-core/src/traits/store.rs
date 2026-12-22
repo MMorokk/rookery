@@ -626,6 +626,16 @@ pub trait RuntimeRecordStore: Send + Sync {
     async fn bump_coordinator_generation(&self, _run: RunId, _expected: u64) -> StoreResult<Run> {
         unsupported()
     }
+    /// Add `minutes` to [`Run::deadline_extension_minutes`] (operator deadline
+    /// extension, spec 7.6), saturating at `max_total`. Returns the updated run.
+    async fn extend_run_deadline(
+        &self,
+        _run: RunId,
+        _minutes: u32,
+        _max_total: u32,
+    ) -> StoreResult<Run> {
+        unsupported()
+    }
     /// Persist that `worker` acknowledged the plan state at coordinator
     /// `generation`. `Conflict` unless the run is still at that generation.
     async fn record_lead_ack(

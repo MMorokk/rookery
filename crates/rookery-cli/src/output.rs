@@ -397,6 +397,30 @@ pub fn fmt_usage(u: &RunUsage, w: &mut impl Write) -> std::io::Result<()> {
             rec.plan_review
         )?;
     }
+    if let Some(by) = u.by {
+        writeln!(w, "Totals by {by:?}:")?;
+        let f = |o: Option<u64>| o.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+        for row in &u.breakdown {
+            writeln!(
+                w,
+                "  - {}{} records={} in={} out={} cost_usd_micros={} account_quota_bp={}{}",
+                redact(&row.key),
+                row.pool
+                    .as_ref()
+                    .map_or(String::new(), |p| format!(" pool={p}")),
+                row.records,
+                f(row.input_tokens),
+                f(row.output_tokens),
+                f(row.cost_usd_micros),
+                f(row.account_quota_bp),
+                if row.incomplete {
+                    " (incomplete: some values unknown)"
+                } else {
+                    ""
+                }
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -453,6 +477,49 @@ fn fmt_dry_run(r: &DryRunReport, w: &mut impl Write) -> std::io::Result<()> {
             role.runtime.as_ref().map(|rt| rt.as_str()).unwrap_or("-"),
             routes.join(", ")
         )?;
+    }
+    if let Some(p) = &r.preflight {
+        writeln!(w, "  preflight (estimate; no inference was run):")?;
+        writeln!(w, "    low:  {}", usage_vector(&p.low))?;
+        writeln!(w, "    high: {}", usage_vector(&p.high))?;
+        writeln!(
+            w,
+            "    recovery allowance: {}",
+            usage_vector(&p.recovery_allowance)
+        )?;
+        writeln!(
+            w,
+            "    unknown: {}",
+            if p.unknown.is_empty() {
+                "none".to_owned()
+            } else {
+                p.unknown.join(", ")
+            }
+        )?;
+        writeln!(
+            w,
+            "    omitted optional work: {}",
+            if p.omitted_optional.is_empty() {
+                "none".to_owned()
+            } else {
+                p.omitted_optional.join(", ")
+            }
+        )?;
+    }
+    if !r.headroom.is_empty() {
+        writeln!(w, "  account headroom (against the operator cap):")?;
+        for h in &r.headroom {
+            writeln!(
+                w,
+                "    - {} profile={} cap={} used={} headroom={}",
+                h.role,
+                h.profile,
+                bp(Some(h.cap_bp)),
+                bp(h.used_bp),
+                h.headroom_bp
+                    .map_or_else(|| "unknown".into(), |v| format!("{:.1}%", v as f64 / 100.0))
+            )?;
+        }
     }
     for warn in &r.warnings {
         writeln!(w, "  warning: {}", redact(warn))?;
@@ -675,4 +742,259 @@ fn verification_label(status: &VerificationStatus) -> String {
         VerificationStatus::Failed { reason, .. } => format!("failed ({})", redact(reason)),
         VerificationStatus::Stale { since } => format!("stale (since {since})"),
     }
+}
+
+// ---- resilience operator surfaces (Task 12) -------------------------------
+
+fn bp(v: Option<u32>) -> String {
+    v.map_or_else(
+        || "unknown".into(),
+        |b| format!("{:.1}%", f64::from(b) / 100.0),
+    )
+}
+
+fn reset_text(
+    until: Option<rookery_core::timestamp::Timestamp>,
+    label: rookery_core::api::operator::ResetLabel,
+) -> String {
+    use rookery_core::api::operator::ResetLabel;
+    match (until, label) {
+        (Some(t), ResetLabel::Unknown) => {
+            format!("unknown (next capacity check {})", t.to_rfc3339())
+        }
+        (Some(t), _) => format!("{} ({})", t.to_rfc3339(), label.as_str()),
+        (None, _) => "unknown".into(),
+    }
+}
+
+fn proxy_text(p: Option<&rookery_core::api::operator::ProxyCompatView>) -> String {
+    match p {
+        Some(p) => format!("{:?} ({})", p.state, redact(&p.reason)),
+        None => "unknown".into(),
+    }
+}
+
+/// Short text of a vector of usage, unknown dimensions named.
+fn usage_vector(v: &rookery_core::budget::UsageVector) -> String {
+    let f = |o: Option<u64>| o.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+    format!(
+        "in={} out={} cost_usd_micros={} quota_units={}",
+        f(v.input_tokens),
+        f(v.output_tokens),
+        f(v.cost_usd_micros),
+        f(v.quota_units)
+    )
+}
+
+pub fn fmt_routes_health(
+    h: &rookery_core::api::operator::RoutesHealth,
+    w: &mut impl Write,
+) -> std::io::Result<()> {
+    writeln!(w, "Route health ({} route(s)):", h.routes.len())?;
+    for r in &h.routes {
+        let cap = match r.cap_bp {
+            Some(c) if r.unenforced => format!("{} (unenforced: usage unknown)", bp(Some(c))),
+            Some(c) if r.cap_unenforceable => {
+                format!(
+                    "{} (not used: usage unknown, cap cannot be enforced)",
+                    bp(Some(c))
+                )
+            }
+            Some(c) => bp(Some(c)),
+            None => "none".into(),
+        };
+        writeln!(
+            w,
+            "  - {} profile={} account={} state={:?} reset={} cap={} used={}{}",
+            r.route,
+            r.profile,
+            r.account.as_ref().map(|a| a.as_str()).unwrap_or("-"),
+            r.state,
+            reset_text(r.until, r.reset),
+            cap,
+            bp(r.used_bp),
+            r.pool
+                .as_ref()
+                .map_or(String::new(), |p| format!(" pool={p}"))
+        )?;
+        if let Some(e) = &r.evidence {
+            writeln!(w, "      last incident: {}", redact(e))?;
+        }
+        writeln!(w, "      proxy: {}", proxy_text(r.proxy.as_ref()))?;
+    }
+    Ok(())
+}
+
+pub fn fmt_pools(
+    p: &rookery_core::api::operator::PoolList,
+    w: &mut impl Write,
+) -> std::io::Result<()> {
+    if p.pools.is_empty() {
+        return writeln!(w, "No account pools configured (machine config only).");
+    }
+    for pool in &p.pools {
+        writeln!(
+            w,
+            "Pool {} provider={} threshold={} in_session={} terms_acknowledged={}",
+            pool.name,
+            pool.provider.as_str(),
+            bp(Some(pool.switch_threshold_bp)),
+            pool.in_session,
+            pool.terms_acknowledged
+        )?;
+        writeln!(
+            w,
+            "  tier 1 (in-session): {} — {}",
+            if pool.tier1_active { "active" } else { "off" },
+            redact(&pool.tier1_reason)
+        )?;
+        for m in &pool.members {
+            writeln!(
+                w,
+                "  {}. {} account={} state={:?} reset={} used={} switch_at={} cap={}",
+                m.priority + 1,
+                m.profile,
+                m.account.as_ref().map(|a| a.as_str()).unwrap_or("-"),
+                m.state,
+                reset_text(m.until, m.reset),
+                bp(m.used_bp),
+                bp(m.switch_point_bp),
+                m.cap_bp.map_or_else(|| "none".into(), |c| bp(Some(c)))
+            )?;
+            writeln!(w, "     proxy: {}", proxy_text(m.proxy.as_ref()))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn fmt_run_recovery(
+    r: &rookery_core::api::operator::RunRecovery,
+    w: &mut impl Write,
+) -> std::io::Result<()> {
+    writeln!(
+        w,
+        "Run {}: {} (failovers={}, coordinator generation={}, deadline={})",
+        r.run_id,
+        r.summary.as_str(),
+        r.failovers,
+        r.coordinator_generation,
+        r.deadline
+            .map_or_else(|| "unknown".into(), |d| d.to_rfc3339())
+    )?;
+    for v in &r.recoveries {
+        writeln!(
+            w,
+            "  task {} [{:?}] recovery={:?} gen={} from={} to={} tier={:?} incident={:?}",
+            v.task_id,
+            v.task_state,
+            v.state,
+            v.generation,
+            v.from_route,
+            v.to_route.as_ref().map(|t| t.as_str()).unwrap_or("-"),
+            v.tier,
+            v.incident
+        )?;
+        if let Some(reason) = &v.blocked_reason {
+            writeln!(w, "      blocked: {}", redact(reason))?;
+        }
+        writeln!(w, "      wake: {}", reset_text(v.wake_at, v.wake))?;
+        if v.resumable {
+            writeln!(
+                w,
+                "      operator: rookery recovery resume {} {}",
+                r.run_id, v.task_id
+            )?;
+        }
+    }
+    for rw in &r.review_waits {
+        writeln!(
+            w,
+            "  task {} waits for review at {}: {}",
+            rw.task_id,
+            rw.commit.as_ref().map(|c| c.as_str()).unwrap_or("-"),
+            redact(&rw.reason)
+        )?;
+    }
+    Ok(())
+}
+
+pub fn fmt_recovery_action(
+    r: &rookery_core::api::operator::RecoveryActionResponse,
+    w: &mut impl Write,
+) -> std::io::Result<()> {
+    writeln!(w, "{}", redact(&r.message))
+}
+
+pub fn fmt_recovery_simulate(
+    r: &rookery_core::api::operator::SimulateRecoveryResponse,
+    w: &mut impl Write,
+) -> std::io::Result<()> {
+    writeln!(
+        w,
+        "Simulation {:?} (synthetic; adapter launches: {}):",
+        r.fixture, r.adapter_launches
+    )?;
+    for s in &r.steps {
+        writeln!(
+            w,
+            "  - {} exhausted -> {} ({:?}): {}",
+            s.exhausted,
+            s.selected
+                .as_ref()
+                .map_or("blocked (no qualified route)", |r| r.as_str()),
+            s.tier,
+            redact(&s.reason)
+        )?;
+    }
+    Ok(())
+}
+
+pub fn fmt_task_action(
+    r: &rookery_core::api::operator::TaskActionResponse,
+    w: &mut impl Write,
+) -> std::io::Result<()> {
+    writeln!(
+        w,
+        "Task {} [{:?}]: {}",
+        r.task.id,
+        r.task.state,
+        redact(&r.message)
+    )?;
+    for c in &r.task.criteria {
+        writeln!(
+            w,
+            "  [{}] ({}) {}",
+            c.id,
+            rookery_core::domain::criteria::status_label(c.status),
+            redact(&c.text)
+        )?;
+    }
+    Ok(())
+}
+
+/// Output of `rookery recovery simulate --fixture quality-baseline`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QualityBaselineView {
+    /// Fixture.
+    pub fixture: String,
+    /// Report updated.
+    pub report: String,
+    /// Fixtures run.
+    pub fixtures: usize,
+    /// Passed.
+    pub passed: usize,
+    /// Simulated model calls.
+    pub model_calls: u32,
+    /// Simulated tool calls.
+    pub tool_calls: u32,
+    /// Provider calls made (always 0: scripted simulation).
+    pub provider_calls: u32,
+}
+
+pub fn fmt_quality_baseline(v: &QualityBaselineView, w: &mut impl Write) -> std::io::Result<()> {
+    writeln!(
+        w,
+        "Quality baseline recorded in {}: {}/{} fixtures passed, {} model call(s), {} tool call(s), {} provider call(s) (scripted simulation)",
+        v.report, v.passed, v.fixtures, v.model_calls, v.tool_calls, v.provider_calls
+    )
 }

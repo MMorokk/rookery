@@ -248,6 +248,7 @@ fn sample_run(id: RunId, state: RunState) -> Run {
         coordinator_generation: 0,
         lead_ack: None,
         execute_on_approval: false,
+        deadline_extension_minutes: 0,
     }
 }
 
@@ -742,6 +743,8 @@ async fn full_operator_command_surface_and_json_snapshots() {
                         run_id,
                         records: vec![],
                         reservations: vec![],
+                        by: None,
+                        breakdown: vec![],
                     },
                 ),
                 ("POST", "/v1/runs") => {
@@ -794,6 +797,7 @@ async fn full_operator_command_surface_and_json_snapshots() {
                                     repository: Some("/srv/demo".into()),
                                     warnings: vec![],
                                     preflight: None,
+                                    headroom: vec![],
                                 }),
                             },
                         )

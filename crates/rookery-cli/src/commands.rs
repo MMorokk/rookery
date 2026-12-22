@@ -19,9 +19,10 @@ use serde::Serialize;
 
 use crate::archive::{export_workspace, import_workspace};
 use crate::cli::{
-    AttachArgs, CatalogCommand, Cli, Command, DaemonCommand, DecisionsCommand, DepsCommand,
-    McpCommand, ModelsCommand, PlanCommand, ProfilesCommand, RoutingCommand, SecurityCommand,
-    SecurityScopeCommand,
+    AttachArgs, CatalogCommand, Cli, Command, CriteriaCommand, DaemonCommand, DecisionsCommand,
+    DepsCommand, FixtureArg, McpCommand, ModelsCommand, PlanCommand, PoolsCommand, ProfilesCommand,
+    RecoveryCommand, RoutesCommand, RoutingCommand, SecurityCommand, SecurityScopeCommand,
+    TaskCommand,
 };
 use crate::client::{DaemonStarter, OperatorClient};
 use crate::daemon::{run_foreground, LocalDaemonStarter};
@@ -37,7 +38,15 @@ use crate::output::{
     fmt_scope, fmt_stop_report, fmt_usage, fmt_verify_profile, fmt_verify_route, fmt_web_bootstrap,
     OutputMode, WebDashboardBootstrapView,
 };
+use crate::output::{
+    fmt_pools, fmt_quality_baseline, fmt_recovery_action, fmt_recovery_simulate, fmt_routes_health,
+    fmt_run_recovery, fmt_task_action, QualityBaselineView,
+};
 use crate::paths::RookeryPaths;
+use rookery_core::api::operator::{
+    ReplaceLeadRequest, ReplacePlanReviewerRequest, ReplaceReviewerRequest, ResumeRecoveryRequest,
+    SimulateRecoveryRequest, SimulationFixture, WaiveCriterionRequest,
+};
 
 #[derive(Debug, Serialize)]
 struct VersionBanner<'a> {
@@ -340,10 +349,69 @@ async fn dispatch<W: Write>(
 
         Command::Usage(args) => {
             let client = OperatorClient::connect_or_start(paths, endpoint, Some(starter)).await?;
-            let usage = client.run_usage(&args.run_id).await?;
+            let usage = client
+                .run_usage_by(&args.run_id, args.by.map(Into::into))
+                .await?;
             emit(mode, stdout, &usage, fmt_usage)?;
             Ok(ExitCode::Success)
         }
+
+        Command::Routes(args) => match args.command {
+            RoutesCommand::Health => {
+                let client =
+                    OperatorClient::connect_or_start(paths, endpoint, Some(starter)).await?;
+                let health = client.routes_health().await?;
+                emit(mode, stdout, &health, fmt_routes_health)?;
+                Ok(ExitCode::Success)
+            }
+        },
+
+        Command::Pools(args) => match args.command {
+            PoolsCommand::Show => {
+                let client =
+                    OperatorClient::connect_or_start(paths, endpoint, Some(starter)).await?;
+                let pools = client.pools().await?;
+                emit(mode, stdout, &pools, fmt_pools)?;
+                Ok(ExitCode::Success)
+            }
+        },
+
+        Command::Recovery(args) => {
+            run_recovery_command(args.command, paths, endpoint, mode, stdout, starter).await
+        }
+
+        Command::Criteria(args) => {
+            let client = OperatorClient::connect_or_start(paths, endpoint, Some(starter)).await?;
+            let resp = match args.command {
+                CriteriaCommand::Waive {
+                    task_id,
+                    criterion,
+                    reason,
+                } => {
+                    if reason.trim().is_empty() {
+                        return Err(CliError::Usage(
+                            "`--reason` must say why the criterion is waived".into(),
+                        ));
+                    }
+                    client
+                        .criteria_waive(&task_id, &criterion, &WaiveCriterionRequest { reason })
+                        .await?
+                }
+                CriteriaCommand::Recheck { task_id } => client.criteria_recheck(&task_id).await?,
+            };
+            emit(mode, stdout, &resp, fmt_task_action)?;
+            Ok(ExitCode::Success)
+        }
+
+        Command::Task(args) => match args.command {
+            TaskCommand::Resume { task_id } => {
+                let client =
+                    OperatorClient::connect_or_start(paths, endpoint, Some(starter)).await?;
+                let resp = client.task_resume(&task_id).await?;
+                emit(mode, stdout, &resp, fmt_task_action)?;
+                Ok(ExitCode::Success)
+            }
+        },
 
         Command::Daemon(args) => match args.command {
             DaemonCommand::Start { foreground } => {
@@ -615,6 +683,114 @@ async fn dispatch<W: Write>(
             Ok(ExitCode::Success)
         }
     }
+}
+
+async fn run_recovery_command<W: Write>(
+    command: RecoveryCommand,
+    paths: &RookeryPaths,
+    endpoint: Option<&str>,
+    mode: OutputMode,
+    stdout: &mut W,
+    starter: &dyn DaemonStarter,
+) -> CliResult<ExitCode> {
+    if let RecoveryCommand::Simulate {
+        fixture: FixtureArg::QualityBaseline,
+        fixtures_dir,
+        report,
+        ..
+    } = &command
+    {
+        // Ruling R7: the efficiency quality harness, run locally. It is a
+        // scripted simulation: no daemon, no provider call.
+        let fixtures_dir = fixtures_dir
+            .clone()
+            .unwrap_or_else(|| paths.workspace_dir.join("tests/fixtures/quality"));
+        let report = report
+            .clone()
+            .unwrap_or_else(|| paths.workspace_dir.join("docs/verification-report.md"));
+        let baseline = rookery_server::efficiency::quality::record_baseline(&fixtures_dir, &report)
+            .map_err(|e| CliError::Failure(format!("quality baseline: {}", redact(&e))))?;
+        let view = QualityBaselineView {
+            fixture: "quality-baseline".into(),
+            report: report.display().to_string(),
+            fixtures: baseline.results.len(),
+            passed: baseline.passed(),
+            model_calls: baseline.model_calls(),
+            tool_calls: baseline.tool_calls(),
+            provider_calls: 0,
+        };
+        emit(mode, stdout, &view, fmt_quality_baseline)?;
+        return Ok(ExitCode::Success);
+    }
+    let client = OperatorClient::connect_or_start(paths, endpoint, Some(starter)).await?;
+    match command {
+        RecoveryCommand::Status { run_id } => {
+            let status = client.run_recovery(&run_id).await?;
+            emit(mode, stdout, &status, fmt_run_recovery)?;
+        }
+        RecoveryCommand::Resume {
+            run_id,
+            task_id,
+            extend_minutes,
+        } => {
+            let resp = client
+                .recovery_resume(&run_id, &task_id, &ResumeRecoveryRequest { extend_minutes })
+                .await?;
+            emit(mode, stdout, &resp, fmt_recovery_action)?;
+        }
+        RecoveryCommand::Simulate {
+            fixture,
+            project,
+            team,
+            ..
+        } => {
+            let (Some(project), Some(team)) = (project, team) else {
+                return Err(CliError::Usage(
+                    "`--project` and `--team` are required for this fixture".into(),
+                ));
+            };
+            let fixture = match fixture {
+                FixtureArg::QuotaAndBudget => SimulationFixture::QuotaAndBudget,
+                _ => SimulationFixture::QuotaExhaustion,
+            };
+            let resp = client
+                .recovery_simulate(&SimulateRecoveryRequest {
+                    fixture,
+                    project,
+                    team,
+                })
+                .await?;
+            emit(mode, stdout, &resp, fmt_recovery_simulate)?;
+        }
+        RecoveryCommand::ReplaceLead { run_id, generation } => {
+            let resp = client
+                .replace_lead(
+                    &run_id,
+                    &ReplaceLeadRequest {
+                        expected_generation: generation,
+                    },
+                )
+                .await?;
+            emit(mode, stdout, &resp, fmt_recovery_action)?;
+        }
+        RecoveryCommand::ReplaceReviewer {
+            run_id,
+            task_id,
+            commit,
+        } => {
+            let resp = client
+                .replace_reviewer(&run_id, &task_id, &ReplaceReviewerRequest { commit })
+                .await?;
+            emit(mode, stdout, &resp, fmt_recovery_action)?;
+        }
+        RecoveryCommand::ReplacePlanReviewer { plan_id, revision } => {
+            let resp = client
+                .replace_plan_reviewer(&plan_id, &ReplacePlanReviewerRequest { revision })
+                .await?;
+            emit(mode, stdout, &resp, fmt_recovery_action)?;
+        }
+    }
+    Ok(ExitCode::Success)
 }
 
 async fn run_attach<W: Write>(

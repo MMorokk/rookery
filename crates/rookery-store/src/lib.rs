@@ -1554,6 +1554,14 @@ impl RuntimeRecordStore for SqliteStore {
     async fn bump_coordinator_generation(&self, run: RunId, expected: u64) -> StoreResult<Run> {
         self.bump_coordinator_generation_impl(run, expected).await
     }
+    async fn extend_run_deadline(
+        &self,
+        run: RunId,
+        minutes: u32,
+        max_total: u32,
+    ) -> StoreResult<Run> {
+        self.extend_run_deadline_impl(run, minutes, max_total).await
+    }
     async fn record_lead_ack(
         &self,
         run: RunId,

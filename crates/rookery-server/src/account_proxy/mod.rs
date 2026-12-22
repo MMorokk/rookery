@@ -192,6 +192,26 @@ pub fn compat(harness: HarnessKind) -> ProxyCompat {
         .map_or(ProxyCompat::Unverified, |(_, c)| *c)
 }
 
+/// Why `harness` has its compatibility (`docs/contracts/account-proxy.md`),
+/// for operator views: the reason in-session switching is off.
+pub fn compat_reason(harness: HarnessKind, c: ProxyCompat) -> &'static str {
+    match (c, harness) {
+        (ProxyCompat::Verified, _) => "verified live: in-session switching may be used",
+        (ProxyCompat::Incompatible, _) => {
+            "local endpoints only: pools hold cloud accounts; in-session switching is off"
+        }
+        (ProxyCompat::Unverified, HarnessKind::ClaudeCode) => {
+            "live gate unverified: subscription traffic through a credential-swapping proxy is not verified; in-session switching is off (tier 2/3 route switching applies)"
+        }
+        (ProxyCompat::Unverified, HarnessKind::Codex) => {
+            "live gate unverified: proxying ChatGPT-login traffic is not verified; in-session switching is off (tier 2/3 route switching applies)"
+        }
+        (ProxyCompat::Unverified, _) => {
+            "live gate unverified: not researched; in-session switching is off (tier 2/3 route switching applies)"
+        }
+    }
+}
+
 /// The provider endpoint a harness talks to by default (live gate
 /// unverified for Codex's ChatGPT backend).
 pub fn default_upstream(harness: HarnessKind) -> Option<Url> {

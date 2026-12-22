@@ -861,6 +861,7 @@ async fn operator_api_profiles_scopes_routing_plans_and_sse_resume() {
             coordinator_generation: 0,
             lead_ack: None,
             execute_on_approval: false,
+            deadline_extension_minutes: 0,
         })
         .await
         .unwrap();
@@ -1243,6 +1244,7 @@ async fn worker_api_and_mcp_boundaries_and_messaging() {
                 coordinator_generation: 0,
                 lead_ack: None,
                 execute_on_approval: false,
+                deadline_extension_minutes: 0,
             })
             .await
             .unwrap();

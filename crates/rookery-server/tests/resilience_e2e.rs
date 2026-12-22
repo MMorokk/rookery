@@ -766,6 +766,7 @@ impl Harness {
                 coordinator_generation: 0,
                 lead_ack: None,
                 execute_on_approval: false,
+                deadline_extension_minutes: 0,
             })
             .await
             .unwrap();
@@ -1242,6 +1243,7 @@ async fn rf15_crash_between_submission_and_receipt_needs_reconciliation() {
             coordinator_generation: 0,
             lead_ack: None,
             execute_on_approval: false,
+            deadline_extension_minutes: 0,
         })
         .await
         .unwrap();
@@ -3077,6 +3079,7 @@ mod lead_and_reviewer {
             coordinator_generation: 0,
             lead_ack: None,
             execute_on_approval: false,
+            deadline_extension_minutes: 0,
         };
         let run_id = run.id;
         h.state.store.insert_run(&run).await.unwrap();
@@ -3757,6 +3760,7 @@ mod lead_and_reviewer {
                 coordinator_generation: 0,
                 lead_ack: None,
                 execute_on_approval: false,
+                deadline_extension_minutes: 0,
             })
             .await
             .unwrap();
@@ -5729,6 +5733,7 @@ mod lead_and_reviewer {
                 coordinator_generation: 0,
                 lead_ack: None,
                 execute_on_approval: false,
+                deadline_extension_minutes: 0,
             })
             .await
             .unwrap();
@@ -7454,6 +7459,7 @@ mod rf8b_regate {
             coordinator_generation: 0,
             lead_ack: None,
             execute_on_approval: false,
+            deadline_extension_minutes: 0,
         };
         let run_id = run.id;
         h.state.store.insert_run(&run).await.unwrap();
@@ -8923,5 +8929,664 @@ mod usage_settlement {
             "{messages:#?}"
         );
         drop(dir);
+    }
+}
+
+// ---- Task 12: operator surfaces ------------------------------------------------
+
+mod operator_surfaces {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use tower::ServiceExt;
+
+    /// One operator API call through the real router (loopback host).
+    async fn call(
+        state: &DaemonState,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:9999");
+        if let Some(t) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        let req = match body {
+            Some(b) => req
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(b.to_string()))
+                .unwrap(),
+            None => req.body(Body::empty()).unwrap(),
+        };
+        let resp = state.operator_router().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 22)
+            .await
+            .unwrap();
+        let v = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, v)
+    }
+
+    async fn op(
+        state: &DaemonState,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let token = state.auth.operator_token().to_owned();
+        call(state, method, uri, Some(&token), body).await
+    }
+
+    fn resume_uri(run: RunId, task: TaskId) -> String {
+        format!("/v1/runs/{run}/tasks/{task}/recovery/resume")
+    }
+
+    fn deadline_wait() -> RecoveryState {
+        RecoveryState::Waiting {
+            wake_at: None,
+            reason: RecoveryWait::Deadline,
+        }
+    }
+
+    /// Carry 1: a recovery parked at the deadline resumes only with an
+    /// extension, at a new generation, and runs to completion.
+    #[tokio::test]
+    async fn operator_resume_after_deadline_extends_and_relaunches_at_a_new_generation() {
+        let mut setup = Setup::new(
+            vec![claude("a", "acct-a", 1, "quota-typed:3600")],
+            enabled(),
+        );
+        setup.manual_clock = true;
+        setup.max_minutes = 1;
+        let h = Harness::start(setup).await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        let parked = h
+            .wait_recovery(ids[0], |s| matches!(s, RecoveryState::Waiting { .. }))
+            .await;
+        assert_eq!(parked.state, deadline_wait());
+        h.set_mode("a", "ok");
+        h.advance(Duration::from_secs(4000));
+
+        // The deadline still passed: refused, nothing changes.
+        let (status, body) = op(&h.state, "POST", &resume_uri(run, ids[0]), Some(json!({}))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("--extend-minutes"));
+        assert_eq!(h.recovery(ids[0]).await.unwrap(), parked);
+        assert_eq!(h.state.store.list_workers(run).await.unwrap().len(), 1);
+
+        // The status view offers the operator exit.
+        let (status, view) = op(&h.state, "GET", &format!("/v1/runs/{run}/recovery"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["summary"], "waiting-user");
+        assert_eq!(view["recoveries"][0]["resumable"], true);
+        assert!(view["recoveries"][0]["blocked_reason"]
+            .as_str()
+            .unwrap()
+            .contains("deadline"));
+
+        let (status, body) = op(
+            &h.state,
+            "POST",
+            &resume_uri(run, ids[0]),
+            Some(json!({"extend_minutes": 120})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["outcome"]["kind"], "resumed", "{body}");
+        assert_eq!(body["outcome"]["route"], route_id("a").to_string());
+        let run_row = h.state.store.get_run(run).await.unwrap();
+        assert_eq!(run_row.deadline_extension_minutes, 120);
+        let rec = h.recovery(ids[0]).await.unwrap();
+        assert_eq!(
+            rec.generation,
+            parked.generation + 1,
+            "re-entry bumps the fence"
+        );
+        h.wait_task(ids[0], |t| t.state == TaskState::Complete)
+            .await;
+        assert_eq!(
+            h.state.store.list_workers(run).await.unwrap().len(),
+            2,
+            "exactly one replacement"
+        );
+        h.stop(run).await;
+    }
+
+    /// Carry 1: re-entry after a deadline quarantine bumps the generation:
+    /// the stale committed intent is retired and never replayed.
+    #[tokio::test]
+    async fn operator_resume_after_deadline_quarantine_never_replays_the_stale_intent() {
+        let h = Harness::start(claude_codex_setup("quota", "ok")).await;
+        let clock = h.clock.clone();
+        h.state.scheduler.set_recovery_halt(Some("reserved")).await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        h.wait_recovery(ids[0], |s| *s == RecoveryState::Reserved)
+            .await;
+        let (_dir, state) = {
+            h.advance(Duration::from_secs(31 * 60));
+            kill_and_reopen(h, clock).await
+        };
+        state.scheduler.resume_run(run).await.unwrap();
+        wait_for(Duration::from_secs(20), || async {
+            state
+                .store
+                .get_recovery(ids[0])
+                .await
+                .is_ok_and(|r| matches!(r.unwrap().state, RecoveryState::NeedsReview { .. }))
+        })
+        .await;
+        let parked = state.store.get_recovery(ids[0]).await.unwrap().unwrap();
+        let stale = state
+            .store
+            .attempt_for(ids[0], parked.generation)
+            .await
+            .unwrap()
+            .expect("the quarantined generation committed an intent");
+        assert!(!stale.launched);
+
+        let (status, body) = op(
+            &state,
+            "POST",
+            &resume_uri(run, ids[0]),
+            Some(json!({"extend_minutes": 60})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["outcome"]["kind"], "resumed", "{body}");
+        let rec = state.store.get_recovery(ids[0]).await.unwrap().unwrap();
+        assert_eq!(rec.generation, parked.generation + 1);
+        let fresh = state
+            .store
+            .attempt_for(ids[0], rec.generation)
+            .await
+            .unwrap()
+            .expect("the new generation commits its own intent");
+        assert_ne!(
+            fresh.attempt, stale.attempt,
+            "the stale intent is never replayed"
+        );
+        let stale_after = state
+            .store
+            .attempt_for(ids[0], parked.generation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stale_after.launched, "the stale intent never launches");
+        wait_for(Duration::from_secs(20), || async {
+            state
+                .store
+                .get_task(ids[0])
+                .await
+                .is_ok_and(|t| t.state == TaskState::Complete)
+        })
+        .await;
+        let on_b = state
+            .store
+            .list_workers(run)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|w| w.route.as_ref() == Some(&route_id("b")))
+            .count();
+        assert_eq!(on_b, 1, "exactly one writer on the replacement route");
+        let _ = state.scheduler.stop_run(run, StopMode::StopWorkers).await;
+    }
+
+    /// Carry 1: a checkpoint that is no longer intact refuses the resume
+    /// and leaves the record as it was.
+    #[tokio::test]
+    async fn operator_resume_refuses_a_checkpoint_that_is_not_intact() {
+        let mut setup = Setup::new(
+            vec![claude("a", "acct-a", 1, "quota-typed:3600")],
+            enabled(),
+        );
+        setup.manual_clock = true;
+        setup.max_minutes = 1;
+        let h = Harness::start(setup).await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        let parked = h
+            .wait_recovery(ids[0], |s| matches!(s, RecoveryState::Waiting { .. }))
+            .await;
+        let digest = parked
+            .checkpoint
+            .clone()
+            .expect("a checkpoint was captured");
+        // Remove the captured artifacts.
+        let dir = h.dir.path().to_path_buf();
+        let mut removed = 0;
+        for entry in walk(&dir) {
+            let name = entry.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "staged.patch" || name == "unstaged.patch" {
+                std::fs::remove_file(&entry).unwrap();
+                removed += 1;
+            }
+        }
+        assert!(removed > 0, "patch artifacts under {}", dir.display());
+        h.set_mode("a", "ok");
+        h.advance(Duration::from_secs(4000));
+        let (status, body) = op(
+            &h.state,
+            "POST",
+            &resume_uri(run, ids[0]),
+            Some(json!({"extend_minutes": 120})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body["message"].as_str().unwrap().contains("checkpoint"),
+            "{body}"
+        );
+        let rec = h.recovery(ids[0]).await.unwrap();
+        assert_eq!(rec.generation, parked.generation);
+        assert_eq!(rec.checkpoint, Some(digest));
+        assert_eq!(h.state.store.list_workers(run).await.unwrap().len(), 1);
+        h.stop(run).await;
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return out;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn resume_endpoint_requires_operator_token() {
+        let h = Harness::start(Setup::new(vec![claude("a", "acct-a", 1, "ok")], enabled())).await;
+        let uri = resume_uri(RunId::new(), TaskId::new());
+        let body = Some(json!({"extend_minutes": 5}));
+        let (status, _) = call(&h.state, "POST", &uri, None, body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(&h.state, "POST", &uri, Some("not-the-token"), body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // A token in the URL is refused, never accepted.
+        let token = h.state.auth.operator_token().to_owned();
+        let (status, _) = call(
+            &h.state,
+            "POST",
+            &format!("{uri}?token={token}"),
+            None,
+            body.clone(),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK);
+        // With the header the request reaches the handler (unknown task).
+        let (status, _) = op(&h.state, "POST", &uri, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn routes_health_shows_unknown_reset_as_unknown() {
+        let h = Harness::start(Setup::new(
+            vec![
+                claude("a", "acct-a", 1, "ok"),
+                codex("b", 5, "ok"),
+                local("c", 9, "ok"),
+            ],
+            enabled(),
+        ))
+        .await;
+        let now = h.state.clock.now();
+        let bucket = |provider, account: &str| QuotaBucket {
+            provider,
+            account: Some(AccountRef::new(account).unwrap()),
+            model: None,
+            scope: BucketScope::Account,
+        };
+        let policy = ResiliencePolicy::default();
+        // Exhausted with no reported reset: only the daemon's next check.
+        h.state
+            .scheduler
+            .health()
+            .record(
+                &IncidentReport::new(
+                    FailureClass::QuotaExhausted,
+                    Some(bucket(ProviderKind::Claude, "acct-a")),
+                    now,
+                    None,
+                    ResetSource::Unknown,
+                    Confidence::Heuristic,
+                    "quota exhausted",
+                ),
+                &policy,
+            )
+            .await
+            .unwrap();
+        // Exhausted with a provider reset.
+        h.state
+            .scheduler
+            .health()
+            .record(
+                &IncidentReport::new(
+                    FailureClass::QuotaExhausted,
+                    Some(bucket(ProviderKind::Codex, "acct-openai")),
+                    now,
+                    Some(now.add(Duration::from_secs(3600))),
+                    ResetSource::ProviderHeader,
+                    Confidence::Typed,
+                    "plan limit reached",
+                ),
+                &policy,
+            )
+            .await
+            .unwrap();
+        let (status, v) = op(&h.state, "GET", "/v1/routes/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let route = |name: &str| {
+            v["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["route"] == route_id(name).to_string())
+                .unwrap()
+                .clone()
+        };
+        let a = route("a");
+        assert_eq!(a["state"], "exhausted", "{a}");
+        assert_eq!(a["reset"], "unknown", "an unreported reset is unknown: {a}");
+        let b = route("b");
+        assert_eq!(b["state"], "exhausted", "{b}");
+        assert_eq!(b["reset"], "provider", "{b}");
+        assert!(b["until"].is_string());
+        let c = route("c");
+        assert_eq!(c["state"], "healthy");
+        assert_eq!(c["reset"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn routes_health_shows_cap_and_unenforced_flag() {
+        let mut a = claude("a", "acct-a", 1, "ok");
+        a.cap = Some(UsageCap {
+            max_fraction: 0.5,
+            allow_unknown_usage: true,
+        });
+        let mut b = claude("b", "acct-b", 2, "ok");
+        b.cap = Some(UsageCap {
+            max_fraction: 0.8,
+            allow_unknown_usage: false,
+        });
+        let mut d = claude("d", "acct-d", 3, "ok");
+        d.cap = Some(UsageCap {
+            max_fraction: 0.9,
+            allow_unknown_usage: true,
+        });
+        let h = Harness::start(Setup::new(vec![a, b, d], enabled())).await;
+        // Known usage on d: its cap is enforced.
+        h.state.scheduler.health().observe_usage(
+            profile_name("d"),
+            QuotaBucket {
+                provider: ProviderKind::Claude,
+                account: Some(AccountRef::new("acct-d").unwrap()),
+                model: None,
+                scope: BucketScope::Account,
+            },
+            rookery_core::resilience::AccountUsage {
+                used_fraction: Some(0.25),
+                observed_at: h.state.clock.now(),
+            },
+        );
+        let (_, v) = op(&h.state, "GET", "/v1/routes/health", None).await;
+        let route = |name: &str| {
+            v["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["route"] == route_id(name).to_string())
+                .unwrap()
+                .clone()
+        };
+        let a = route("a");
+        assert_eq!(a["cap_bp"], 5000);
+        assert!(a["used_bp"].is_null());
+        assert_eq!(a["unenforced"], true, "{a}");
+        assert_eq!(a["cap_unenforceable"], false);
+        let b = route("b");
+        assert_eq!(b["cap_bp"], 8000);
+        assert_eq!(b["unenforced"], false);
+        assert_eq!(b["cap_unenforceable"], true, "{b}");
+        let d = route("d");
+        assert_eq!(d["cap_bp"], 9000);
+        assert_eq!(d["used_bp"], 2500);
+        assert_eq!(d["unenforced"], false);
+        assert_eq!(d["cap_unenforceable"], false);
+    }
+
+    /// Carry 6: the operator sees why in-session switching is off.
+    #[tokio::test]
+    async fn routes_health_and_pools_show_proxy_compat_unverified_with_reason() {
+        let mut setup = Setup::new(
+            vec![
+                claude("a", "acct-a", 1, "ok"),
+                claude("b", "acct-b", 2, "ok"),
+                local("c", 9, "ok"),
+            ],
+            enabled(),
+        );
+        setup.pools = pool(&["a", "b"]);
+        setup.pools.values_mut().for_each(|p| p.in_session = true);
+        let h = Harness::start(setup).await;
+        let (_, v) = op(&h.state, "GET", "/v1/routes/health", None).await;
+        let routes = v["routes"].as_array().unwrap();
+        let a = routes
+            .iter()
+            .find(|r| r["route"] == route_id("a").to_string())
+            .unwrap();
+        assert_eq!(a["proxy"]["state"], "unverified", "{a}");
+        assert!(a["proxy"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("live gate unverified"));
+        assert_eq!(a["pool"], "claude-pool");
+        let c = routes
+            .iter()
+            .find(|r| r["route"] == route_id("c").to_string())
+            .unwrap();
+        assert_eq!(c["proxy"]["state"], "incompatible", "{c}");
+
+        let (status, p) = op(&h.state, "GET", "/v1/pools", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let pool = &p["pools"][0];
+        assert_eq!(pool["tier1_active"], false, "{pool}");
+        assert!(pool["tier1_reason"]
+            .as_str()
+            .unwrap()
+            .contains("not verified for the account proxy"));
+        assert_eq!(pool["members"][0]["proxy"]["state"], "unverified");
+        assert_eq!(pool["members"][0]["profile"], profile_name("a").to_string());
+        assert_eq!(pool["members"][1]["priority"], 1);
+    }
+
+    #[tokio::test]
+    async fn pools_endpoint_never_returns_secrets() {
+        let canary = "sk-ant-oat01-CANARY-pools-7f3e9a1b2c4d";
+        let mut setup = Setup::new(
+            vec![
+                claude("a", "acct-a", 1, "ok"),
+                claude("b", "acct-b", 2, "ok"),
+            ],
+            enabled(),
+        );
+        setup.pools = pool(&["a", "b"]);
+        let h = Harness::start(setup).await;
+        // A login store with a live-looking token next to every member's
+        // harness, where a credential source would read it.
+        for name in ["a", "b"] {
+            let dir = h.dir.path().join("bin").join(name);
+            std::fs::write(
+                dir.join(".credentials.json"),
+                json!({"claudeAiOauth": {"accessToken": canary, "expiresAt": 4_102_444_800_000u64}})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        let (status, p) = op(&h.state, "GET", "/v1/pools", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let text = p.to_string();
+        assert!(!text.contains(canary), "{text}");
+        assert!(!text.contains("CANARY"));
+        assert!(!text.contains("accessToken"));
+        assert!(!text.contains(".credentials"));
+        assert!(!text.contains("executable"), "no binary paths: {text}");
+        assert_eq!(p["pools"][0]["members"][0]["account"], "acct-a");
+        let (_, r) = op(&h.state, "GET", "/v1/routes/health", None).await;
+        assert!(!r.to_string().contains(canary));
+        // Pools are read-only: no write method exists.
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let (status, _) = op(&h.state, method, "/v1/pools", Some(json!({}))).await;
+            assert!(
+                status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_FOUND,
+                "{method} /v1/pools is {status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_by_account_attributes_pool_members() {
+        let mut setup = Setup::new(
+            vec![
+                claude("a", "acct-a", 1, "ok"),
+                claude("b", "acct-b", 2, "ok"),
+            ],
+            enabled(),
+        );
+        setup.pools = pool(&["a", "b"]);
+        let h = Harness::start(setup).await;
+        let (run, _ids) = h.run_tasks(&[], false).await;
+        let now = h.state.clock.now();
+        let rec = |route: &str, input: Option<u64>, quota: Option<u64>| {
+            rookery_core::domain::budget::UsageRecord {
+                run_id: run,
+                task_id: None,
+                worker_id: None,
+                route: Some(route_id(route)),
+                billing_mode: BillingMode::Subscription,
+                input_tokens: input,
+                output_tokens: input.map(|i| i / 2),
+                spend: None,
+                wall_ms: None,
+                local_compute_ms: None,
+                plan_review: false,
+                recorded_at: now,
+                cached_input_tokens: None,
+                image_units: None,
+                tool_calls: None,
+                quota_units: None,
+                cumulative: false,
+                attempt: None,
+                session_id: None,
+                session_totals: None,
+                account_quota_bp: quota,
+            }
+        };
+        for r in [
+            rec("a", Some(100), None),
+            rec("a", Some(50), None),
+            rec("b", Some(40), None),
+            // An account-proxy row for member b: quota only.
+            rec("b", None, Some(30)),
+        ] {
+            h.state.store.record_usage(&r).await.unwrap();
+        }
+        let (status, v) = op(
+            &h.state,
+            "GET",
+            &format!("/v1/runs/{run}/usage?by=account"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["by"], "account");
+        let rows = v["breakdown"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{v}");
+        let row = |acct: &str| {
+            rows.iter()
+                .find(|r| r["key"].as_str().unwrap().starts_with(acct))
+                .unwrap()
+        };
+        assert_eq!(row("acct-a")["input_tokens"], 150);
+        assert_eq!(row("acct-a")["pool"], "claude-pool");
+        assert_eq!(row("acct-a")["profile"], profile_name("a").to_string());
+        assert_eq!(row("acct-b")["input_tokens"], 40);
+        assert_eq!(row("acct-b")["account_quota_bp"], 30);
+        assert_eq!(row("acct-b")["records"], 2);
+        assert_eq!(row("acct-b")["incomplete"], false);
+        // Without `by` the response is unchanged.
+        let (_, plain) = op(&h.state, "GET", &format!("/v1/runs/{run}/usage"), None).await;
+        assert!(plain.get("breakdown").is_none());
+        assert!(plain.get("by").is_none());
+        // An unknown grouping is a bad request.
+        let (status, _) = op(
+            &h.state,
+            "GET",
+            &format!("/v1/runs/{run}/usage?by=planet"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn recovery_simulate_launches_nothing() {
+        let h = Harness::start(Setup::new(
+            vec![claude("a", "acct-a", 1, "ok"), codex("b", 5, "ok")],
+            enabled(),
+        ))
+        .await;
+        let (status, v) = op(
+            &h.state,
+            "POST",
+            "/v1/recovery/simulate",
+            Some(json!({"fixture": "quota-exhaustion", "project": "demo", "team": "feature"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["adapter_launches"], 0);
+        let steps = v["steps"].as_array().unwrap();
+        assert!(!steps.is_empty(), "{v}");
+        let a = steps
+            .iter()
+            .find(|s| s["exhausted"] == route_id("a").to_string())
+            .unwrap();
+        assert_eq!(a["selected"], route_id("b").to_string(), "{v}");
+        // Nothing ran: no fake harness was invoked, nothing was recorded.
+        for name in ["a", "b"] {
+            assert!(
+                !h.dir.path().join("bin").join(name).join("count").exists(),
+                "harness {name} was launched"
+            );
+        }
+        assert!(h.state.scheduler.health().cooldowns().is_empty());
+        assert!(h
+            .state
+            .store
+            .list_runs(&Default::default())
+            .await
+            .unwrap()
+            .is_empty());
+        // The quality fixture belongs to the CLI.
+        let (status, _) = op(
+            &h.state,
+            "POST",
+            "/v1/recovery/simulate",
+            Some(json!({"fixture": "quality-baseline", "project": "demo", "team": "feature"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

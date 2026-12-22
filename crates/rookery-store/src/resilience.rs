@@ -410,6 +410,24 @@ impl SqliteStore {
         .await
     }
 
+    pub(crate) async fn extend_run_deadline_impl(
+        &self,
+        run: RunId,
+        minutes: u32,
+        max_total: u32,
+    ) -> StoreResult<Run> {
+        self.write(async |db| {
+            let mut row: Run = get(db, "run", run).await?;
+            row.deadline_extension_minutes = row
+                .deadline_extension_minutes
+                .saturating_add(minutes)
+                .min(max_total);
+            put(db, "run", run, &row.project, &row, true).await?;
+            Ok(row)
+        })
+        .await
+    }
+
     pub(crate) async fn record_lead_ack_impl(
         &self,
         run: RunId,

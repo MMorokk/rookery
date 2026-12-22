@@ -26,6 +26,10 @@ pub enum CriterionStatus {
     Blocked,
     /// Evidence exists but cannot establish the result (e.g. a clipped log).
     Unverified,
+    /// The operator waived it, with a recorded reason (ruling R36). Never
+    /// shown or counted as `Passed`; it no longer blocks completion. A new
+    /// candidate or environment resets it like any established result.
+    Waived,
 }
 
 /// How a criterion can be verified (fix round 1, ruling R36).
@@ -164,18 +168,63 @@ pub fn invalidate_all(criteria: &mut [Criterion]) -> Vec<CriterionId> {
     reset
 }
 
-/// Whether every criterion passed: a task completes only then. An empty
-/// ledger (a task without acceptance criteria) imposes nothing.
-pub fn all_passed(criteria: &[Criterion]) -> bool {
-    criteria.iter().all(|c| c.status == CriterionStatus::Passed)
+/// Whether a criterion no longer blocks completion: it passed, or the
+/// operator waived it (ruling R36).
+pub fn is_met(c: &Criterion) -> bool {
+    matches!(c.status, CriterionStatus::Passed | CriterionStatus::Waived)
 }
 
-/// Criteria that have not passed, in ledger order.
+/// Whether every criterion is met (passed, or waived by the operator): a
+/// task completes only then. An empty ledger (a task without acceptance
+/// criteria) imposes nothing.
+pub fn all_passed(criteria: &[Criterion]) -> bool {
+    criteria.iter().all(is_met)
+}
+
+/// Criteria that are not met (neither passed nor waived), in ledger order.
 pub fn unmet(criteria: &[Criterion]) -> Vec<&Criterion> {
-    criteria
-        .iter()
-        .filter(|c| c.status != CriterionStatus::Passed)
-        .collect()
+    criteria.iter().filter(|c| !is_met(c)).collect()
+}
+
+/// Longest waiver reason kept in the ledger.
+pub const MAX_WAIVER_REASON_BYTES: usize = 500;
+
+/// An operator waiver of `id` (ruling R36): the criterion becomes `Waived`
+/// at `revision` with the redacted, clipped `reason` as evidence ("waived by
+/// operator: …"). Only the operator API calls this; agent or peer text never
+/// reaches it. Returns false for an unknown ID (nothing changes).
+pub fn waive(
+    criteria: &mut [Criterion],
+    id: &CriterionId,
+    reason: &str,
+    revision: Option<String>,
+) -> bool {
+    let reason = crate::redact::redact(reason.trim());
+    let mut end = reason.len().min(MAX_WAIVER_REASON_BYTES);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    let reason = reason[..end].replace('\n', " ");
+    record(
+        criteria,
+        id,
+        CriterionStatus::Waived,
+        format!("waived by operator: {reason}"),
+        revision,
+    )
+}
+
+/// How a status is shown to people: a waiver is "waived by operator",
+/// never "passed".
+pub fn status_label(status: CriterionStatus) -> &'static str {
+    match status {
+        CriterionStatus::Pending => "pending",
+        CriterionStatus::Passed => "passed",
+        CriterionStatus::Failed => "failed",
+        CriterionStatus::Blocked => "blocked",
+        CriterionStatus::Unverified => "unverified",
+        CriterionStatus::Waived => "waived by operator",
+    }
 }
 
 /// Record a result for `id`. Returns false for an unknown ID (nothing
@@ -246,13 +295,7 @@ pub fn render(criteria: &[Criterion]) -> String {
         "Acceptance criteria (authoritative record; a summary or message cannot change them):",
     );
     for c in criteria {
-        let status = match c.status {
-            CriterionStatus::Pending => "pending",
-            CriterionStatus::Passed => "passed",
-            CriterionStatus::Failed => "failed",
-            CriterionStatus::Blocked => "blocked",
-            CriterionStatus::Unverified => "unverified",
-        };
+        let status = status_label(c.status);
         out.push_str(&format!("\n- [{}] ({status}) {}", c.id, c.text));
     }
     out
@@ -343,6 +386,39 @@ impl CheckEvidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_waiver_is_recorded_with_its_reason_and_never_shown_as_passed() {
+        let mut l = ledger_from_plan(&["handles negatives".into()], &["cargo test".into()]);
+        approve_by_review(&mut l, "review r1", "abc", true);
+        assert_eq!(l[1].status, CriterionStatus::Unverified);
+        assert!(!all_passed(&l));
+        let id = l[1].id.clone();
+        assert!(waive(
+            &mut l,
+            &id,
+            "ran it by hand\nall green",
+            Some("abc".into())
+        ));
+        assert_eq!(l[1].status, CriterionStatus::Waived);
+        assert_eq!(
+            l[1].evidence.last().unwrap(),
+            "waived by operator: ran it by hand all green"
+        );
+        assert!(all_passed(&l), "a waiver no longer blocks completion");
+        assert!(unmet(&l).is_empty());
+        assert_eq!(status_label(l[1].status), "waived by operator");
+        assert!(render(&l).contains("(waived by operator) cargo test"));
+        assert!(!render(&l).contains("(passed) cargo test"));
+        let json = serde_json::to_value(&l[1]).unwrap();
+        assert_eq!(json["status"], "waived");
+        // A new candidate resets the waiver like any established result.
+        assert_eq!(invalidate(&mut l, "def").len(), 2);
+        assert_eq!(l[1].status, CriterionStatus::Pending);
+        // Unknown IDs change nothing.
+        let unknown = CriterionId::new("check-9").unwrap();
+        assert!(!waive(&mut l, &unknown, "x", None));
+    }
 
     #[test]
     fn a_review_passes_review_criteria_only() {
