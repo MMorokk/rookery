@@ -554,9 +554,16 @@ unknown kind is never passed by a review),
   environment) resets the recovered task's (`criteria::invalidate_all`,
   `Scheduler::invalidate_criteria`).
 - `submit_result` dispatches the independent code review itself when the task
-  has criteria or is `High`/`Critical` risk (`Scheduler::request_review`); the
-  efficiency ceiling defers it (never drops it) and a missing qualified
-  reviewer is a lead blocker.
+  has criteria or is `High`/`Critical` risk (`Scheduler::request_review`).
+  The risk rule applies with or without an efficiency policy (ruling R37;
+  ADR 0017). The efficiency ceiling or a run that is not running defers the
+  review (never drops it, no blocker); a deferred replacement keeps its
+  excluded routes and gate epoch. `resume_run` (also after a daemon restart,
+  which leaves runs interrupted) requests again, from durable state, the
+  review of every pending-review task that needs one and has neither a live
+  reviewer nor a recorded review of its submitted commit. A missing qualified
+  reviewer is a lead blocker. Deferred reviews of a run that ended are
+  dropped.
 - An independent `submit_review` approval of the exact commit passes the
   `Review` criteria only (`criteria::approve_by_review`), with the review as
   evidence and the commit as revision. A `Check` criterion passes only from a
@@ -587,8 +594,11 @@ unknown kind is never passed by a review),
   a manifest choosing Quality (8) never exceeds the slot limit.
 - `may_start_turn(TurnLoad)` counts workers `Starting`/`Busy` by role (lead,
   workers, reviewers, local helpers). The scheduler queues new task workers,
-  `request_worker` (the task is inserted `Queued` and the answer is `Queued`;
-  the ceiling-gated dispatch starts it), code reviewers and plan reviewers
+  `request_worker` (the task is inserted `Queued` and the answer is
+  `Queued { task_id: Some(..) }`; the ceiling-gated dispatch starts it.
+  `Queued` without `task_id` means nothing was inserted. Queued requested tasks
+  count with the live workers against `max_agents`, so past it the request is
+  `Denied` and nothing is inserted), code reviewers and plan reviewers
   (deferred: the task stays `PendingReview`, the review starts when a turn
   ends, never dropped) at the ceiling, and starts deferred message turns of
   idle workers as turns end. A reviewer replacement refused by the ceiling is
@@ -615,9 +625,15 @@ unknown kind is never passed by a review),
   `max_repeated_calls_without_progress` consecutive identical calls without new
   evidence; a delivered message or a different call starts over, and an
   explicit rerun (`authorize_rerun`) always runs. A trip emits a `blocker:`
-  diagnostic, ends the turn through the failure path (the worker is stopped,
-  its holds settled, the task `Waiting(Clarification)`) and sends the lead a
-  blocker. The adapters relay `ToolCall.summary = "args sha256:<hex>"`: SHA-256
+  diagnostic and acts by role: a writer's turn ends through the failure path
+  (the worker is stopped, its holds settled, the task `Waiting(Clarification)`
+  or still `PendingReview` after a submission) and the lead gets a blocker; a
+  code or plan reviewer is replaced (fenced, drained, an independent reviewer
+  off its route reviews the same version); the lead keeps its turn and role
+  (ending a stream-json turn terminates the process) and the operator gets an
+  `operator attention` diagnostic while the breaker starts over. Calls
+  buffered after a trip are not handled again. With no live lead, a blocker
+  becomes an operator-visible diagnostic. The adapters relay `ToolCall.summary = "args sha256:<hex>"`: SHA-256
   over the redacted canonical JSON of the arguments (Claude Code and Qwen
   stream-json `tool_use.input`, Codex `item/started` command/cwd/changes/
   server/tool/arguments, OpenCode `tool_use` `state.input`), never the

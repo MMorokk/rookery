@@ -335,9 +335,20 @@ pub struct Scheduler {
     governors: Mutex<HashMap<RunId, Governor>>,
     /// Code reviews the efficiency ceiling deferred, by task: started as
     /// turns free (never dropped).
-    deferred_reviews: Mutex<BTreeMap<TaskId, CommitSha>>,
+    deferred_reviews: Mutex<BTreeMap<TaskId, DeferredReview>>,
     /// Runs whose plan review the efficiency ceiling deferred.
     deferred_plan_reviews: Mutex<BTreeSet<RunId>>,
+}
+
+/// A code review deferred by the efficiency ceiling or a run that is not
+/// running. A replacement keeps its excluded routes and gate epoch, so the
+/// replaced reviewer's route stays excluded when it starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeferredReview {
+    run: RunId,
+    commit: CommitSha,
+    exclude: BTreeSet<RouteId>,
+    epoch: Option<u64>,
 }
 
 /// A provider approval awaiting the operator's decision.
@@ -1205,7 +1216,7 @@ impl Scheduler {
             {
                 // A finished run owns no pause (ruling R22).
                 let _ = self.health.release_run(run_id).await;
-                self.forget_run_efficiency(run_id).await;
+                self.forget_run_efficiency(run_id, true).await;
                 self.forget_provider_approvals(run_id).await;
                 self.after_pause_release().await;
                 let _ = self
@@ -1701,9 +1712,23 @@ impl Scheduler {
             }
         }
 
-        // Check active worker count against max_agents.
+        // Check active workers plus queued requested tasks against
+        // max_agents: a queued request holds a future slot, so the queue
+        // is bounded by the same limit (spec 8.1).
         let workers = self.store.list_workers(run.id).await?;
-        let active_count = workers.iter().filter(|w| !w.state.is_terminal()).count() as u32;
+        let queued_requests = self
+            .store
+            .list_tasks(run.id)
+            .await?
+            .iter()
+            .filter(|t| {
+                t.plan_task.is_none()
+                    && t.assigned_worker.is_none()
+                    && matches!(t.state, TaskState::Queued)
+            })
+            .count();
+        let active_count =
+            (workers.iter().filter(|w| !w.state.is_terminal()).count() + queued_requests) as u32;
         if let PolicyDecision::Deny(reason) = engine.check_spawn(active_count) {
             let _ = self
                 .events
@@ -1774,6 +1799,7 @@ impl Scheduler {
         let Some(selected_route) = proposal.decision.selected.clone() else {
             return Ok(RequestWorkerResponse::Queued {
                 reason: proposal.decision.reason,
+                task_id: None,
             });
         };
         let Some(entry) = router.catalog().get(&selected_route).cloned() else {
@@ -1793,6 +1819,7 @@ impl Scheduler {
             return Ok(RequestWorkerResponse::Queued {
                 reason: "efficiency ceiling of concurrent model turns reached; the task is queued"
                     .into(),
+                task_id: Some(new_task.id),
             });
         }
         let holds = match self
@@ -1808,7 +1835,10 @@ impl Scheduler {
         {
             Ok(h) => h,
             Err(StoreError::CapacityExceeded(reason)) => {
-                return Ok(RequestWorkerResponse::Queued { reason });
+                return Ok(RequestWorkerResponse::Queued {
+                    reason,
+                    task_id: Some(new_task.id),
+                });
             }
             Err(e) => return Err(ServerError::from(e)),
         };
@@ -2520,30 +2550,18 @@ impl Scheduler {
                 AdapterEvent::ToolCall { name, summary, .. } => {
                     self.journal(worker_id, &format!("tool call {name}: {summary}"), false)
                         .await;
+                    // Buffered calls after a trip (or any failure) are not
+                    // handled again.
+                    if saw_error {
+                        continue;
+                    }
                     if let Some(reason) = self
                         .check_repeated_call(run_id, worker_id, &name, &summary)
                         .await
                     {
-                        // The trip ends the turn through the failure path
-                        // (worker stopped, holds settled, task waiting for
-                        // clarification) and tells the lead.
-                        saw_error = true;
-                        let _ = self
-                            .handle_worker_failure(
-                                &ctx,
-                                FailureClass::AmbiguousDenial,
-                                &reason,
-                                None,
-                            )
-                            .await;
-                        self.notify_lead_blocker(
-                            run_id,
-                            &format!("breaker:{task_id}:{worker_id}"),
-                            format!(
-                                "Daemon blocker: worker {worker_id} on task {task_id} repeated the same tool call without new evidence. The daemon ended its turn; the task waits for clarification."
-                            ),
-                        )
-                        .await;
+                        if self.breaker_tripped(&ctx, &reason).await {
+                            saw_error = true;
+                        }
                     }
                     let _ = self
                         .events
@@ -3862,6 +3880,15 @@ impl Scheduler {
                 });
             }
         }
+        if target == RunState::Running {
+            // Required reviews left pending (deferred while the run was
+            // stopped, or before a restart) are requested again from
+            // durable state.
+            let sched = Arc::clone(self);
+            tokio::spawn(async move {
+                sched.rerequest_pending_reviews(run_id).await;
+            });
+        }
         self.notify_run(run_id);
         self.wake_notify.notify_one();
         Ok(updated)
@@ -4324,7 +4351,8 @@ impl Scheduler {
         };
 
         // A stopped run's governor is rebuilt from its policy on resume.
-        self.forget_run_efficiency(run_id).await;
+        self.forget_run_efficiency(run_id, final_run.state.is_terminal())
+            .await;
         if final_run.state.is_terminal() {
             let _ = self.health.release_run(run_id).await;
             self.forget_provider_approvals(run_id).await;
@@ -6524,6 +6552,26 @@ impl Scheduler {
         let _guard = self.dispatch_lock.lock().await;
         let task = self.store.get_task(task_id).await?;
         let run = self.store.get_run(task.run_id).await?;
+        if task.state == TaskState::PendingReview
+            && run.state != RunState::Running
+            && !run.state.is_terminal()
+        {
+            // Paused, interrupted or planning: kept, never dropped, and no
+            // blocker; it starts once the run runs again.
+            self.deferred_reviews.lock().await.insert(
+                task_id,
+                DeferredReview {
+                    run: run.id,
+                    commit: commit.clone(),
+                    exclude: exclude.clone(),
+                    epoch,
+                },
+            );
+            return Ok(PlannerDispatch::Deferred(format!(
+                "run {} is not running; the review waits",
+                run.id
+            )));
+        }
         if run.state != RunState::Running || task.state != TaskState::PendingReview {
             return Ok(PlannerDispatch::Blocked(format!(
                 "task {task_id} is not awaiting review in a running run"
@@ -6549,10 +6597,15 @@ impl Scheduler {
         // waits (the task stays pending review) until a turn ends (spec 8.1:
         // schedule required reviews sequentially when capacity is low).
         if !self.may_start_turn(run.id).await {
-            self.deferred_reviews
-                .lock()
-                .await
-                .insert(task_id, commit.clone());
+            self.deferred_reviews.lock().await.insert(
+                task_id,
+                DeferredReview {
+                    run: run.id,
+                    commit: commit.clone(),
+                    exclude: exclude.clone(),
+                    epoch,
+                },
+            );
             return Ok(PlannerDispatch::Deferred(
                 "efficiency ceiling of concurrent model turns reached; the review waits".into(),
             ));
@@ -7064,6 +7117,103 @@ impl Scheduler {
         Some(message)
     }
 
+    /// A repeated-call breaker trip, by role (spec 8.1). A writer's turn
+    /// ends through the failure path (stopped, holds settled, its task
+    /// waiting) and the lead is told. A code or plan reviewer is replaced:
+    /// it is fenced and drained and an independent reviewer (never its
+    /// route) reviews the same version. The lead itself keeps its turn and
+    /// its role: ending a stream-json harness's turn terminates its process
+    /// (which would hand the run over), and a blocker to itself is
+    /// pointless, so the operator is told instead and the breaker starts
+    /// over. Returns whether the worker's turn was ended.
+    async fn breaker_tripped(self: &Arc<Self>, ctx: &WorkerCtx, reason: &str) -> bool {
+        let (run_id, worker_id, task_id) = (ctx.run_id, ctx.worker_id, ctx.task_id);
+        match ctx.role_kind {
+            RoleKind::Coordinator => {
+                self.with_governor(run_id, |g| g.forget(worker_id)).await;
+                let _ = self
+                    .events
+                    .emit(
+                        Some(run_id),
+                        Actor::Daemon,
+                        EventKind::Diagnostic {
+                            level: "warn".into(),
+                            message: format!(
+                                "operator attention: lead {worker_id} repeated the same tool call without new evidence; it keeps coordinating and the breaker starts over"
+                            ),
+                        },
+                    )
+                    .await;
+                false
+            }
+            RoleKind::Reviewer if ctx.review => {
+                let commit = self
+                    .review_gates
+                    .lock()
+                    .await
+                    .get(&task_id)
+                    .filter(|g| g.worker == Some(worker_id))
+                    .map(|g| g.commit.clone());
+                let driver = Driver::new(Arc::clone(self));
+                match commit {
+                    Some(commit) => {
+                        tokio::spawn(async move {
+                            let _ = driver
+                                .replace_reviewer_boxed(
+                                    ReviewTarget::Change(task_id),
+                                    ReviewVersion::Commit(commit),
+                                    Some(worker_id),
+                                    None,
+                                )
+                                .await;
+                        });
+                    }
+                    None => driver.fence_reviewer(task_id, worker_id).await,
+                }
+                true
+            }
+            RoleKind::PlanReviewer => {
+                let run = self.store.get_run(run_id).await.ok();
+                let plan = match run.and_then(|r| r.plan_id) {
+                    Some(p) => self.store.get_plan(p).await.ok(),
+                    None => None,
+                };
+                if let Some(plan) = plan {
+                    let driver = Driver::new(Arc::clone(self));
+                    tokio::spawn(async move {
+                        let _ = driver
+                            .replace_reviewer_boxed(
+                                ReviewTarget::Plan(plan.id),
+                                ReviewVersion::Revision(plan.current_revision),
+                                Some(worker_id),
+                                None,
+                            )
+                            .await;
+                    });
+                }
+                true
+            }
+            _ => {
+                let _ = self
+                    .handle_worker_failure(ctx, FailureClass::AmbiguousDenial, reason, None)
+                    .await;
+                let waits = match self.store.get_task(task_id).await.map(|t| t.state) {
+                    Ok(TaskState::PendingReview) => "its submitted result stays pending review",
+                    _ => "the task waits for clarification",
+                };
+                self.notify_lead_blocker(
+                    run_id,
+                    &format!("breaker:{task_id}:{worker_id}"),
+                    format!(
+                        "Daemon blocker: worker {worker_id} on task {task_id} repeated the same tool call without new evidence. The daemon ended its turn; {waits}."
+                    ),
+                )
+                .await;
+                true
+            }
+        }
+    }
+
     /// Unacked pending messages of `worker_id`, oldest first, read page by
     /// page (a full page of delivered or older messages never hides a newer
     /// pending one). Bounded; `None` when the store fails.
@@ -7104,6 +7254,19 @@ impl Scheduler {
             .iter()
             .find(|w| w.role_kind == RoleKind::Coordinator && !w.state.is_terminal())
         else {
+            // No live lead (none in this run, or one being replaced): the
+            // operator sees the blocker instead of it vanishing.
+            let _ = self
+                .events
+                .emit(
+                    Some(run_id),
+                    Actor::Daemon,
+                    EventKind::Diagnostic {
+                        level: "warn".into(),
+                        message: format!("no live lead to receive: {body}"),
+                    },
+                )
+                .await;
             return;
         };
         let now = self.clock.now();
@@ -7125,9 +7288,62 @@ impl Scheduler {
     }
 
     /// Forget a run's efficiency state (stopped, canceled or finished).
-    async fn forget_run_efficiency(&self, run_id: RunId) {
+    async fn forget_run_efficiency(&self, run_id: RunId, ended: bool) {
         self.governors.lock().await.remove(&run_id);
-        self.deferred_plan_reviews.lock().await.remove(&run_id);
+        if ended {
+            self.deferred_plan_reviews.lock().await.remove(&run_id);
+            self.deferred_reviews
+                .lock()
+                .await
+                .retain(|_, d| d.run != run_id);
+        }
+    }
+
+    /// Request the review of every pending-review task of `run_id` that
+    /// requires one and has neither a live reviewer nor a recorded review
+    /// of its submitted commit. Derived from durable state (task states,
+    /// submitted-result events, code reviews), so a review deferred before
+    /// a restart is not lost with the in-memory set.
+    pub(crate) async fn rerequest_pending_reviews(self: &Arc<Self>, run_id: RunId) {
+        let Ok(tasks) = self.store.list_tasks(run_id).await else {
+            return;
+        };
+        for t in tasks {
+            if t.state != TaskState::PendingReview || !Self::review_required(&t) {
+                continue;
+            }
+            let live: Vec<WorkerId> = self.live_workers.lock().await.keys().copied().collect();
+            let live_reviewer = self
+                .store
+                .list_workers(run_id)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|w| {
+                    w.role_kind == RoleKind::Reviewer
+                        && w.task_id == Some(t.id)
+                        && !w.state.is_terminal()
+                        && live.contains(&w.id)
+                });
+            if live_reviewer {
+                continue;
+            }
+            let Some(author) = t.assigned_worker else {
+                continue;
+            };
+            let Ok(Some(commit)) = self.latest_submitted_commit(run_id, t.id, author).await else {
+                continue;
+            };
+            let reviewed = self
+                .store
+                .list_code_reviews(t.id)
+                .await
+                .is_ok_and(|r| r.iter().any(|r| r.commit == commit));
+            if reviewed {
+                continue;
+            }
+            self.request_review(t.id, commit).await;
+        }
     }
 
     /// Start the reviews the efficiency ceiling deferred in `run_id`, while
@@ -7141,36 +7357,44 @@ impl Scheduler {
     }
 
     async fn resume_deferred_reviews_inner(self: &Arc<Self>, run_id: RunId) {
-        let candidates: Vec<(TaskId, CommitSha)> = self
+        // Only a running run starts reviews; otherwise the set keeps them.
+        if !self
+            .store
+            .get_run(run_id)
+            .await
+            .is_ok_and(|r| r.state == RunState::Running)
+        {
+            return;
+        }
+        let candidates: Vec<(TaskId, DeferredReview)> = self
             .deferred_reviews
             .lock()
             .await
             .iter()
-            .map(|(t, c)| (*t, c.clone()))
+            .filter(|(_, d)| d.run == run_id)
+            .map(|(t, d)| (*t, d.clone()))
             .collect();
-        for (task, commit) in candidates {
+        for (task, deferred) in candidates {
             let Ok(t) = self.store.get_task(task).await else {
                 self.deferred_reviews.lock().await.remove(&task);
                 continue;
             };
-            if t.run_id != run_id {
-                continue;
-            }
             if !self.may_start_turn(run_id).await {
                 return;
             }
             {
-                let mut deferred = self.deferred_reviews.lock().await;
-                if deferred.get(&task) != Some(&commit) {
+                let mut set = self.deferred_reviews.lock().await;
+                if set.get(&task) != Some(&deferred) {
                     continue;
                 }
-                deferred.remove(&task);
+                set.remove(&task);
             }
             if t.state != TaskState::PendingReview {
                 continue;
             }
-            // Re-deferred by the ceiling on a race; anything else is final.
-            self.request_review(task, commit).await;
+            // Deferred again by the ceiling on a race; anything else is final.
+            self.request_review_with(task, deferred.commit, &deferred.exclude, deferred.epoch)
+                .await;
         }
         let plan_review = self.deferred_plan_reviews.lock().await.remove(&run_id);
         if plan_review {
@@ -7197,8 +7421,21 @@ impl Scheduler {
     /// with acceptance criteria or of high or critical risk; R36). The
     /// ceiling defers it; no qualified reviewer is a blocker for the lead.
     pub(crate) async fn request_review(self: &Arc<Self>, task: TaskId, commit: CommitSha) {
+        self.request_review_with(task, commit, &BTreeSet::new(), None)
+            .await;
+    }
+
+    /// [`Scheduler::request_review`] for a deferred (replacement) review,
+    /// with its excluded routes and gate epoch.
+    async fn request_review_with(
+        self: &Arc<Self>,
+        task: TaskId,
+        commit: CommitSha,
+        exclude: &BTreeSet<RouteId>,
+        epoch: Option<u64>,
+    ) {
         let outcome = self
-            .dispatch_code_reviewer_inner(task, commit.clone(), &BTreeSet::new(), None)
+            .dispatch_code_reviewer_inner(task, commit.clone(), exclude, epoch)
             .await;
         let run_id = match self.store.get_task(task).await {
             Ok(t) => t.run_id,

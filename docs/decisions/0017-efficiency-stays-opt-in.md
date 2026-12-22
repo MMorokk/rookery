@@ -23,7 +23,10 @@ depends on it.
 1. **Opt-in only.** The governor is active only for a team whose preset has
    an `[teams.<name>.efficiency]` section. Without one, the daemon behaves as
    it did before this release, which is the recorded quality baseline. No
-   default profile is applied.
+   default profile is applied. One exception (ruling R37): a submitted result
+   of a `High` or `Critical` risk task always gets the daemon's independent
+   review, with or without an efficiency policy. That rule adds verification,
+   so it needs no measured saving first.
 2. **The release gate needs live evidence.** `quality::compare` returns
    `Provisional` unless both reports have at least two trials and metered
    provider telemetry. A `Block` for a regression still wins over everything.

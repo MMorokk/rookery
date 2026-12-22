@@ -6129,6 +6129,8 @@ mod lead_and_reviewer {
     async fn efficiency_ceiling_queues_requested_workers_instead_of_dropping_them() {
         let mut setup = lead_setup(vec![claude("a", "acct-a", 1, "ok"), codex("b", 5, "ok")]);
         setup.efficiency = efficient(EfficiencyProfile::Economy, None);
+        // Room for every queued request under the spawn cap.
+        setup.max_agents = 8;
         let h = Harness::start(setup).await;
         let broker = WorkerBroker::new(h.state.clone());
         let (run, plan) = start_planning(&h, PlanReviewMode::Off).await;
@@ -6357,6 +6359,223 @@ mod lead_and_reviewer {
         );
         // Each body sits in a delimited untrusted block.
         assert!(last.contains("untrusted"), "{last}");
+        h.stop(run).await;
+    }
+
+    // ---- Task 11 fix round 2 ------------------------------------------------
+
+    /// A high-risk task whose author submitted while the ceiling (1) was
+    /// taken by its own turn, then the run was checkpoint-stopped: the
+    /// review is pending with no reviewer.
+    async fn review_left_pending(h: &Harness) -> (RunId, TaskId) {
+        h.set_mode("a", "slow-ok:4");
+        let (run, task) = run_risky(h, "reviewed change", RiskLevel::High).await;
+        let author = wait_live(h, run, RoleKind::Developer, &[]).await;
+        submit_change(h, &author, task).await;
+        settle().await;
+        assert!(workers_of(h, run, RoleKind::Reviewer).await.is_empty());
+        h.state
+            .scheduler
+            .stop_run(run, StopMode::Checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(h.task(task).await.state, TaskState::PendingReview);
+        (run, task)
+    }
+
+    fn reviewed_setup() -> Setup {
+        let premium = |mut r: RouteSpec| {
+            r.tier = QualityTier::Premium;
+            r
+        };
+        let mut setup = lead_setup(vec![
+            premium(claude("a", "acct-a", 1, "ok")),
+            premium(codex("b", 5, "hold")),
+        ]);
+        setup.efficiency = efficient(EfficiencyProfile::Quality, Some(1));
+        setup
+    }
+
+    #[tokio::test]
+    async fn a_review_deferred_while_the_run_is_stopped_runs_after_resume() {
+        let h = Harness::start(reviewed_setup()).await;
+        let (run, task) = review_left_pending(&h).await;
+        // A dispatch pass while the run is not running drops nothing.
+        h.state.scheduler.dispatch_run(run).await.unwrap();
+        settle().await;
+        assert!(workers_of(&h, run, RoleKind::Reviewer).await.is_empty());
+        h.state.scheduler.resume_run(run).await.unwrap();
+        wait_for(Duration::from_secs(20), || async {
+            workers_of(&h, run, RoleKind::Reviewer)
+                .await
+                .iter()
+                .any(|w| w.task_id == Some(task) && w.process.is_some())
+        })
+        .await;
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn a_pending_review_without_a_reviewer_gets_one_after_a_restart() {
+        let h = Harness::start(reviewed_setup()).await;
+        let (run, task) = review_left_pending(&h).await;
+        let (_dir, state) = kill_and_reopen(h, None).await;
+        state.scheduler.resume_run(run).await.unwrap();
+        wait_for(Duration::from_secs(20), || async {
+            state
+                .store
+                .list_workers(run)
+                .await
+                .unwrap()
+                .iter()
+                .any(|w| {
+                    w.role_kind == RoleKind::Reviewer
+                        && w.task_id == Some(task)
+                        && w.process.is_some()
+                        && !w.state.is_terminal()
+                })
+        })
+        .await;
+        let _ = state.scheduler.stop_run(run, StopMode::StopWorkers).await;
+    }
+
+    #[tokio::test]
+    async fn request_worker_past_the_cap_is_refused_and_inserts_nothing() {
+        let mut setup = lead_setup(vec![claude("a", "acct-a", 1, "ok"), codex("b", 5, "ok")]);
+        setup.efficiency = efficient(EfficiencyProfile::Economy, None);
+        setup.max_agents = 4;
+        let h = Harness::start(setup).await;
+        let broker = WorkerBroker::new(h.state.clone());
+        let (run, plan) = start_planning(&h, PlanReviewMode::Off).await;
+        let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        wait_idle(&h, lead.id).await;
+        broker
+            .submit_plan(
+                &scope(&lead, Some(plan)),
+                SubmitPlanRequest {
+                    content: content(&["one"]),
+                    based_on: RevisionNumber(0),
+                },
+            )
+            .await
+            .unwrap();
+        h.set_mode("a", "slow-ok:6");
+        h.set_mode("b", "slow-ok:6");
+        approve_and_execute(&h, run, plan).await;
+        let lead = h.state.store.get_worker(lead.id).await.unwrap();
+        wait_for(Duration::from_secs(20), || async {
+            turns_in_flight(&h, run).await >= 1
+        })
+        .await;
+        let mut outcomes = Vec::new();
+        for i in 0..4 {
+            outcomes.push(
+                broker
+                    .request_worker(&scope(&lead, Some(plan)), request(&format!("extra {i}")))
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Lead + plan worker + one spawned + one queued reach max_agents (4):
+        // the rest are refused, and refused requests insert no task.
+        use rookery_core::api::worker::RequestWorkerResponse as R;
+        assert!(
+            matches!(outcomes.last(), Some(R::Denied { .. })),
+            "{outcomes:?}"
+        );
+        let inserted = h
+            .state
+            .store
+            .list_tasks(run)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|t| t.title.starts_with("extra "))
+            .count();
+        let accepted = outcomes
+            .iter()
+            .filter(|o| !matches!(o, R::Denied { .. }))
+            .count();
+        assert_eq!(inserted, accepted, "{outcomes:?}");
+        // A queued request says which task waits for it.
+        assert!(outcomes.iter().all(|o| match o {
+            R::Queued { task_id, .. } => task_id.is_some(),
+            _ => true,
+        }));
+        assert!(accepted <= 2, "{outcomes:?}");
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn a_lead_that_trips_the_breaker_stays_the_lead() {
+        let mut setup = lead_setup(vec![
+            claude("a", "acct-a", 1, "repeat-if:integer arithmetic"),
+            codex("b", 5, "ok"),
+        ]);
+        setup.efficiency = efficient(EfficiencyProfile::Balanced, None);
+        let h = Harness::start(setup).await;
+        let (run, _plan) = start_planning(&h, PlanReviewMode::Off).await;
+        let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+        let lead_s = lead.id.to_string();
+        wait_for(Duration::from_secs(20), || async {
+            h.messages(run)
+                .await
+                .iter()
+                .any(|m| m.contains("repeated") && m.contains(&lead_s))
+        })
+        .await;
+        settle().await;
+        let now = h.state.store.get_worker(lead.id).await.unwrap();
+        assert!(!now.state.is_terminal(), "{now:?}");
+        assert_eq!(
+            h.state.plans.lock().await.leads.values().next().copied(),
+            Some(lead.id)
+        );
+        assert!(h
+            .messages(run)
+            .await
+            .iter()
+            .any(|m| m.contains("operator") && m.contains(&lead_s)));
+        h.stop(run).await;
+    }
+
+    #[tokio::test]
+    async fn a_reviewer_that_trips_the_breaker_is_replaced() {
+        let premium = |mut r: RouteSpec| {
+            r.tier = QualityTier::Premium;
+            r
+        };
+        let mut setup = lead_setup(vec![
+            premium(codex("b", 1, "slow-ok:2")),
+            premium(claude("a", "acct-a", 5, "repeat-if:reviewed change")),
+            premium(with_model(
+                claude("c", "acct-c", 6, "repeat-if:reviewed change"),
+                "model-2",
+            )),
+        ]);
+        setup.efficiency = efficient(EfficiencyProfile::Balanced, None);
+        let h = Harness::start(setup).await;
+        let (run, task) = run_risky(&h, "reviewed change", RiskLevel::High).await;
+        let author = wait_live(&h, run, RoleKind::Developer, &[]).await;
+        assert_eq!(route_name(&author), "b");
+        submit_change(&h, &author, task).await;
+        let first = wait_live(&h, run, RoleKind::Reviewer, &[]).await;
+        wait_for(Duration::from_secs(20), || async {
+            workers_of(&h, run, RoleKind::Reviewer)
+                .await
+                .iter()
+                .any(|w| w.id != first.id && w.route != first.route)
+        })
+        .await;
+        assert!(h
+            .state
+            .store
+            .get_worker(first.id)
+            .await
+            .unwrap()
+            .state
+            .is_terminal());
+        assert_eq!(h.task(task).await.state, TaskState::PendingReview);
         h.stop(run).await;
     }
 

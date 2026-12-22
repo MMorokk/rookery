@@ -283,6 +283,11 @@ pub enum RequestWorkerResponse {
     Queued {
         /// Reason.
         reason: String,
+        /// The task created for the request when it was inserted and waits
+        /// in the queue (the daemon starts it); absent when nothing was
+        /// inserted and the caller must ask again. Added by Task 11.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<TaskId>,
     },
     /// Waiting for operator approval.
     ApprovalRequired {
