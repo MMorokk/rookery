@@ -1212,6 +1212,102 @@ async fn rf13_cancel_during_wake_not_resurrected() {
     assert_eq!(h.recovery(ids[0]).await.unwrap().state, RecoveryState::Done);
 }
 
+/// RF-10: a parallel run takes a quota event, the daemon restarts while the
+/// affected tasks wait for capacity, the provider is restored and the same
+/// tasks finish. "Restored" is the mode flip plus the fake clock passing the
+/// cooldown. Everything is awaited on records, never on timing.
+#[tokio::test]
+async fn rf10_long_run_restart_restore() {
+    let mut setup = Setup::new(
+        vec![claude("a", "acct-a", 1, "quota-if:EXHAUST")],
+        enabled(),
+    );
+    setup.manual_clock = true;
+    let h = Harness::start(setup).await;
+    let clock = h.clock.clone();
+    let (run, ids) = h
+        .run_tasks(
+            &[
+                "EXHAUST the first lane",
+                "EXHAUST the second lane",
+                "plain third lane",
+            ],
+            false,
+        )
+        .await;
+
+    // The quota event: both affected lanes park on capacity.
+    for id in &ids[..2] {
+        let rec = h.wait_recovery(*id, is_capacity_wait).await;
+        assert_eq!(rec.from_route, route_id("a"));
+        assert_eq!(
+            h.task(*id).await.state,
+            TaskState::Waiting(WaitReason::Quota)
+        );
+    }
+    let before = h.state.store.list_workers(run).await.unwrap().len();
+    let cooldowns = h.state.store.list_cooldowns().await.unwrap();
+    assert!(
+        cooldowns
+            .iter()
+            .any(|c| c.bucket.account == Some(AccountRef::new("acct-a").unwrap())),
+        "the incident is persisted"
+    );
+
+    // Restart while the lanes wait. Nothing relaunches before the reset.
+    let (dir, state) = kill_and_reopen(h, clock.clone()).await;
+    let clock = clock.expect("manual clock");
+    state.scheduler.resume_run(run).await.unwrap();
+    assert_eq!(state.scheduler.evaluate_waits().await.unwrap(), 0);
+    for id in &ids[..2] {
+        let t = state.store.get_task(*id).await.unwrap();
+        assert!(!t.state.is_terminal(), "{:?}", t.state);
+    }
+    assert_eq!(
+        state.store.list_workers(run).await.unwrap().len(),
+        before,
+        "the restart launches no worker before the provider is restored"
+    );
+
+    // The provider is restored: the fake flips to success, the reset passes.
+    std::fs::write(dir.path().join("bin/a/mode"), "ok").unwrap();
+    clock.advance(Duration::from_secs(200));
+    wait_for(Duration::from_secs(30), || async {
+        let _ = state.scheduler.evaluate_waits().await;
+        state.store.get_run(run).await.unwrap().state == RunState::Completed
+    })
+    .await;
+
+    // Same task IDs, all complete, each affected lane retried exactly once on
+    // the same route: no failover, no ping-pong, no duplicate worker.
+    let tasks = state.store.list_tasks(run).await.unwrap();
+    let got: BTreeSet<TaskId> = tasks.iter().map(|t| t.id).collect();
+    assert_eq!(got, ids.iter().copied().collect::<BTreeSet<_>>());
+    assert!(tasks.iter().all(|t| t.state == TaskState::Complete));
+    let mut per_task: BTreeMap<TaskId, usize> = BTreeMap::new();
+    for w in state.store.list_workers(run).await.unwrap() {
+        assert_eq!(w.route, Some(route_id("a")));
+        *per_task.entry(w.task_id.unwrap()).or_default() += 1;
+    }
+    for id in &ids[..2] {
+        assert_eq!(per_task.get(id), Some(&2), "one retry after the restore");
+        let rec = state.store.get_recovery(*id).await.unwrap().unwrap();
+        assert_eq!(rec.state, RecoveryState::Done);
+        assert_eq!(rec.tier, SwitchTier::SameRoute);
+    }
+    let counters = state.store.failover_counters(run).await.unwrap();
+    assert_eq!(
+        counters.per_run, 0,
+        "resuming on the restored route is not a failover"
+    );
+    let held = state
+        .store
+        .list_reservations(run, Some(ReservationState::Held))
+        .await
+        .unwrap();
+    assert!(held.is_empty(), "no dangling holds: {held:?}");
+}
+
 #[tokio::test]
 async fn rf15_crash_between_submission_and_receipt_needs_reconciliation() {
     let h = Harness::start(Setup::new(

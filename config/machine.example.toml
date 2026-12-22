@@ -149,6 +149,12 @@ allow_cybersecurity = true           # still requires an approved scope per run
 # enabled = true
 # max_failovers_per_task = 2
 # max_failovers_per_run = 8
+#
+# A workspace manifest may carry its own [projects.demo.resilience] section,
+# but a PARTIAL section does not inherit this machine section. Omitted fields
+# take serde defaults, including enabled = false. A manifest section must
+# restate `enabled` and every non-default value set here, or resilience is
+# off for the project. The manifest can only tighten limits, never loosen.
 
 [projects.private-demo]
 repository = "/home/USER/src/private-demo"

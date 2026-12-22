@@ -724,13 +724,11 @@ pending like any result; a later approving review may pass a waived review
 criterion. `criteria recheck` executes nothing (no daemon check runner; plan
 check commands are untrusted; live gate unverified): it completes a task
 only when every criterion is met and the task is pending review with an
-approving review of its submitted commit, or was parked by the turn-end
-completion check (its latest move into `Waiting(Clarification)` carries
-that check's reason). A task parked for another reason (a failure, a
-recovery needing review) is never completed by a recheck. `task resume`
-queues a task waiting for clarification for another turn (409 while a
-recovery is open: use `recovery resume`), and on a task pending review
-rechecks it and dispatches a reviewer if none ran. Fix round 1: `task resume` is
+approving review of its submitted commit, or is parked by the turn-end
+completion check. A task parked for another reason (a failure, a recovery
+needing review) is never completed by a recheck. `task resume` is refused
+with 409 while a recovery is open (use `recovery resume`), and on a task
+pending review rechecks it and dispatches a reviewer if none ran. It is
 never a requeue. A writer's parked task is handed over through the fenced
 transaction (`Driver::hand_over`: the parked worker is drained and verified
 gone, its workspace captured with its note, the generation bumped), so one

@@ -35,4 +35,16 @@ Use `rookery run --project demo --team feature --dry-run` to inspect policy and 
 
 Use `rookery status RUN_ID`, `rookery logs RUN_ID` and `rookery usage RUN_ID` to inspect a run. Use `rookery pause RUN_ID`, `rookery resume RUN_ID` or `rookery stop RUN_ID` to control it. Inspect retained patches before cleanup. For a portable copy use `rookery export --output workspace.tar.gz` and check it with `rookery import workspace.tar.gz --dry-run` before importing and rebinding local profiles.
 
+## Resilience and account pools (opt-in)
+
+Resilience is off by default (`resilience.enabled = false`): a quota or provider failure pauses the task and nothing falls back. Turn it on per project in the trusted machine config. When a route fails, a task is checkpointed and recovered in this order: the same pool's next account, the closest qualified route, then a visible block. Content refusals are never retried or failed over. Local-only projects never leave their local routes, and a strict pin never switches.
+
+Account pools are absent unless you define `[account_pools.NAME]` in the machine config, and you must set `terms_acknowledged` after checking that pooling complies with the provider's terms. An account `usage_cap` is an operator limit: no new turn starts on an account past its cap. A workspace manifest can only tighten limits, never loosen them or raise a cap.
+
+**Partial `[resilience]` sections in a manifest.** A manifest `[projects.NAME.resilience]` section that is present takes serde defaults for every field it omits, including `enabled = false`. It does not inherit the machine's values. A manifest section must restate `enabled` and any non-default machine values, or resilience is switched off for that project.
+
+**Tier 1 is dormant.** In-session account switching through the loopback account proxy (tier 1) applies only to harnesses marked proxy-compatible. Every harness is currently `ProxyCompat::Unverified`, so tier 1 does nothing. Route switching (tiers 2 and 3) is the active path: a task moves at its checkpoint to another pooled account's route with a new session. See [the account proxy contract](docs/contracts/account-proxy.md) for the Step 0 findings and the live verification checklist, and [the resilience contract](docs/contracts/resilience.md).
+
+Inspect and steer with `rookery routes health`, `rookery recovery ...`, `rookery pools show`, `rookery usage RUN_ID --by ...` and `rookery task resume`. Live gates (a real provider quota, two accounts of one provider, the proxy against a real API) are unverified: see [verification results](docs/verification-report.md).
+
 See [installation and rollback](docs/installation.md), [operator API](docs/contracts/operator-api.md) and [verification results and limitations](docs/verification-report.md).
