@@ -187,13 +187,21 @@ non-finite is treated as unknown.
   of a handover. Delivery holds while a handover of the worker is pending,
   or while its route's cap blocks a new turn, whatever the worker's store
   state. No turn is ever submitted to a session on a capped route.
-  - Between turns (worker `Idle`, session idle) the first hold with messages
-    pending decides. With resilience on or a pooled profile a lead is
-    replaced and a writer's task is recovered, in the background: the
-    sender's call and dispatch never wait for it. Otherwise (resilience off,
-    or a reviewer) the messages stay pending and one `warn` names the cap:
-    "worker W on capped route R: N message(s) held, no new turn starts there
-    (reason)".
+  - Between turns (worker `Idle`, or `Paused` by a run pause, with an idle
+    session) the first hold with messages pending decides. With resilience
+    on or a pooled profile, and the run not paused, a lead is replaced and a
+    writer's task is recovered, in the background: the sender's call and
+    dispatch never wait for it. Otherwise (resilience off, a reviewer, or
+    the run still paused) the messages stay pending and one `warn` names the
+    cap and the exits: "worker W on capped route R: N message(s) held, no
+    new turn starts there (reason). Exits: lift the cap, then message the
+    worker (`rookery message RUN W <text>`)", plus ", or run `rookery
+    recovery replace-lead RUN --generation G`" for a lead.
+  - The gate fails closed: when the worker's record cannot be read or it
+    has no route, delivery holds with a `warn`.
+  - At a turn end where the route was not capped yet, a cap that lands
+    before the delivery finds the worker still `Busy`; once the turn is
+    released the gate runs again, so it is decided as above.
   - At a turn end on a capped route, a writer with undelivered messages (and
     a handover allowed) releases the finished turn (holds settled, worker
     `Idle`), keeps its task `Running` and is handed over. Any other worker
@@ -219,8 +227,14 @@ non-finite is treated as unknown.
     writer's finished turn then completes its task as it would have without
     the attempt. Later messages are held silently: no retry and no new
     warning while the cap stands. Once the cap no longer blocks, the next
-    delivery attempt lifts the hold and delivers; lifting the cap does not
-    wake the worker by itself.
+    delivery attempt lifts the hold and delivers. Held workers are woken
+    (the gate decides again) whenever a turn reports account usage; there
+    is no config-reload hook, so a cap lifted in the config takes effect at
+    the next message or usage report. `resume_run` drops the holds of its
+    workers and wakes them, so a hold taken while the run was paused is
+    decided again.
+  - A handover that ends without settling its pending state (a panic) turns
+    it into a hold with a `warn`, never a silent hold.
 - `routing::binding_digest` excludes `usage_cap`: changing a cap does not
   invalidate probes.
 

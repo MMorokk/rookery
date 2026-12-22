@@ -8386,6 +8386,133 @@ mod lead_and_reviewer {
                 "no turn on the capped account"
             );
         }
+
+        // ---- round 5 -----------------------------------------------------------
+
+        /// The lead idle on a; the run is paused, a is capped, the run is
+        /// resumed (the lead stays store-`Paused`), then a decision arrives.
+        async fn paused_capped_lead(setup: Setup) -> (Harness, RunId, Worker, usize) {
+            let h = Harness::start(setup).await;
+            let (run, _plan) = start_planning(&h, PlanReviewMode::Off).await;
+            let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+            assert_eq!(lead.route, Some(route_id("a")));
+            wait_idle(&h, lead.id).await;
+            settle().await;
+            let before = received(&h, "a").lines().count();
+            h.state.scheduler.pause_run(run).await.unwrap();
+            set_cap(&h, "a").await;
+            h.state.scheduler.resume_run(run).await.unwrap();
+            settle().await;
+            post(
+                &h,
+                run,
+                WorkerId::new(),
+                lead.id,
+                "q1",
+                MessageKind::Question,
+                "PAUSED-QUESTION: which rounding mode?",
+            )
+            .await;
+            (h, run, lead, before)
+        }
+
+        /// N4: pause, cap, resume: the lead left `Paused` is handed over.
+        #[tokio::test]
+        async fn a_lead_left_paused_on_a_capped_route_is_handed_over() {
+            let (h, run, lead, before) = paused_capped_lead(lead_setup(vec![
+                claude("a", "acct-a", 1, "ok"),
+                codex("b", 5, "ok"),
+            ]))
+            .await;
+            let new = wait_live(&h, run, RoleKind::Coordinator, &[lead.id]).await;
+            assert_eq!(new.route, Some(route_id("b")));
+            wait_for(Duration::from_secs(20), || async {
+                received(&h, "b").contains("PAUSED-QUESTION")
+            })
+            .await;
+            assert_eq!(received(&h, "a").lines().count(), before);
+        }
+
+        /// N4 with resilience off: held with exactly one warning.
+        #[tokio::test]
+        async fn a_lead_left_paused_on_a_capped_route_holds_with_one_warning() {
+            let (h, run, lead, before) = paused_capped_lead(without_resilience(vec![
+                claude("a", "acct-a", 1, "ok"),
+                codex("b", 5, "ok"),
+            ]))
+            .await;
+            wait_for(Duration::from_secs(20), || async {
+                held_warnings(&h, run).await > 0
+            })
+            .await;
+            post(
+                &h,
+                run,
+                WorkerId::new(),
+                lead.id,
+                "q2",
+                MessageKind::Question,
+                "SECOND-QUESTION",
+            )
+            .await;
+            settle().await;
+            assert_eq!(
+                held_warnings(&h, run).await,
+                1,
+                "{:#?}",
+                h.messages(run).await
+            );
+            let warning = h
+                .messages(run)
+                .await
+                .into_iter()
+                .find(|m| m.contains("message(s) held"))
+                .unwrap();
+            assert!(
+                warning.contains("rookery recovery replace-lead"),
+                "{warning}"
+            );
+            assert_eq!(received(&h, "a").lines().count(), before);
+            assert_eq!(coordinators(&h.state, run).await.len(), 1);
+        }
+
+        /// N5: a cap landing between the turn end's own check and its
+        /// delivery is still decided by the gate once the turn is released.
+        #[tokio::test]
+        async fn a_cap_landing_during_the_turn_end_still_hands_the_lead_over() {
+            let h = Harness::start(lead_setup(wait_release_lead())).await;
+            let (run, _plan) = start_planning(&h, PlanReviewMode::Off).await;
+            let lead = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+            wait_for(Duration::from_secs(20), || async {
+                !received(&h, "a").is_empty()
+            })
+            .await;
+            post(
+                &h,
+                run,
+                WorkerId::new(),
+                lead.id,
+                "q1",
+                MessageKind::Question,
+                "RACE-QUESTION",
+            )
+            .await;
+            let before = received(&h, "a").lines().count();
+            let (entered, go) = h.state.scheduler.arm_pause("turn-end-delivery").await;
+            release_turns(&h, "a");
+            tokio::time::timeout(Duration::from_secs(20), entered.notified())
+                .await
+                .expect("the turn end reaches its delivery");
+            set_cap(&h, "a").await;
+            go.notify_one();
+            let new = wait_live(&h, run, RoleKind::Coordinator, &[lead.id]).await;
+            assert_eq!(new.route, Some(route_id("b")));
+            wait_for(Duration::from_secs(20), || async {
+                received(&h, "b").contains("RACE-QUESTION")
+            })
+            .await;
+            assert_eq!(received(&h, "a").lines().count(), before);
+        }
     }
 }
 
