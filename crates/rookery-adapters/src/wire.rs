@@ -325,10 +325,20 @@ pub(crate) fn decode(
         {
             let call_id = string(&p["item"]["id"])?;
             if kind == "item/started" {
+                let item = &p["item"];
+                // The item's arguments, never its id, status or output.
+                let args = json!({
+                    "command": item["command"],
+                    "cwd": item["cwd"],
+                    "changes": item["changes"],
+                    "server": item["server"],
+                    "tool": item["tool"],
+                    "arguments": item["arguments"],
+                });
                 E::ToolCall {
                     call_id,
-                    name: string(&p["item"]["type"])?,
-                    summary: String::new(),
+                    name: string(&item["type"])?,
+                    summary: args_digest(&args),
                 }
             } else {
                 E::ToolResult {
@@ -370,7 +380,7 @@ pub(crate) fn decode(
             events.push(E::ToolCall {
                 call_id: call_id.clone(),
                 name: string(&part["tool"])?,
-                summary: String::new(),
+                summary: args_digest(&part["state"]["input"]),
             });
             E::ToolResult {
                 call_id,
@@ -406,7 +416,7 @@ pub(crate) fn decode(
                         events.push(E::ToolCall {
                             call_id: string(&block["id"])?,
                             name: string(&block["name"])?,
-                            summary: String::new(),
+                            summary: args_digest(&block["input"]),
                         })
                     }
                     Some("tool_result") => events.push(E::ToolResult {
@@ -427,6 +437,26 @@ pub(crate) fn decode(
     };
     events.push(e);
     Ok(events)
+}
+
+/// A tool call's arguments as `args sha256:<hex>`: SHA-256 over the
+/// redacted canonical JSON (sorted keys, null and empty members omitted),
+/// for the daemon's repeated-call breaker (spec 8.1). The arguments
+/// themselves are never relayed. Empty when the stream exposes no
+/// arguments: such a call cannot be proven identical to another. Live gate
+/// unverified for every harness's field layout.
+fn args_digest(args: &Value) -> String {
+    let Ok(canonical) = rookery_core::digest::canonical_json(args) else {
+        return String::new();
+    };
+    if matches!(canonical.as_str(), "null" | "{}" | "[]" | "\"\"") {
+        return String::new();
+    }
+    let clean = redact(&canonical);
+    format!(
+        "args {}",
+        rookery_core::digest::ContentDigest::of_bytes(clean.as_bytes())
+    )
 }
 
 #[cfg(test)]
@@ -451,7 +481,12 @@ mod tests {
             }]
         );
         let tools=decode(&json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"read","input":{"path":"private"}}]}})).unwrap();
-        assert!(matches!(&tools[0],E::ToolCall{summary,..} if summary.is_empty()));
+        // Only a digest of the arguments is relayed, never the arguments.
+        let E::ToolCall { summary, .. } = &tools[0] else {
+            panic!("{tools:?}")
+        };
+        assert!(summary.starts_with("args sha256:"), "{summary}");
+        assert!(!summary.contains("private"));
         assert_eq!(
             decode(
                 &json!({"type":"assistant","message":{"content":[{"type":"tool_use","input":42}]}})
@@ -469,6 +504,67 @@ mod tests {
             .0,
             F::ContentRefusal
         )
+    }
+
+    #[test]
+    fn tool_call_digests_are_canonical_redacted_and_argument_bound() {
+        // Live gate unverified: Claude Code's stream-json `tool_use.input`,
+        // Codex `item/started` items and OpenCode `tool_use` parts.
+        let claude = |input: Value| {
+            match &decode(
+                H::ClaudeCode,
+                PermissionMode::WorkspaceWrite,
+                &json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"x","name":"Bash","input":input}]}}),
+                Timestamp::now_utc(),
+                &mut None,
+            )
+            .unwrap()[0]
+            {
+                E::ToolCall { summary, .. } => summary.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let a = claude(json!({"command": "pytest -q", "timeout": 60}));
+        // Key order does not matter; argument values do.
+        assert_eq!(a, claude(json!({"timeout": 60, "command": "pytest -q"})));
+        assert_ne!(
+            a,
+            claude(json!({"command": "pytest -q tests/a.py", "timeout": 60}))
+        );
+        // A secret in the arguments never reaches the digest input: two
+        // calls differing only in a redacted secret digest alike.
+        let k1 = claude(
+            json!({"command": "curl -H 'Authorization: Bearer sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA'"}),
+        );
+        let k2 = claude(
+            json!({"command": "curl -H 'Authorization: Bearer sk-ant-api03-BBBBBBBBBBBBBBBBBBBBBBBB'"}),
+        );
+        assert_eq!(k1, k2);
+        assert!(!k1.contains("sk-ant"));
+        let codex = |item: Value| match &decode(
+            H::Codex,
+            PermissionMode::WorkspaceWrite,
+            &json!({"method":"item/started","params":{"item":item}}),
+            Timestamp::now_utc(),
+            &mut None,
+        )
+        .unwrap()[0]
+        {
+            E::ToolCall { summary, .. } => summary.clone(),
+            other => panic!("{other:?}"),
+        };
+        let c1 = codex(
+            json!({"id":"i1","type":"commandExecution","command":"cargo test","status":"inProgress"}),
+        );
+        let c2 = codex(
+            json!({"id":"i2","type":"commandExecution","command":"cargo test","status":"inProgress"}),
+        );
+        assert!(c1.starts_with("args sha256:"));
+        assert_eq!(c1, c2, "the item id is not an argument");
+        assert_ne!(
+            c1,
+            codex(json!({"id":"i3","type":"commandExecution","command":"cargo build"}))
+        );
     }
 
     #[test]

@@ -506,10 +506,12 @@ impl WorkerBroker {
             .await?;
         // A new source revision: results established at another revision
         // no longer apply (spec 8.2).
-        if !criteria::invalidate(&mut updated.criteria, req.commit.as_str()).is_empty() {
-            self.state
+        let mut ledger = updated.criteria.clone();
+        if !criteria::invalidate(&mut ledger, req.commit.as_str()).is_empty() {
+            updated = self
+                .state
                 .store
-                .update_task(&updated, TaskState::PendingReview)
+                .update_criteria(task_id, &updated.criteria, &ledger, now)
                 .await?;
         }
         self.state
@@ -531,6 +533,16 @@ impl WorkerBroker {
                 },
             )
             .await?;
+        // A task with acceptance criteria or of high risk is never complete
+        // without the daemon's independent review: dispatched here (R36),
+        // deferred by the efficiency ceiling, never dropped.
+        if crate::scheduler::Scheduler::review_required(&updated) {
+            let sched = self.state.scheduler.clone();
+            let commit = req.commit.clone();
+            tokio::spawn(async move {
+                sched.request_review(task_id, commit).await;
+            });
+        }
         Ok(TaskUpdateResponse {
             task_id: updated.id,
             state: updated.state,
@@ -640,38 +652,45 @@ impl WorkerBroker {
             ReviewVerdict::Revise => TaskState::Running,
             ReviewVerdict::Reject => TaskState::Failed,
         };
-        // The criteria ledger (spec 8.2): an independent approval of this
-        // exact commit verifies the criteria still pending, with the review
-        // as evidence. A result a daemon check established at this commit
-        // (failed, blocked, unverified) stands, and the task goes back for
-        // revision instead of completing.
+        // The criteria ledger (spec 8.2, R36): an independent approval of
+        // this exact commit passes the review criteria only. A check
+        // criterion passes only from a check the daemon runs itself; none
+        // exists in this release, so one still pending is recorded as
+        // unverified and the task waits, pending review, for the operator
+        // (Task 12). A result a daemon check established at this commit
+        // (failed, blocked) stands, and the task goes back for revision.
+        let mut unverified_checks = false;
         if req.verdict == ReviewVerdict::Approve && !task.criteria.is_empty() {
-            let mut ledger = task.clone();
+            let mut ledger = task.criteria.clone();
             let evidence = format!(
                 "independent review by worker {} approved commit {}",
                 caller.worker_id, req.commit
             );
-            for c in ledger.criteria.iter_mut() {
-                if c.status == CriterionStatus::Pending {
-                    c.status = CriterionStatus::Passed;
-                    c.evidence.push(evidence.clone());
-                    c.revision = Some(req.commit.to_string());
+            criteria::approve_by_review(&mut ledger, &evidence, req.commit.as_str(), true);
+            if !criteria::all_passed(&ledger) {
+                let established_failure = ledger.iter().any(|c| {
+                    matches!(c.status, CriterionStatus::Failed | CriterionStatus::Blocked)
+                });
+                if established_failure {
+                    target = TaskState::Running;
+                } else {
+                    target = TaskState::PendingReview;
+                    unverified_checks = true;
                 }
             }
-            if !criteria::all_passed(&ledger.criteria) {
-                target = TaskState::Running;
-            }
-            ledger.updated_at = now;
             self.state
                 .store
-                .update_task(&ledger, TaskState::PendingReview)
+                .update_criteria(task_id, &task.criteria, &ledger, now)
                 .await?;
         }
-        let updated = self
-            .state
-            .store
-            .transition_task(task_id, TaskState::PendingReview, target, now)
-            .await?;
+        let updated = if target == TaskState::PendingReview {
+            self.state.store.get_task(task_id).await?
+        } else {
+            self.state
+                .store
+                .transition_task(task_id, TaskState::PendingReview, target, now)
+                .await?
+        };
         // The review is complete: the gate is closed (a tombstone, never
         // removed), so no former reviewer can review a later commit it was
         // never dispatched for. The next commit opens a new epoch.
@@ -700,6 +719,19 @@ impl WorkerBroker {
         // Completing a task may unblock downstream DAG tasks!
         if target == TaskState::Complete {
             self.state.scheduler.notify_run(caller.run_id);
+        }
+        if unverified_checks {
+            self.state
+                .scheduler
+                .notify_lead_blocker(
+                    caller.run_id,
+                    &format!("unverified:{task_id}:{}", req.commit),
+                    format!(
+                        "Daemon blocker: task {task_id} cannot complete at commit {}: a check criterion needs a daemon-run check and none is available; it is recorded as unverified and the operator decides.",
+                        req.commit
+                    ),
+                )
+                .await;
         }
 
         Ok(TaskUpdateResponse {
@@ -913,6 +945,18 @@ impl WorkerBroker {
 
         reg.debates.insert(plan_id, debate);
         drop(reg);
+        // A plan revision during execution: criteria results established
+        // under the earlier revision no longer apply (spec 8.2).
+        if run.state == rookery_core::domain::run::RunState::Running {
+            self.state
+                .scheduler
+                .invalidate_criteria(
+                    run.id,
+                    None,
+                    &format!("plan revision {} submitted", revision.revision),
+                )
+                .await;
+        }
         self.state
             .events
             .emit(

@@ -354,6 +354,14 @@ impl Driver {
             if let Some(stale) = stale.filter(|r| r.task != task.id) {
                 self.close_record(&stale).await;
             }
+            // A new route and workspace is a new environment: criteria
+            // results established in the old one no longer apply (spec 8.2).
+            s.invalidate_criteria(
+                rec.run,
+                Some(task.id),
+                "environment changed: the task is recovered onto a new route and workspace",
+            )
+            .await;
             let rec = s
                 .store
                 .get_recovery(task.id)
@@ -2735,6 +2743,19 @@ impl Driver {
                     reason: RecoveryWait::Review,
                 })
             }
+            PlannerDispatch::Deferred(reason) => {
+                self.emit_run(
+                    run_id,
+                    &format!(
+                        "replacement plan reviewer for revision {revision} waits for capacity: {reason}"
+                    ),
+                )
+                .await;
+                Ok(RecoveryOutcome::Waiting {
+                    wake_at: None,
+                    reason: RecoveryWait::Capacity,
+                })
+            }
             PlannerDispatch::Skipped => Ok(RecoveryOutcome::Superseded),
         }
     }
@@ -2854,11 +2875,34 @@ impl Driver {
                 })
             }
             PlannerDispatch::Skipped => Ok(RecoveryOutcome::Superseded),
+            // The efficiency ceiling, not a missing reviewer: a capacity wait
+            // the daemon resumes once a turn frees (the review is deferred).
+            PlannerDispatch::Deferred(reason) => {
+                self.emit_run(
+                    task.run_id,
+                    &format!(
+                        "replacement reviewer for task {task_id} at commit {commit} waits for capacity: {reason}"
+                    ),
+                )
+                .await;
+                Ok(RecoveryOutcome::Waiting {
+                    wake_at: None,
+                    reason: RecoveryWait::Capacity,
+                })
+            }
             PlannerDispatch::Blocked(reason) => {
                 self.emit_run(
                     task.run_id,
                     &format!(
                         "no independent qualified reviewer for task {task_id} at commit {commit}: the merge gate stays closed ({reason}); unrelated tasks continue"
+                    ),
+                )
+                .await;
+                s.notify_lead_blocker(
+                    task.run_id,
+                    &format!("review:{task_id}:{commit}:{epoch}"),
+                    format!(
+                        "Daemon blocker: no independent qualified reviewer could be dispatched for task {task_id} at commit {commit}; the merge gate stays closed."
                     ),
                 )
                 .await;

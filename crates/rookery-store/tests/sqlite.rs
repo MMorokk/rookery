@@ -281,14 +281,30 @@ async fn bundle_rolls_back_and_task_cas_is_audited() {
         Err(StoreError::Conflict(_))
     ));
     assert_eq!(db.read_events(0, Some(run), 10).await.unwrap().len(), 1);
-    // The criteria ledger (spec 8.2) is persisted by `update_task`.
+    // The criteria ledger (spec 8.2) is never changed by `update_task`: a
+    // snapshot whose ledger differs from the stored one is a conflict.
     let mut ledger = db.get_task(task.id).await.unwrap();
     ledger.criteria = rookery_core::domain::criteria::ledger_from_acceptance(&["a".into()]);
-    db.update_task(&ledger, TaskState::Assigned).await.unwrap();
+    assert!(matches!(
+        db.update_task(&ledger, TaskState::Assigned).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(db.get_task(task.id).await.unwrap().criteria.is_empty());
+    // `update_criteria` is the compare-and-set that changes it.
+    db.update_criteria(task.id, &[], &ledger.criteria, at(2))
+        .await
+        .unwrap();
     assert_eq!(
         db.get_task(task.id).await.unwrap().criteria,
         ledger.criteria
     );
+    assert!(matches!(
+        db.update_criteria(task.id, &[], &[], at(3)).await,
+        Err(StoreError::Conflict(_))
+    ));
+    // A snapshot carrying the stored ledger still updates.
+    let current = db.get_task(task.id).await.unwrap();
+    db.update_task(&current, TaskState::Assigned).await.unwrap();
 }
 
 #[test]

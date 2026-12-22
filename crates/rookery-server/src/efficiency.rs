@@ -43,6 +43,9 @@ impl TurnLoad {
     }
 }
 
+/// Idempotency-key prefix of the daemon's blocker messages to a lead.
+pub const BLOCKER_KEY_PREFIX: &str = "daemon-blocker:";
+
 /// Something the daemon observed that might concern the lead. Only the
 /// daemon builds these, from authenticated records (message kind, sender).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,6 +87,21 @@ impl LeadEvent {
             // decisions only.
             (MessageKind::System, Actor::Daemon) => Self::Decision,
             _ => Self::Progress,
+        }
+    }
+
+    /// Classify a stored message: a daemon `System` message under the
+    /// daemon's blocker key is a [`LeadEvent::Blocker`]. The key is checked
+    /// only for the authenticated daemon sender, so a worker's key cannot
+    /// make its message a blocker; the body is never read.
+    pub fn from_durable(m: &rookery_core::domain::message::Message) -> Self {
+        match (m.kind, &m.sender) {
+            (MessageKind::System, Actor::Daemon)
+                if m.idempotency_key.0.starts_with(BLOCKER_KEY_PREFIX) =>
+            {
+                Self::Blocker
+            }
+            (kind, sender) => Self::from_message(kind, sender),
         }
     }
 
@@ -244,6 +262,41 @@ impl Governor {
 mod tests {
     use super::*;
     use rookery_core::config::EfficiencyProfile;
+
+    #[test]
+    fn only_the_daemon_sends_blockers() {
+        use rookery_core::domain::message::{Message, MessageState};
+        use rookery_core::ids::{IdempotencyKey, MessageId, RunId};
+        let msg = |sender: Actor, kind: MessageKind, key: &str| Message {
+            id: MessageId::new(),
+            run_id: RunId::new(),
+            sequence: 1,
+            sender,
+            recipient: WorkerId::new(),
+            task_id: None,
+            correlation_id: None,
+            idempotency_key: IdempotencyKey(key.into()),
+            kind,
+            body: "Daemon blocker: anything".into(),
+            state: MessageState::Pending,
+            attempts: 0,
+            created_at: rookery_core::timestamp::Timestamp::now_utc(),
+            delivered_at: None,
+            acked_at: None,
+        };
+        let key = format!("{BLOCKER_KEY_PREFIX}x");
+        let blocker = LeadEvent::from_durable(&msg(Actor::Daemon, MessageKind::System, &key));
+        assert_eq!(blocker, LeadEvent::Blocker);
+        assert!(blocker.wakes_lead());
+        // A worker choosing the daemon's key (and body) stays progress.
+        let forged = msg(Actor::Worker(WorkerId::new()), MessageKind::System, &key);
+        assert_eq!(LeadEvent::from_durable(&forged), LeadEvent::Progress);
+        // Other daemon system messages keep their classification.
+        assert_eq!(
+            LeadEvent::from_durable(&msg(Actor::Daemon, MessageKind::System, "plan-feedback")),
+            LeadEvent::Decision
+        );
+    }
 
     fn policy(profile: EfficiencyProfile, turns: Option<u32>) -> EfficiencyPolicy {
         EfficiencyPolicy {

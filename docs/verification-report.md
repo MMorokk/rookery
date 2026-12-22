@@ -80,8 +80,15 @@ The release workflow and a production release build have not been exercised on G
 Recorded with every optimization off, before any was enabled, by the
 deterministic harness over `tests/fixtures/quality/` (record again with
 `ROOKERY_RECORD_BASELINE=1 cargo test --locked -p rookery-server --test efficiency_e2e quality_baseline_record`).
-Counts are scripted decision counts for CI, not metered provider usage:
-savings against real providers are a live gate, unverified.
+
+**Simulated, single trial.** Every count below is a scripted decision
+count from one deterministic simulation, not metered provider usage. The
+simulation plays the daemon's governor, ledger and check verdicts but no
+model: it cannot show that a real model needs fewer turns. A blocked
+repeated call counts as run (the harness reports a call after it ran).
+The release gate therefore answers `provisional`: efficiency stays opt-in
+until metered, repeated live trials show the saving (ADR 0017; live gate
+unverified).
 
 ### Baseline (all optimizations off)
 
@@ -101,7 +108,7 @@ Passed 7 of 7; model calls 45; tool calls 8; provider round trips per accepted g
 
 | Fixture | Family | Severity | Pass | Completed | Model calls | Tool calls | Peak turns | Blockers |
 | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
-| hidden-cross-file | small-fix | Critical | yes | yes | 7 | 3 | 1 | 1 |
+| hidden-cross-file | small-fix | Critical | yes | yes | 7 | 4 | 1 | 1 |
 | late-correction | requirements | Critical | yes | yes | 5 | 0 | 1 | 0 |
 | long-log-mid-failure | verification | Critical | yes | no | 1 | 0 | 1 | 0 |
 | seeded-review-defect | review | Critical | yes | yes | 6 | 0 | 1 | 0 |
@@ -109,7 +116,7 @@ Passed 7 of 7; model calls 45; tool calls 8; provider round trips per accepted g
 | retest-and-flaky | verification | Normal | yes | yes | 1 | 3 | 1 | 0 |
 | idle-parallel-run | monitoring | Normal | yes | yes | 8 | 0 | 4 | 0 |
 
-Passed 7 of 7; model calls 36; tool calls 6; provider round trips per accepted goal 7.00.
+Passed 7 of 7; model calls 36; tool calls 7; provider round trips per accepted goal 7.17.
 
-Release gate against the baseline: `{"decision":"enable","baseline":8.833333333333334,"candidate":7.0}`.
+Release gate against the baseline: `{"decision":"provisional","reasons":["baseline rests on a single trial; repeated trials are required","baseline has no provider telemetry (simulated decision counts)","candidate rests on a single trial; repeated trials are required","candidate has no provider telemetry (simulated decision counts)"]}`.
 <!-- quality-baseline:end -->

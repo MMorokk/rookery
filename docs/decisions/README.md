@@ -18,3 +18,4 @@ rewriting history.
 | [0014](0014-sqlite-store.md) | SQLite locking, transactions, record encoding and backup |
 | [0015](0015-daemon-dispatch-and-events.md) | Daemon startup, worker process identity, calibration and durable SSE ordering |
 | [0016](0016-resilience-and-account-pooling.md) | Quota failover within pools, typed incidents, recovery records outside `TaskState` |
+| [0017](0017-efficiency-stays-opt-in.md) | Efficiency profiles stay opt-in; the release gate needs repeated metered trials |

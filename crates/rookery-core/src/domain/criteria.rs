@@ -28,6 +28,20 @@ pub enum CriterionStatus {
     Unverified,
 }
 
+/// How a criterion can be verified (fix round 1, ruling R36).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriterionKind {
+    /// Judged by an independent reviewer of the exact candidate: an
+    /// approving review passes it.
+    Review,
+    /// Established only by a check the daemon runs itself on the final
+    /// candidate; a review never passes it. The default: a criterion of
+    /// unknown kind is never passed by an approval.
+    #[default]
+    Check,
+}
+
 /// One acceptance criterion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Criterion {
@@ -35,6 +49,10 @@ pub struct Criterion {
     pub id: CriterionId,
     /// Authoritative wording (the latest operator correction wins).
     pub text: String,
+    /// How it is verified. Absent in a stored record: `Check`, the kind a
+    /// review cannot pass.
+    #[serde(default)]
+    pub kind: CriterionKind,
     /// Status.
     #[serde(default)]
     pub status: CriterionStatus,
@@ -48,14 +66,23 @@ pub struct Criterion {
 }
 
 impl Criterion {
-    /// A pending criterion.
+    /// A pending criterion an independent review verifies.
     pub fn pending(id: CriterionId, text: impl Into<String>) -> Self {
         Self {
             id,
             text: text.into(),
+            kind: CriterionKind::Review,
             status: CriterionStatus::Pending,
             evidence: Vec::new(),
             revision: None,
+        }
+    }
+
+    /// A pending criterion only a daemon-run check establishes.
+    pub fn check(id: CriterionId, text: impl Into<String>) -> Self {
+        Self {
+            kind: CriterionKind::Check,
+            ..Self::pending(id, text)
         }
     }
 }
@@ -64,13 +91,77 @@ fn nth_id(n: usize) -> CriterionId {
     CriterionId::new(format!("ac-{n}")).expect("ac-N is a valid name")
 }
 
-/// A ledger with stable IDs `ac-1..` for a task's acceptance checks.
+/// A ledger with stable IDs `ac-1..` for a task's acceptance checks
+/// (review criteria).
 pub fn ledger_from_acceptance(acceptance: &[String]) -> Vec<Criterion> {
     acceptance
         .iter()
         .enumerate()
         .map(|(i, text)| Criterion::pending(nth_id(i + 1), text.clone()))
         .collect()
+}
+
+/// A plan task's ledger: its acceptance checks as review criteria
+/// `ac-1..`, and the plan's verification commands as check criteria
+/// `check-1..`, which only a daemon-run check can pass.
+pub fn ledger_from_plan(acceptance: &[String], verification: &[String]) -> Vec<Criterion> {
+    let mut ledger = ledger_from_acceptance(acceptance);
+    ledger.extend(verification.iter().enumerate().map(|(i, text)| {
+        Criterion::check(
+            CriterionId::new(format!("check-{}", i + 1)).expect("check-N is a valid name"),
+            text.clone(),
+        )
+    }));
+    ledger
+}
+
+/// An approving independent review of the candidate at `revision`: every
+/// review criterion not yet passed passes with `evidence`. A check
+/// criterion is never passed by a review: one still pending is marked
+/// `Unverified` when `no_check_runner` (no daemon-run check exists to
+/// establish it). Returns whether anything changed.
+pub fn approve_by_review(
+    criteria: &mut [Criterion],
+    evidence: &str,
+    revision: &str,
+    no_check_runner: bool,
+) -> bool {
+    let mut changed = false;
+    for c in criteria.iter_mut() {
+        match c.kind {
+            CriterionKind::Review if c.status != CriterionStatus::Passed => {
+                c.status = CriterionStatus::Passed;
+                c.evidence.push(evidence.to_owned());
+                c.revision = Some(revision.to_owned());
+                changed = true;
+            }
+            CriterionKind::Check if no_check_runner && c.status == CriterionStatus::Pending => {
+                c.status = CriterionStatus::Unverified;
+                c.evidence.push(
+                    "no daemon-run check can establish this criterion (live gate unverified); a review cannot pass it"
+                        .to_owned(),
+                );
+                c.revision = Some(revision.to_owned());
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// A change of plan or environment: every established result returns to
+/// `Pending` (its evidence no longer applies). Returns the reset IDs.
+pub fn invalidate_all(criteria: &mut [Criterion]) -> Vec<CriterionId> {
+    let mut reset = Vec::new();
+    for c in criteria.iter_mut() {
+        if c.status != CriterionStatus::Pending {
+            c.status = CriterionStatus::Pending;
+            c.revision = None;
+            reset.push(c.id.clone());
+        }
+    }
+    reset
 }
 
 /// Whether every criterion passed: a task completes only then. An empty
@@ -252,6 +343,32 @@ impl CheckEvidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_review_passes_review_criteria_only() {
+        let mut l = ledger_from_plan(&["handles negatives".into()], &["cargo test".into()]);
+        assert_eq!(l[0].kind, CriterionKind::Review);
+        assert_eq!(l[1].id.as_str(), "check-1");
+        assert_eq!(l[1].kind, CriterionKind::Check);
+        assert!(approve_by_review(&mut l, "review r1", "abc", false));
+        assert_eq!(l[0].status, CriterionStatus::Passed);
+        assert_eq!(
+            l[1].status,
+            CriterionStatus::Pending,
+            "never passed by a review"
+        );
+        assert!(!all_passed(&l));
+        assert!(approve_by_review(&mut l, "review r2", "abc", true));
+        assert_eq!(l[1].status, CriterionStatus::Unverified);
+        assert!(!all_passed(&l));
+        // A legacy record without a kind is a check: no review passes it.
+        let legacy: Criterion =
+            serde_json::from_str(r#"{"id":"ac-1","text":"t","status":"pending"}"#).unwrap();
+        assert_eq!(legacy.kind, CriterionKind::Check);
+        // Plan or environment change: everything established resets.
+        assert_eq!(invalidate_all(&mut l).len(), 2);
+        assert!(l.iter().all(|c| c.status == CriterionStatus::Pending));
+    }
 
     fn id(s: &str) -> CriterionId {
         CriterionId::new(s).unwrap()

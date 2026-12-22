@@ -608,13 +608,30 @@ impl TaskStore for SqliteStore {
             old.attempts = task.attempts;
             old.escalations = task.escalations;
             old.updated_at = task.updated_at;
-            // The daemon-owned criteria ledger (spec 8.2) moves with the task.
-            old.criteria = task.criteria.clone();
+            // The criteria ledger (spec 8.2) is part of the compare: it
+            // changes only through `update_criteria`.
             ensure(&old == task)?;
             if expected != task.state {
                 task_event(db, task, expected).await?;
             }
             put(db, "task", old.id, old.run_id, &old, true).await
+        })
+        .await
+    }
+    async fn update_criteria(
+        &self,
+        task: TaskId,
+        expected: &[rookery_core::domain::criteria::Criterion],
+        criteria: &[rookery_core::domain::criteria::Criterion],
+        at: Timestamp,
+    ) -> StoreResult<Task> {
+        self.write(async |db| {
+            let mut row: Task = get(db, "task", task).await?;
+            ensure(row.criteria.as_slice() == expected)?;
+            row.criteria = criteria.to_vec();
+            row.updated_at = at;
+            put(db, "task", row.id, row.run_id, &row, true).await?;
+            Ok(row)
         })
         .await
     }

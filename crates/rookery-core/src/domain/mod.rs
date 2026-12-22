@@ -25,7 +25,7 @@ pub use catalog::{
     ApiPrice, CandidateEvaluation, CostInfo, LocalComputeCost, MeasuredQuality, ModelSelector,
     QuotaStatus, RouteDecision, RouteEntry,
 };
-pub use criteria::{CheckEvidence, Criterion, CriterionStatus};
+pub use criteria::{CheckEvidence, Criterion, CriterionKind, CriterionStatus};
 pub use event::{Event, EventKind, NewEvent, OutputStream};
 pub use message::{
     KnowledgeEntry, Message, MessageKind, MessageState, NewMessage, MAX_KNOWLEDGE_VALUE_BYTES,

@@ -342,6 +342,12 @@ pub struct Report {
     pub optimizations: Optimizations,
     /// Per fixture.
     pub results: Vec<FixtureResult>,
+    /// Independent trials behind the counts (a deterministic simulation is
+    /// one trial however often it is replayed).
+    pub trials: u32,
+    /// Whether the counts come from metered provider telemetry (spec 8.2
+    /// "telemetry"); false for the scripted simulation.
+    pub metered: bool,
 }
 
 impl Report {
@@ -534,6 +540,10 @@ impl Sim {
                         self.last_call = Some(call.clone());
                     }
                     CallVerdict::Block { .. } => {
+                        // The harness reports a call once it has run: the
+                        // breaker cannot save it, only end the turn so the
+                        // repeats after it never run.
+                        self.tool_calls += 1;
                         self.blockers += 1;
                         self.blocked = Some(call.clone());
                     }
@@ -708,6 +718,8 @@ pub fn run_suite(fixtures: &[Fixture], opts: Optimizations) -> Report {
     Report {
         optimizations: opts,
         results: fixtures.iter().map(|f| run_fixture(f, opts)).collect(),
+        trials: 1,
+        metered: false,
     }
 }
 
@@ -758,6 +770,20 @@ pub fn compare(baseline: &Report, candidate: &Report) -> GateDecision {
             regressions: blocking,
         };
     }
+    // A saving needs repeated, metered evidence (spec 8.2): one trial or
+    // counts without provider telemetry keep the earlier behaviour.
+    for (name, r) in [("baseline", baseline), ("candidate", candidate)] {
+        if r.trials < 2 {
+            reasons.push(format!(
+                "{name} rests on a single trial; repeated trials are required"
+            ));
+        }
+        if !r.metered {
+            reasons.push(format!(
+                "{name} has no provider telemetry (simulated decision counts)"
+            ));
+        }
+    }
     // Completion rate at least the baseline in each family.
     let mut families: Vec<&str> = baseline.results.iter().map(|r| r.family.as_str()).collect();
     families.sort_unstable();
@@ -805,9 +831,15 @@ pub fn baseline_section(baseline: &Report, verified: &Report) -> String {
         "{BASELINE_START}\n## Quality baseline (spec 8.2)\n\n\
 Recorded with every optimization off, before any was enabled, by the\n\
 deterministic harness over `tests/fixtures/quality/` (record again with\n\
-`ROOKERY_RECORD_BASELINE=1 cargo test --locked -p rookery-server --test efficiency_e2e quality_baseline_record`).\n\
-Counts are scripted decision counts for CI, not metered provider usage:\n\
-savings against real providers are a live gate, unverified.\n\n\
+`ROOKERY_RECORD_BASELINE=1 cargo test --locked -p rookery-server --test efficiency_e2e quality_baseline_record`).\n\n\
+**Simulated, single trial.** Every count below is a scripted decision\n\
+count from one deterministic simulation, not metered provider usage. The\n\
+simulation plays the daemon's governor, ledger and check verdicts but no\n\
+model: it cannot show that a real model needs fewer turns. A blocked\n\
+repeated call counts as run (the harness reports a call after it ran).\n\
+The release gate therefore answers `provisional`: efficiency stays opt-in\n\
+until metered, repeated live trials show the saving (ADR 0017; live gate\n\
+unverified).\n\n\
 ### Baseline (all optimizations off)\n\n{}\n\
 ### Verified optimizations ({})\n\n{}\n\
 Release gate against the baseline: `{}`.\n{BASELINE_END}\n",

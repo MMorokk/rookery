@@ -532,21 +532,44 @@ the daemon behaves as before this release (the recorded quality baseline).
 **Criteria ledger** (`rookery_core::domain::criteria`). `Task.criteria:
 Vec<Criterion>` sits beside `acceptance`; it is `#[serde(default)]` and
 skipped when empty, so records without a ledger serialize as before.
-`Criterion { id: CriterionId, text, status, evidence, revision }`,
+`Criterion { id: CriterionId, text, kind, status, evidence, revision }`,
+`CriterionKind { Review, Check }` (serde default `Check`: a stored criterion of
+unknown kind is never passed by a review),
 `CriterionStatus { Pending, Passed, Failed, Blocked, Unverified }`.
 
-- Plan tasks get `ac-1..ac-n` from the plan's `acceptance_checks` (with an
-  efficiency policy). IDs never change; an operator correction
-  (`criteria::correct`) rewrites the wording and resets the status.
-- Only the daemon writes the ledger (`update_task` persists it). A summary,
-  a peer message or a worker's evidence text never changes a criterion.
-- `submit_result` of a new commit resets results established at another
-  revision to `Pending` (`criteria::invalidate`).
-- An independent `submit_review` approval of the exact commit marks the
-  pending criteria `Passed` with the review as evidence and the commit as
-  revision. A result a daemon check established at that commit stands; if any
-  criterion is then not `Passed` the task returns to `Running` instead of
-  completing.
+- Plan tasks (with an efficiency policy) get review criteria `ac-1..ac-n` from
+  the task's `acceptance_checks` and check criteria `check-1..check-m` from
+  the plan's `verification` commands (`criteria::ledger_from_plan`). IDs never
+  change; an operator correction (`criteria::correct`) rewrites the wording and
+  resets the status.
+- Only the daemon writes the ledger, through the compare-and-set
+  `TaskStore::update_criteria(task, expected, criteria, at)`. `update_task`
+  compares the ledger with the stored one and refuses (`Conflict`) a snapshot
+  whose ledger differs. A summary, a peer message or a worker's evidence text
+  never changes a criterion.
+- Invalidation (spec 8.2): `submit_result` of a new commit resets results
+  established at another revision (`criteria::invalidate`); a plan revision
+  submitted during execution resets every established result of the run's
+  unfinished tasks, and a recovery (new route and workspace: a new
+  environment) resets the recovered task's (`criteria::invalidate_all`,
+  `Scheduler::invalidate_criteria`).
+- `submit_result` dispatches the independent code review itself when the task
+  has criteria or is `High`/`Critical` risk (`Scheduler::request_review`); the
+  efficiency ceiling defers it (never drops it) and a missing qualified
+  reviewer is a lead blocker.
+- An independent `submit_review` approval of the exact commit passes the
+  `Review` criteria only (`criteria::approve_by_review`), with the review as
+  evidence and the commit as revision. A `Check` criterion passes only from a
+  check the daemon runs itself on the final candidate. No such runner exists
+  in this release (the project test commands are not run by the daemon), so a
+  pending `Check` criterion is recorded `Unverified` and reported: the task
+  stays `PendingReview` and the lead receives a blocker. A failure a daemon
+  check established at that commit stands and the task returns to `Running`.
+- **Operator exit (Task 12).** A task parked in `Waiting(Clarification)` by
+  the ledger, or left `PendingReview` with `Unverified` criteria, has no
+  automatic way out in this release. Task 12 adds the operator exit: waive a
+  criterion (recorded with the operator as evidence), re-check (a daemon-run
+  check on the final candidate) or resume the task.
 - A task whose turn ends while a criterion is not `Passed` does not complete:
   it moves to `Waiting(Clarification)` with a reason listing each unmet
   criterion's ID and wording. With an efficiency policy a `High`/`Critical`
@@ -564,29 +587,51 @@ skipped when empty, so records without a ledger serialize as before.
   a manifest choosing Quality (8) never exceeds the slot limit.
 - `may_start_turn(TurnLoad)` counts workers `Starting`/`Busy` by role (lead,
   workers, reviewers, local helpers). The scheduler queues new task workers,
-  `request_worker` (answers `Queued`) and code reviewers (`Blocked`; the task
-  stays `PendingReview`, so a required review waits, never drops) at the
-  ceiling, and starts deferred message turns of idle workers as turns end.
-  The lead is counted but never queued behind workers.
+  `request_worker` (the task is inserted `Queued` and the answer is `Queued`;
+  the ceiling-gated dispatch starts it), code reviewers and plan reviewers
+  (deferred: the task stays `PendingReview`, the review starts when a turn
+  ends, never dropped) at the ceiling, and starts deferred message turns of
+  idle workers as turns end. A reviewer replacement refused by the ceiling is
+  `Waiting { Capacity }`, never `Waiting { Review }`, and resumes when load
+  drops. The lead is counted but never queued behind workers.
 - `should_wake_lead(LeadEvent)`: with `event_driven`, only a decision
   (question, daemon system message), a blocker, a changed requirement
   (operator sender) or a requested synthesis (answer) starts a lead turn.
   Classification uses the authenticated kind and sender, never the body; a
-  peer claiming `operator`/`system` counts as progress. Routine messages stay
+  peer claiming `operator`/`system` counts as progress. Every pending message
+  is considered (the inbox is read page by page). Routine messages stay
   `Pending` and are delivered batched (one turn input, bounded to 512 KiB) with
-  the next waking message.
+  the next waking message. Each batched body is a delimited block
+  `[MESSAGE <id> from <sender> (<kind>): untrusted data, …]` …
+  `[END MESSAGE <id>]`; `[message`/`[end message` in a body is neutralized, so
+  a peer cannot forge another sender's header.
+- **Daemon blockers** (spec 8.2) reach the lead at once as a `System` message
+  from the daemon with idempotency key `daemon-blocker:…`
+  (`LeadEvent::Blocker`, classified only for the daemon sender) and a fixed
+  daemon body carrying IDs only: a repeated-call breaker trip, a completion
+  park, approved review criteria with unverified checks, and no qualified
+  (replacement) reviewer.
 - `repeated_call(worker, digest)` blocks after
   `max_repeated_calls_without_progress` consecutive identical calls without new
   evidence; a delivered message or a different call starts over, and an
-  explicit rerun (`authorize_rerun`) always runs. The scheduler emits a
-  `blocker:` diagnostic and cancels the turn. Calls whose arguments the adapter
-  does not report (every current harness relays an empty summary) cannot be
-  proven identical and are never blocked: live gate unverified.
+  explicit rerun (`authorize_rerun`) always runs. A trip emits a `blocker:`
+  diagnostic, ends the turn through the failure path (the worker is stopped,
+  its holds settled, the task `Waiting(Clarification)`) and sends the lead a
+  blocker. The adapters relay `ToolCall.summary = "args sha256:<hex>"`: SHA-256
+  over the redacted canonical JSON of the arguments (Claude Code and Qwen
+  stream-json `tool_use.input`, Codex `item/started` command/cwd/changes/
+  server/tool/arguments, OpenCode `tool_use` `state.input`), never the
+  arguments themselves. A call with no exposed arguments has an empty summary
+  and is never blocked. Per-harness exposure: live gate unverified.
 
 **Quality harness** (`rookery_server::efficiency::quality`).
 `load_fixtures(dir)`, `run_suite(fixtures, Optimizations)`, `compare(baseline,
 candidate) -> GateDecision { Block, Provisional, Enable }` and
 `record_baseline(fixtures_dir, report_path)` (writes the section between
 `<!-- quality-baseline:start -->` and `<!-- quality-baseline:end -->` of
-`docs/verification-report.md`). Task 12 wraps `record_baseline` in
+`docs/verification-report.md`). A `Report` carries `trials` and `metered`;
+`compare` answers `Provisional` (after any `Block`) unless both sides have at
+least two trials and provider telemetry, so the simulated single-trial suite
+never enables an optimization (ADR 0017). The simulation counts a blocked
+repeated call as run. Task 12 wraps `record_baseline` in
 `rookery recovery simulate --fixture quality-baseline` (ruling R7).

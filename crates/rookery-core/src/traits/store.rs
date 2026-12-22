@@ -158,6 +158,19 @@ pub trait TaskStore: Send + Sync {
     async fn insert_code_review(&self, review: &CodeReview) -> StoreResult<()>;
     /// Code reviews of a task, oldest first.
     async fn list_code_reviews(&self, task: TaskId) -> StoreResult<Vec<CodeReview>>;
+    /// Compare-and-set the task's criteria ledger: `Conflict` unless the
+    /// stored ledger equals `expected`. The only write that changes a
+    /// ledger (`update_task` refuses a snapshot whose ledger differs).
+    /// Added by Task 11 fix round 1.
+    async fn update_criteria(
+        &self,
+        _task: TaskId,
+        _expected: &[crate::domain::criteria::Criterion],
+        _criteria: &[crate::domain::criteria::Criterion],
+        _at: Timestamp,
+    ) -> StoreResult<Task> {
+        unsupported()
+    }
 }
 
 /// Workers.

@@ -54,11 +54,18 @@ fn verified_optimizations_pass_the_gate_against_the_baseline() {
         assert!(r.passed, "{}: {:?}", r.id, r.failures);
     }
     assert!(verified.premium_calls() < baseline.premium_calls());
-    assert!(
-        matches!(compare(&baseline, &verified), GateDecision::Enable { .. }),
-        "{:?}",
-        compare(&baseline, &verified)
-    );
+    // One simulated trial without provider telemetry is not evidence
+    // enough to enable anything (spec 8.2): provisional, never enabled.
+    match compare(&baseline, &verified) {
+        GateDecision::Provisional { reasons } => {
+            assert!(reasons.iter().any(|r| r.contains("trial")), "{reasons:?}");
+            assert!(
+                reasons.iter().any(|r| r.contains("telemetry")),
+                "{reasons:?}"
+            );
+        }
+        other => panic!("expected provisional, got {other:?}"),
+    }
     // The ceiling bounds turns in flight; the baseline does not.
     let idle = |r: &Report| {
         r.results
@@ -154,6 +161,8 @@ fn ec15_critical_regression_blocks_optimization() {
             result("easy-2", "docs", Severity::Normal, false, 10),
             result("critical", "review", Severity::Critical, true, 10),
         ],
+        trials: 3,
+        metered: true,
     };
     let candidate = Report {
         optimizations: Optimizations::verified(),
@@ -162,6 +171,8 @@ fn ec15_critical_regression_blocks_optimization() {
             result("easy-2", "docs", Severity::Normal, true, 4),
             result("critical", "review", Severity::Critical, false, 4),
         ],
+        trials: 3,
+        metered: true,
     };
     assert!(candidate.passed() > baseline.passed());
     assert!(candidate.premium_calls() < baseline.premium_calls());
@@ -190,9 +201,9 @@ fn ec15_critical_regression_blocks_optimization() {
         .iter()
         .any(|(id, _)| id == "seeded-review-defect"));
     let rolled_back = run_suite(&fixtures, Optimizations::verified());
-    assert!(matches!(
+    assert!(!matches!(
         compare(&base, &rolled_back),
-        GateDecision::Enable { .. }
+        GateDecision::Block { .. }
     ));
 
     // Every unsafe candidate on its own is blocked.
@@ -224,14 +235,90 @@ fn zero_accepted_goals_is_undefined_not_a_saving() {
     let failing = Report {
         optimizations: Optimizations::verified(),
         results: vec![result("x", "docs", Severity::Normal, false, 1)],
+        trials: 3,
+        metered: true,
     };
     assert_eq!(failing.calls_per_accepted_goal(), None);
     let base = Report {
         optimizations: Optimizations::baseline(),
         results: vec![result("x", "docs", Severity::Normal, false, 5)],
+        trials: 3,
+        metered: true,
     };
     assert!(matches!(
         compare(&base, &failing),
+        GateDecision::Provisional { .. }
+    ));
+}
+
+#[test]
+fn a_blocked_repeated_call_already_ran_and_ends_the_turn() {
+    // The breaker sees a call when the harness reports it: the call has run.
+    // The trip ends the turn, so later repeats never run.
+    let f: quality::Fixture = toml::from_str(
+        r#"
+id = "repeat-loop"
+family = "verification"
+criteria = ["tests pass"]
+
+[[steps]]
+kind = "turn"
+role = "worker"
+
+[[steps]]
+kind = "tool_call"
+call = "pytest -q"
+
+[[steps]]
+kind = "tool_call"
+call = "pytest -q"
+
+[[steps]]
+kind = "tool_call"
+call = "pytest -q"
+
+[[steps]]
+kind = "tool_call"
+call = "pytest -q"
+
+[expect]
+complete = false
+"#,
+    )
+    .unwrap();
+    let r = run_fixture(&f, Optimizations::verified());
+    assert_eq!(r.blockers, 1, "{r:?}");
+    assert_eq!(r.tool_calls, 3, "two allowed calls and the blocked one");
+    let base = run_fixture(&f, Optimizations::baseline());
+    assert_eq!(base.tool_calls, 4);
+}
+
+#[test]
+fn repeated_metered_trials_with_a_saving_enable() {
+    let report = |calls: u32| Report {
+        optimizations: Optimizations::baseline(),
+        results: vec![result("x", "docs", Severity::Normal, true, calls)],
+        trials: 3,
+        metered: true,
+    };
+    assert!(matches!(
+        compare(&report(10), &report(6)),
+        GateDecision::Enable { .. }
+    ));
+    let single = Report {
+        trials: 1,
+        ..report(6)
+    };
+    assert!(matches!(
+        compare(&report(10), &single),
+        GateDecision::Provisional { .. }
+    ));
+    let simulated = Report {
+        metered: false,
+        ..report(6)
+    };
+    assert!(matches!(
+        compare(&report(10), &simulated),
         GateDecision::Provisional { .. }
     ));
 }
