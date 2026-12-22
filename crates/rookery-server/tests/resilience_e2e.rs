@@ -110,7 +110,9 @@ fn init_repo(dir: &Path) -> (PathBuf, CommitSha) {
 /// approval after a progress marker, then exit), `approve-hold` (the same,
 /// then hold), `approve-answer-exit` (the same, then exit status 3 on the
 /// operator's answer) and
-/// `fail-once:<mode>` (the first process start only). Every received line is
+/// `wait-release` (a successful turn that ends once a `release` file exists
+/// next to the executable) and `fail-once:<mode>` (the first process start
+/// only). Every received line is
 /// appended to `received` next to the executable.
 fn install_fake(dir: &Path, harness: &str, mode: &str) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
@@ -234,6 +236,11 @@ for raw in sys.stdin:
         # A successful turn that takes this many seconds.
         time.sleep(float(m.split(":")[1]))
         m = "ok"
+    if m == "wait-release":
+        # A successful turn that ends only once the test releases it.
+        while not (here / "release").exists():
+            time.sleep(0.05)
+        m = "ok"
     if m == "delay-quota":
         time.sleep(1.5)
         m = "quota"
@@ -304,12 +311,24 @@ for raw in sys.stdin:
         py = py.display()
     );
     let dest = dir.join(harness);
-    std::fs::write(&dest, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    // Never hold a write descriptor on the executable in this process: a
+    // sibling test forking meanwhile inherits it until its own exec, and an
+    // exec of the fake in that window fails with ETXTBSY (seen as a launch
+    // `Transport` failure under load). The source is written here (never
+    // executed); a short-lived child creates the executable, which is then
+    // renamed into place atomically.
+    let source = dir.join(format!(".{harness}.src"));
+    std::fs::write(&source, script).unwrap();
+    let staged = dir.join(format!(".{harness}.exe"));
+    let status = Command::new("install")
+        .args(["-m", "0755"])
+        .arg(&source)
+        .arg(&staged)
+        .status()
+        .expect("coreutils install");
+    assert!(status.success(), "install the fake {harness}");
+    std::fs::rename(&staged, &dest).unwrap();
+    std::fs::remove_file(&source).unwrap();
     std::fs::write(dir.join("mode"), mode).unwrap();
     dest
 }
@@ -6056,13 +6075,30 @@ mod lead_and_reviewer {
             // A manifest choosing Quality (8) cannot exceed the slot limit.
             (EfficiencyProfile::Quality, 3, 3),
         ] {
-            let mut setup = Setup::new(vec![claude("a", "acct-a", 1, "slow-ok:1.5")], None);
+            // Turns hold until released, so the ceiling is reached whatever
+            // the launch latency (no race between launches and turn ends).
+            let mut setup = Setup::new(vec![claude("a", "acct-a", 1, "wait-release")], None);
             setup.efficiency = efficient(profile, None);
             setup.max_agents = max_agents;
             let h = Harness::start(setup).await;
             let (run, ids) = h.run_tasks(&["one", "two", "three", "four"], false).await;
             let mut peak = 0;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+            while peak < peak_expected {
+                peak = peak.max(turns_in_flight(&h, run).await);
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{profile:?}: only {peak} turns in flight, expected {peak_expected}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Held at the ceiling: nothing more starts while the turns run.
+            for _ in 0..25 {
+                peak = peak.max(turns_in_flight(&h, run).await);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(peak, peak_expected, "{profile:?} held at the ceiling");
+            std::fs::write(h.dir.path().join("bin").join("a").join("release"), "").unwrap();
             loop {
                 peak = peak.max(turns_in_flight(&h, run).await);
                 if h.state.store.get_run(run).await.unwrap().state == RunState::Completed {
@@ -10805,5 +10841,100 @@ mod c1_checkpoint_gate {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+}
+
+// ---- final review I1: launch-time Transport failures (spec 7.1) ---------------
+
+mod i1_launch_retry {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Make route `route`'s fake harness (not) executable: a spawn of a
+    /// non-executable file fails, which the adapter reports as `Transport`.
+    fn executable(h: &Harness, route: &str, harness: &str, on: bool) {
+        let exe = h.dir.path().join("bin").join(route).join(harness);
+        let mode = if on { 0o755 } else { 0o644 };
+        std::fs::set_permissions(exe, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    async fn has_message(h: &Harness, run: RunId, needle: &str) -> bool {
+        h.messages(run).await.iter().any(|m| m.contains(needle))
+    }
+
+    /// Resilience on: the first launch fails at spawn; the task is not
+    /// failed but retried after the backoff on the daemon clock, and then
+    /// completes on the same route.
+    #[tokio::test]
+    async fn transient_launch_failure_is_retried_and_the_task_completes() {
+        let mut setup = Setup::new(vec![claude("a", "acct-a", 1, "ok")], enabled());
+        setup.manual_clock = true;
+        let h = Harness::start(setup).await;
+        executable(&h, "a", "claude-code", false);
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        wait_for(Duration::from_secs(20), || async {
+            has_message(&h, run, "failed (Transport): retry 1/2").await
+        })
+        .await;
+        assert_eq!(h.task(ids[0]).await.state, TaskState::Queued);
+        executable(&h, "a", "claude-code", true);
+        // The backoff runs on the daemon clock: nothing relaunches before it.
+        settle().await;
+        settle().await;
+        assert_eq!(h.task(ids[0]).await.state, TaskState::Queued);
+        h.advance(Duration::from_secs(2));
+        h.state.scheduler.notify_run(run);
+        h.wait_run(run, RunState::Completed).await;
+        let task = h.task(ids[0]).await;
+        assert_eq!(task.state, TaskState::Complete);
+        assert_eq!(task.route, Some(route_id("a")));
+        assert!(
+            h.recovery(ids[0]).await.is_none(),
+            "a retry, not a failover"
+        );
+    }
+
+    /// Resilience on: once the transient retries are spent, the route cools
+    /// down and the task is rerouted (here to another provider) instead of
+    /// failing.
+    #[tokio::test]
+    async fn exhausted_launch_retries_reroute_instead_of_failing() {
+        let res = ResiliencePolicy {
+            enabled: true,
+            max_transient_retries: 1,
+            retry_initial_ms: 50,
+            ..Default::default()
+        };
+        let h = Harness::start(Setup::new(
+            vec![claude("a", "acct-a", 1, "ok"), codex("b", 5, "ok")],
+            Some(res),
+        ))
+        .await;
+        executable(&h, "a", "claude-code", false);
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        h.wait_run(run, RunState::Completed).await;
+        let task = h.task(ids[0]).await;
+        assert_eq!(task.state, TaskState::Complete);
+        assert_eq!(task.route, Some(route_id("b")));
+        assert!(has_message(&h, run, "retry 1/1").await);
+        assert!(has_message(&h, run, "the task is rerouted").await);
+        let rec = h.recovery(ids[0]).await.expect("a reroute record");
+        assert_eq!(rec.from_route, route_id("a"));
+        assert_eq!(rec.incident.class, FailureClass::Transport);
+    }
+
+    /// Resilience off: behaviour is unchanged, a launch failure fails the
+    /// task (and so the run) at once, with no retry.
+    #[tokio::test]
+    async fn resilience_off_launch_failure_still_fails_the_task() {
+        let h = Harness::start(Setup::new(vec![claude("a", "acct-a", 1, "ok")], None)).await;
+        executable(&h, "a", "claude-code", false);
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        h.wait_task(ids[0], |t| t.state == TaskState::Failed).await;
+        executable(&h, "a", "claude-code", true);
+        settle().await;
+        assert_eq!(h.task(ids[0]).await.state, TaskState::Failed);
+        assert!(!has_message(&h, run, "retry").await);
+        assert!(has_message(&h, run, "failed to launch worker").await);
     }
 }

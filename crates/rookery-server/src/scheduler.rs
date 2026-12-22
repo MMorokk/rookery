@@ -161,6 +161,26 @@ pub(crate) struct WorkerCtx {
     review: bool,
 }
 
+/// Marks a launch failure that spec 7.1 retries (`Transport`: a spawn
+/// failure, a handshake or stdin timeout).
+const RETRYABLE_LAUNCH: &str = "retryable_launch";
+
+fn launch_error(err: rookery_core::traits::adapter::AdapterError) -> ServerError {
+    let retryable = err.class == rookery_core::traits::adapter::FailureClass::Transport;
+    let e = ServerError::from(err);
+    if retryable {
+        e.with_details(serde_json::json!({ RETRYABLE_LAUNCH: true }))
+    } else {
+        e
+    }
+}
+
+fn is_retryable_launch(err: &ServerError) -> bool {
+    err.details
+        .as_ref()
+        .is_some_and(|d| d[RETRYABLE_LAUNCH] == serde_json::Value::Bool(true))
+}
+
 /// A launch that hands a task over from a recovery: the persisted attempt,
 /// the fence generation and the verified checkpoint to restore.
 pub(crate) struct LaunchRecovery {
@@ -322,6 +342,9 @@ pub struct Scheduler {
     /// Wakes the capacity timer early (new waits, freed slots).
     pub(crate) wake_notify: Arc<tokio::sync::Notify>,
     wake_loop_started: std::sync::atomic::AtomicBool,
+    /// Launch-time `Transport` retries per task (resilience on; spec 7.1):
+    /// how many were spent and when the next may start.
+    launch_retries: Mutex<HashMap<TaskId, (u32, Timestamp)>>,
     /// Daemon-owned directory for checkpoint manifests.
     pub(crate) checkpoint_root: PathBuf,
     /// Optional non-secret environment additions injected into worker commands
@@ -431,6 +454,7 @@ impl Scheduler {
             checkpoint_root,
             worker_env: Mutex::new(BTreeMap::new()),
             run_workspaces: Mutex::new(HashMap::new()),
+            launch_retries: Mutex::new(HashMap::new()),
             pending_provider_approvals: Mutex::new(HashMap::new()),
             decided_workers: Mutex::new(HashSet::new()),
             governors: Mutex::new(HashMap::new()),
@@ -1428,6 +1452,12 @@ impl Scheduler {
             if !eligible_state {
                 continue;
             }
+            // A launch retry waits out its backoff (spec 7.1).
+            if let Some((_, at)) = self.launch_retries.lock().await.get(&task.id) {
+                if *at > self.clock.now() {
+                    continue;
+                }
+            }
             // Dependencies must all be Complete.
             if !task.depends_on.iter().all(|d| completed_ids.contains(d)) {
                 continue;
@@ -1749,6 +1779,17 @@ impl Scheduler {
                         },
                     )
                     .await;
+                if resilience.enabled && is_retryable_launch(&err) {
+                    // Spec 7.1: `Transport` retries, then falls back.
+                    self.retry_or_reroute_launch(
+                        run_id,
+                        task.id,
+                        selected_route.clone(),
+                        &resilience,
+                    )
+                    .await;
+                    continue;
+                }
                 let _ = self
                     .store
                     .transition_task(
@@ -1759,6 +1800,8 @@ impl Scheduler {
                     )
                     .await;
                 self.notify_run(run_id);
+            } else {
+                self.launch_retries.lock().await.remove(&task.id);
             }
         }
 
@@ -2374,7 +2417,7 @@ impl Scheduler {
                 if let Some(h) = broker_task {
                     h.abort();
                 }
-                return Err(ServerError::from(err));
+                return Err(launch_error(err));
             }
         };
 
@@ -2435,7 +2478,7 @@ impl Scheduler {
                 self.store
                     .update_worker(&failed, WorkerState::Starting)
                     .await?;
-                return Err(ServerError::from(error));
+                return Err(launch_error(error));
             }
         }
 
@@ -5292,7 +5335,7 @@ impl Scheduler {
 
     /// Per-turn token estimate for this run's reservations: the defaults,
     /// raised to the largest turn the run has measured so far.
-    async fn turn_estimate(&self, run_id: RunId) -> (u32, u32) {
+    pub(crate) async fn turn_estimate(&self, run_id: RunId) -> (u32, u32) {
         let turns: Vec<UsageVector> = self
             .store
             .list_usage(run_id)
@@ -5506,6 +5549,105 @@ impl Scheduler {
     /// Why a route must not start a turn now: an active cooldown, or the
     /// operator cap or handoff point (specs 7.8, 7.9) reached or unenforceable.
     /// Reaching it records an `Exhausted` cooldown for the bucket.
+    /// Spec 7.1 for a launch-time `Transport` failure (a spawn failure, a
+    /// handshake or stdin timeout) with resilience on. The task never
+    /// started: it goes back to `Queued` and is launched again, at most
+    /// `max_transient_retries` times, each after an exponential backoff
+    /// (`retry_initial_ms * 2^n`, capped at `retry_max_ms`, on the daemon
+    /// clock). After that the route's bucket cools down and the task is
+    /// rerouted like new work on an unavailable route (`reroute_unstarted`).
+    async fn retry_or_reroute_launch(
+        self: &Arc<Self>,
+        run_id: RunId,
+        task_id: TaskId,
+        route: RouteId,
+        res: &ResiliencePolicy,
+    ) {
+        let now = self.clock.now();
+        let Ok(task) = self
+            .move_unassigned(task_id, TaskState::Assigned, TaskState::Queued)
+            .await
+        else {
+            return;
+        };
+        let spent = self
+            .launch_retries
+            .lock()
+            .await
+            .get(&task_id)
+            .map_or(0, |r| r.0);
+        if spent < res.max_transient_retries {
+            let delay = Duration::from_millis(
+                res.retry_initial_ms
+                    .saturating_mul(1u64 << spent.min(32))
+                    .min(res.retry_max_ms),
+            );
+            self.launch_retries
+                .lock()
+                .await
+                .insert(task_id, (spent + 1, now.add(delay)));
+            self.emit_launch_note(
+                run_id,
+                format!(
+                    "launch of task {task_id} on {route} failed (Transport): retry {}/{} after {} ms",
+                    spent + 1,
+                    res.max_transient_retries,
+                    delay.as_millis()
+                ),
+            )
+            .await;
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                if let Some(s) = weak.upgrade() {
+                    s.notify_run(run_id);
+                }
+            });
+            return;
+        }
+        self.launch_retries.lock().await.remove(&task_id);
+        let Some(bucket) = self.route_bucket(&route).await else {
+            let _ = self
+                .store
+                .transition_task(task_id, TaskState::Queued, TaskState::Failed, now)
+                .await;
+            self.notify_run(run_id);
+            return;
+        };
+        let incident = crate::recovery::synthesized_incident(
+            FailureClass::Transport,
+            bucket,
+            now,
+            "worker launch failed (Transport) after the transient retries",
+        );
+        let _ = self.health.record(&incident, res).await;
+        self.emit_launch_note(
+            run_id,
+            format!(
+                "launch of task {task_id} on {route} failed (Transport) after {} retries: the route cools down and the task is rerouted",
+                res.max_transient_retries
+            ),
+        )
+        .await;
+        let _ = Driver::new(Arc::clone(self))
+            .reroute_unstarted(&task, route, incident)
+            .await;
+    }
+
+    async fn emit_launch_note(&self, run_id: RunId, message: String) {
+        let _ = self
+            .events
+            .emit(
+                Some(run_id),
+                Actor::Daemon,
+                EventKind::Diagnostic {
+                    level: "warn".into(),
+                    message: redact(&message).into_owned(),
+                },
+            )
+            .await;
+    }
+
     pub(crate) async fn route_block(
         &self,
         entry: &rookery_core::domain::catalog::RouteEntry,
