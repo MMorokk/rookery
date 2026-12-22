@@ -524,7 +524,8 @@ pub enum RecoveryCommand {
         /// capturing a checkpoint (after you reviewed the refused content).
         #[arg(long, conflicts_with = "discard_work")]
         continue_in_place: bool,
-        /// Quarantined task: relaunch fresh from the run base; the parked
+        /// Quarantined task: relaunch fresh from the run base. Deletes the
+        /// task's saved checkpoint, if any (irreversible); the parked
         /// worktree is left on disk, untouched.
         #[arg(long)]
         discard_work: bool,

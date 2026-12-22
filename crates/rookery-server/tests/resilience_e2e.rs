@@ -10723,11 +10723,15 @@ mod c1_checkpoint_gate {
 
     /// A checkpoint stop whose work is a real-shaped key: quarantined.
     async fn quarantined() -> (Harness, RunId, TaskId, Worker) {
-        let h = Harness::start(Setup::new(
+        quarantined_in(Setup::new(
             vec![claude("a", "acct-a", 1, "progress-hold")],
             None,
         ))
-        .await;
+        .await
+    }
+
+    async fn quarantined_in(setup: Setup) -> (Harness, RunId, TaskId, Worker) {
+        let h = Harness::start(setup).await;
         let (run, ids) = h.run_tasks(&["implement the change"], false).await;
         let old = leave_work(&h.state, run, &ids, |_| REAL_SHAPED.to_owned()).await;
         h.set_mode("a", "ok");
@@ -10903,6 +10907,169 @@ mod c1_checkpoint_gate {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    fn executable(h: &Harness, route: &str, on: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = h.dir.path().join("bin").join(route).join("claude-code");
+        let mode = if on { 0o755 } else { 0o644 };
+        std::fs::set_permissions(exe, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Pause account a on behalf of `run` (no end), or release the pause.
+    async fn block_route_a(h: &Harness, run: RunId, on: bool) {
+        let health = h.state.scheduler.health();
+        if !on {
+            health.release_run(run).await.unwrap();
+            return;
+        }
+        let bucket = QuotaBucket {
+            provider: ProviderKind::Claude,
+            account: Some(AccountRef::new("acct-a").unwrap()),
+            model: None,
+            scope: BucketScope::Account,
+        };
+        let incident = IncidentReport::new(
+            FailureClass::QuotaExhausted,
+            Some(bucket),
+            h.state.clock.now(),
+            None,
+            ResetSource::Unknown,
+            Confidence::Typed,
+            "quota",
+        );
+        health
+            .record_pause(&incident, &ResiliencePolicy::default(), run)
+            .await
+            .unwrap();
+    }
+
+    /// Final review N1: a recovery continuing in place parks before its
+    /// launch (here: its only route is blocked until after the deadline).
+    /// The operator scrubs the secret. A plain resume would capture a
+    /// checkpoint next to the adopted worktree and then restore it onto the
+    /// original one (always Dirty, possibly removing the worktree): it is
+    /// refused, changing nothing; `--continue-in-place` carries on.
+    #[tokio::test]
+    async fn plain_resume_of_a_parked_in_place_recovery_keeps_the_worktree() {
+        let mut setup = Setup::new(vec![claude("a", "acct-a", 1, "progress-hold")], None);
+        setup.max_minutes = 1;
+        let (h, run, task, old) = quarantined_in(setup).await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        block_route_a(&h, run, true).await;
+        let (status, body) = op(
+            &h.state,
+            "POST",
+            &resume_uri(run, task),
+            Some(json!({"continue_in_place": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let parked = h
+            .wait_recovery(task, |s| {
+                matches!(
+                    s,
+                    RecoveryState::Waiting {
+                        reason: RecoveryWait::Deadline,
+                        ..
+                    }
+                )
+            })
+            .await;
+        assert!(parked.in_place.is_some(), "{parked:?}");
+        let root = workspace_root(&h.state, &old).await;
+        std::fs::write(root.join("work.txt"), ORDINARY).unwrap();
+        block_route_a(&h, run, false).await;
+        let deadline_before = h.state.store.get_run(run).await.unwrap();
+
+        let (status, body) = op(
+            &h.state,
+            "POST",
+            &resume_uri(run, task),
+            Some(json!({"extend_minutes": 30})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let text = body.to_string();
+        assert!(
+            text.contains("--continue-in-place") && text.contains("--discard-work"),
+            "{text}"
+        );
+        assert_eq!(h.recovery(task).await.unwrap(), parked, "nothing changed");
+        assert_eq!(
+            h.state
+                .store
+                .get_run(run)
+                .await
+                .unwrap()
+                .deadline_extension_minutes,
+            deadline_before.deadline_extension_minutes
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("work.txt")).unwrap(),
+            ORDINARY,
+            "the original worktree is intact"
+        );
+
+        let (status, body) = op(
+            &h.state,
+            "POST",
+            &resume_uri(run, task),
+            Some(json!({"continue_in_place": true, "extend_minutes": 30})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        h.wait_run(run, RunState::Completed).await;
+        let rec = h.recovery(task).await.unwrap();
+        assert!(rec.checkpoint.is_none(), "nothing captured: {rec:?}");
+        let workers = task_workers(&h.state, run, task).await;
+        assert_eq!(workers.last().unwrap().workspace, old.workspace);
+        assert_eq!(
+            std::fs::read_to_string(root.join("work.txt")).unwrap(),
+            ORDINARY
+        );
+    }
+
+    /// Final review N1: after an in-place launch fails, no worker is
+    /// assigned, but the record still names the worktree: a retry of
+    /// `--continue-in-place` uses it (it used to answer "no worktree").
+    #[tokio::test]
+    async fn continue_in_place_retries_after_a_failed_in_place_launch() {
+        let (h, run, task, old) = quarantined().await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        executable(&h, "a", false);
+        let (status, body) = op(
+            &h.state,
+            "POST",
+            &resume_uri(run, task),
+            Some(json!({"continue_in_place": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let failed = h
+            .wait_recovery(task, |s| matches!(s, RecoveryState::NeedsReview { .. }))
+            .await;
+        assert!(failed.in_place.is_some(), "{failed:?}");
+        assert_eq!(h.task(task).await.assigned_worker, None);
+        let root = workspace_root(&h.state, &old).await;
+        assert_eq!(
+            std::fs::read_to_string(root.join("work.txt")).unwrap(),
+            REAL_SHAPED,
+            "a failed in-place launch leaves the worktree alone"
+        );
+        executable(&h, "a", true);
+        let (status, body) = op(
+            &h.state,
+            "POST",
+            &resume_uri(run, task),
+            Some(json!({"continue_in_place": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        h.wait_run(run, RunState::Completed).await;
+        let workers = task_workers(&h.state, run, task).await;
+        assert_eq!(workers.last().unwrap().workspace, old.workspace);
+        assert!(h.recovery(task).await.unwrap().checkpoint.is_none());
     }
 }
 

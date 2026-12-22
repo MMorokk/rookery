@@ -62,11 +62,22 @@ read (Task 6 deferred items).
      directories are the ones `provision` lays out, its git common directory
      is the project repository's, it is on its recorded branch and it
      descends from base. Nothing of the work is persisted.
-   - `--discard-work`: relaunch fresh from the run's base. The parked
-     worktree stays on disk, untouched, and the old handoff note is dropped.
+   - `--discard-work`: relaunch fresh from the run's base. **The task's
+     saved checkpoint, if any, is deleted irreversibly** once the fenced
+     re-entry succeeds (never before: a resume that loses the race deletes
+     nothing). The parked worktree stays on disk, untouched, and the old
+     handoff note is dropped.
 
    The flags are mutually exclusive. They are refused for a lead handover
-   and for any recovery that is not quarantined.
+   and for any recovery that is not quarantined, except that a recovery
+   already continuing in place and parked again (deadline, route no longer
+   authorized) takes `--continue-in-place` (with `--extend-minutes`). A
+   plain `recovery resume` of a recovery continuing in place is refused
+   (409 naming both exits): it would capture a checkpoint next to the
+   adopted worktree. A capacity wait is simply re-evaluated. The scheduler
+   also fails closed if a launch ever carries both a worktree to adopt and a
+   checkpoint to restore, and never runs a destructive cleanup on an adopted
+   worktree.
 
 ## Consequences
 

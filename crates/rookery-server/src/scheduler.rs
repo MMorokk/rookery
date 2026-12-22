@@ -2196,6 +2196,14 @@ impl Scheduler {
         };
 
         let in_place = recovery.as_ref().and_then(|r| r.in_place.clone());
+        if in_place.is_some() && restore_manifest.is_some() {
+            // Continue-in-place never restores a checkpoint onto the original
+            // worktree (final review N1): fail closed before adopting it.
+            return Err(ServerError::conflict(
+                "a recovery cannot both continue in place and restore a checkpoint",
+            ));
+        }
+        let adopted = in_place.is_some();
         let workspace = match in_place {
             // Operator continue-in-place (ADR 0018): the original worktree,
             // re-verified by the runtime, with no checkpoint restored.
@@ -2228,10 +2236,13 @@ impl Scheduler {
             // restore_checkpoint verifies every artifact and the resulting tree;
             // after any error the target is undefined and is discarded.
             if let Err(e) = self.runtime.restore_checkpoint(&workspace, manifest).await {
-                let _ = self
-                    .runtime
-                    .cleanup(&workspace, CleanupMode::PreserveThenRemove)
-                    .await;
+                // Never on an adopted worktree: it is the operator's work.
+                if !adopted {
+                    let _ = self
+                        .runtime
+                        .cleanup(&workspace, CleanupMode::PreserveThenRemove)
+                        .await;
+                }
                 return Err(ServerError::from(e));
             }
         }

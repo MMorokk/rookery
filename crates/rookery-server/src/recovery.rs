@@ -637,6 +637,10 @@ impl Driver {
         let mut next = rec.clone();
         next.state = RecoveryState::Checkpointed;
         next.checkpoint = checkpoint;
+        if next.checkpoint.is_some() {
+            // A fresh capture supersedes any continue-in-place (final review N1).
+            next.in_place = None;
+        }
         self.step(rec, next).await
     }
 

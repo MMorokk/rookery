@@ -1071,7 +1071,8 @@ pub struct ResumeRecoveryRequest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continue_in_place: bool,
     /// Relaunch fresh from the run's base: the parked work is not carried
-    /// over (it stays on disk for the operator).
+    /// over. The task's saved checkpoint, if any, is deleted (irreversibly,
+    /// once the re-entry succeeds); the worktree stays on disk.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub discard_work: bool,
 }

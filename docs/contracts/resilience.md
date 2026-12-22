@@ -737,8 +737,12 @@ a native worktree) and moves its ownership to the new worker. It is refused
 when a verified checkpoint exists. `discard_work` (`--discard-work`)
 re-enters with no checkpoint, no handoff note and no workspace: the
 replacement starts fresh from the base, and the parked worktree stays on
-disk. Both flags together are a 400; either flag on any other recovery is a
-409.
+disk; the saved checkpoint, if any, is deleted once the re-entry wins its
+fence. Both flags together are a 400; either flag on any other recovery is a
+409, except `continue_in_place` on a recovery already continuing in place
+that parked again (deadline, unauthorized route). A plain resume of a
+recovery continuing in place is a 409 naming both exits; a capacity wait is
+re-evaluated.
 
 **Operator replacement.** Lead: compare-and-set on the coordinator
 generation the operator saw, then the same replacement as RF-02, run in the

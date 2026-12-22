@@ -128,13 +128,27 @@ impl Driver {
                 rec.state
             )));
         }
+        // A recovery already continuing in place may also be parked by its
+        // deadline or an unauthorized route: `--continue-in-place` (with
+        // `--extend-minutes`) is its way on, like from needs review.
+        let in_place_parked = rec.in_place.is_some() && is_parked(&rec.state);
         if work != ResumeWork::Checkpoint
-            && (!matches!(rec.state, RecoveryState::NeedsReview { .. })
+            && ((!matches!(rec.state, RecoveryState::NeedsReview { .. })
+                && !(work == ResumeWork::ContinueInPlace && in_place_parked))
                 || rec.role_kind == Some(RoleKind::Coordinator))
         {
             return Err(ServerError::conflict(format!(
                 "`--continue-in-place` and `--discard-work` apply only to a quarantined (needs review) task recovery; task {task_id} is {:?}",
                 rec.state
+            )));
+        }
+        // Final review N1: a parked recovery continuing in place has no
+        // checkpoint; a plain resume would capture one next to the adopted
+        // worktree. Refused before anything changes: the operator picks an
+        // exit. (A capacity wait is re-evaluated, still in place.)
+        if work == ResumeWork::Checkpoint && rec.in_place.is_some() && !capacity {
+            return Err(ServerError::conflict(format!(
+                "task {task_id} continues in place on its original worktree: resume with `--continue-in-place` (add `--extend-minutes` if the deadline passed) or `--discard-work`"
             )));
         }
         if task.state.is_terminal() {
@@ -216,11 +230,12 @@ impl Driver {
                         "a verified checkpoint exists: resume without `--continue-in-place`",
                     ));
                 }
-                next.in_place = Some(self.original_worktree(&task).await?);
+                next.in_place = Some(self.original_worktree(&rec, &task).await?);
                 RecoveryState::Checkpointed
             }
             ResumeWork::DiscardWork => {
-                s.discard_checkpoint(&rec).await;
+                // The saved checkpoint is deleted only once the re-entry
+                // has won its fence (below; final review N2).
                 next.checkpoint = None;
                 next.handoff_note = None;
                 next.in_place = None;
@@ -259,9 +274,11 @@ impl Driver {
         )
         .await;
         // Not observed: the bucket's health is left as it is.
-        self.begin(&task, next, false)
-            .await
-            .map(OperatorOutcome::Done)
+        let outcome = self.begin(&task, next, false).await?;
+        if work == ResumeWork::DiscardWork && !matches!(outcome, RecoveryOutcome::Superseded) {
+            s.discard_checkpoint(&rec).await;
+        }
+        Ok(OperatorOutcome::Done(outcome))
     }
 
     /// No worker that ran `task` (any generation) may still be live: a
@@ -352,6 +369,7 @@ impl Driver {
     /// exist on disk.
     async fn original_worktree(
         &self,
+        rec: &RecoveryRecord,
         task: &Task,
     ) -> Result<rookery_core::ids::WorkspaceId, ServerError> {
         let s = &self.sched;
@@ -359,6 +377,9 @@ impl Driver {
             Some(w) => s.store.get_worker(w).await?.workspace,
             None => None,
         };
+        // After a failed in-place launch no worker is assigned: the record
+        // still names the worktree (final review N1).
+        let ws = ws.or(rec.in_place);
         let Some(ws) = ws else {
             return Err(ServerError::conflict(
                 "the task has no worktree to continue in place; use `--discard-work`",
