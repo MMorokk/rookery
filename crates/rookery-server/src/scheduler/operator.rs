@@ -17,9 +17,7 @@ use rookery_core::domain::StateMachine;
 use rookery_core::ids::{CommitSha, CriterionId, RouteId, RunId, TaskId, WorkerId};
 use rookery_core::redact::redact;
 use rookery_core::timestamp::Timestamp;
-use rookery_core::traits::store::{
-    EventStore, RunStore, RuntimeRecordStore, TaskStore, WorkerStore,
-};
+use rookery_core::traits::store::{RunStore, RuntimeRecordStore, TaskStore, WorkerStore};
 
 use super::Scheduler;
 use crate::account_proxy::ProxyCompat;
@@ -152,13 +150,6 @@ impl Scheduler {
         out
     }
 }
-
-/// Reasons the turn-end completion check parks a task with (see
-/// `completion_blocker`): only such a park is completed by a recheck.
-const COMPLETION_PARK_PREFIXES: [&str; 2] = [
-    "acceptance criteria not verified",
-    "high-risk task: an independent review",
-];
 
 /// Operator criteria and task actions (ruling R36, Task 12 carry 3). Only
 /// the operator API calls these; agent or peer text never reaches them.
@@ -304,9 +295,14 @@ impl Scheduler {
         }
     }
 
-    /// `rookery task resume TASK`: a task parked waiting for clarification
-    /// (no open recovery) is queued for another turn; a task pending review
-    /// is rechecked, and gets an independent reviewer if none ran.
+    /// `rookery task resume TASK`: a writer's task parked waiting for
+    /// clarification (no open recovery) is handed over through the fenced
+    /// transaction (`Driver::hand_over`: the parked worker is stopped and
+    /// verified gone, its workspace captured with its note, the generation
+    /// bumped), so one writer continues with the work; a lead's or
+    /// reviewer's task is refused (their own replacement commands apply). A
+    /// task pending review is rechecked, and gets an independent reviewer if
+    /// none ran.
     pub(crate) async fn operator_task_resume(
         self: &Arc<Self>,
         task_id: TaskId,
@@ -326,16 +322,51 @@ impl Scheduler {
         }
         match task.state {
             TaskState::Waiting(WaitReason::Clarification) => {
-                let reason = "operator resumed the task: queued for another turn".to_owned();
-                let mut queued = self
-                    .operator_transition(&task, task.state, TaskState::Queued, &reason)
-                    .await?;
-                if queued.assigned_worker.is_some() {
-                    queued.assigned_worker = None;
-                    self.store.update_task(&queued, TaskState::Queued).await?;
+                // Never a requeue: the work is handed over through the fenced
+                // transaction (the parked worker is drained and verified
+                // gone, its workspace captured with its note, the generation
+                // bumped), so at most one writer runs the task and the work
+                // carries over. Only a writer's task is resumed this way.
+                let Some(wid) = task.assigned_worker else {
+                    return Err(ServerError::conflict(format!(
+                        "task {task_id} has no worker to resume from"
+                    )));
+                };
+                let worker = self.store.get_worker(wid).await?;
+                if !worker.role_kind.is_writer() || worker.task_id != Some(task_id) {
+                    let hint = match worker.role_kind {
+                        RoleKind::Coordinator => format!(
+                            "a lead is resumed with `rookery recovery replace-lead {} --generation G`",
+                            task.run_id
+                        ),
+                        RoleKind::PlanReviewer => "a plan review is resumed with `rookery recovery replace-plan-reviewer PLAN --revision R`".to_owned(),
+                        RoleKind::Reviewer => "a code review is resumed with `rookery recovery replace-reviewer`".to_owned(),
+                        _ => "the task's worker no longer runs it".to_owned(),
+                    };
+                    return Err(ServerError::conflict(format!(
+                        "task {task_id} is not a writer's task: {hint}"
+                    )));
                 }
-                self.notify_run(task.run_id);
-                Ok((self.store.get_task(task_id).await?, reason))
+                let reason = format!(
+                    "operator resumed task {task_id}: its work is handed over from worker {wid} at a new generation"
+                );
+                self.operator_event(task.run_id, &reason).await;
+                let note = self.handoff_note_for(wid).await;
+                let outcome = crate::recovery::Driver::hand_over(
+                    Arc::clone(self),
+                    &task,
+                    &worker,
+                    note,
+                    "operator resumed the task",
+                )
+                .await?;
+                let message = match outcome {
+                    crate::recovery::RecoveryOutcome::Resumed { route, worker, .. } => {
+                        format!("{reason}; worker {worker} continues on {route}")
+                    }
+                    other => format!("{reason}; {other:?}"),
+                };
+                Ok((self.store.get_task(task_id).await?, message))
             }
             TaskState::PendingReview => {
                 let (task, message) = self.operator_recheck(task_id).await?;
@@ -369,34 +400,32 @@ impl Scheduler {
         }
     }
 
-    /// Whether `task` waits because the turn-end completion check parked it
-    /// (its latest move into the wait carries that reason).
+    /// Whether `task` waits because the turn-end completion check parked it.
+    /// Decided structurally, never from event text (a failure park records
+    /// redacted provider output as its reason): the completion check leaves
+    /// the task's assigned writer `Idle` and live, a failure
+    /// park marks it `Failed`, and a recovery park keeps an open record.
     async fn completion_parked(&self, task: &Task) -> bool {
-        let mut after = 0;
-        let mut last: Option<String> = None;
-        loop {
-            let Ok(page) = self.store.read_events(after, Some(task.run_id), 1000).await else {
+        if let Ok(Some(rec)) = self.store.get_recovery(task.id).await {
+            if rec.generation == task.generation && !rec.state.is_terminal() {
                 return false;
-            };
-            let Some(end) = page.last().map(|e| e.sequence) else {
-                break;
-            };
-            for e in page {
-                if let EventKind::TaskStateChanged {
-                    task_id,
-                    to,
-                    reason,
-                    ..
-                } = e.kind
-                {
-                    if task_id == task.id && to == TaskState::Waiting(WaitReason::Clarification) {
-                        last = reason;
-                    }
-                }
             }
-            after = end;
         }
-        last.is_some_and(|r| COMPLETION_PARK_PREFIXES.iter().any(|p| r.starts_with(p)))
+        let Some(worker) = task.assigned_worker else {
+            return false;
+        };
+        let Ok(w) = self.store.get_worker(worker).await else {
+            return false;
+        };
+        let live = self
+            .live_workers
+            .lock()
+            .await
+            .get(&worker)
+            .is_some_and(|l| l.task_id == task.id);
+        live && w.role_kind.is_writer()
+            && w.task_id == Some(task.id)
+            && w.state == WorkerState::Idle
     }
 
     /// One operator-initiated task transition, with its event.
@@ -440,5 +469,49 @@ impl Scheduler {
                 },
             )
             .await;
+    }
+}
+
+/// Deferred reviews and an operator replacement (Task 12 fix round 1).
+impl Scheduler {
+    /// Forget a review the ceiling deferred for `task` at `commit`: an
+    /// operator replacement that claimed the gate supersedes it.
+    pub(crate) async fn drop_deferred_review(&self, task: TaskId, commit: &CommitSha) {
+        let mut set = self.deferred_reviews.lock().await;
+        if set.get(&task).is_some_and(|d| &d.commit == commit) {
+            set.remove(&task);
+        }
+    }
+
+    /// Test seam: record a review the ceiling deferred (no gate epoch), as
+    /// `defer_review` does.
+    #[doc(hidden)]
+    pub async fn defer_review_for_test(&self, run: RunId, task: TaskId, commit: CommitSha) {
+        self.defer_review(
+            task,
+            super::DeferredReview {
+                run,
+                commit,
+                exclude: BTreeSet::new(),
+                epoch: None,
+            },
+        )
+        .await;
+    }
+
+    /// Test seam: the commit of `task`'s deferred review, if any.
+    #[doc(hidden)]
+    pub async fn deferred_review_commit(&self, task: TaskId) -> Option<CommitSha> {
+        self.deferred_reviews
+            .lock()
+            .await
+            .get(&task)
+            .map(|d| d.commit.clone())
+    }
+
+    /// Test seam: run the deferred-review sweep a turn end runs.
+    #[doc(hidden)]
+    pub async fn sweep_deferred_reviews(self: &Arc<Self>, run: RunId) {
+        self.resume_deferred_reviews(run).await;
     }
 }

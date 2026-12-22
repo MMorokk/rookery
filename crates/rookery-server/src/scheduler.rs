@@ -7671,6 +7671,16 @@ impl Scheduler {
             if t.state != TaskState::PendingReview {
                 continue;
             }
+            // A commit someone already reviewed (an operator replacement ran
+            // meanwhile) is never reviewed again.
+            if self
+                .store
+                .list_code_reviews(task)
+                .await
+                .is_ok_and(|rs| rs.iter().any(|r| r.commit == deferred.commit))
+            {
+                continue;
+            }
             // Deferred again by the ceiling on a race; anything else is final.
             self.request_review_with(task, deferred.commit, &deferred.exclude, deferred.epoch)
                 .await;

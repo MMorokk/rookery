@@ -152,6 +152,16 @@ impl Driver {
         }
         if rec.role_kind == Some(RoleKind::Coordinator) {
             // A lead's handover is fenced on the coordinator generation.
+            // The replacement recovers the current lead's task in place, which
+            // replaces (closes) this parked record. A parked record of any
+            // other task would stay parked and start a replacement on every
+            // resume: refused.
+            if self.current_lead(&run).await?.task_id != Some(task_id) {
+                return Err(ServerError::conflict(format!(
+                    "the parked lead record of task {task_id} is not the current lead's; use `rookery recovery replace-lead {} --generation {}`",
+                    run.id, run.coordinator_generation
+                )));
+            }
             self.emit(
                 &rec,
                 format!(
@@ -346,8 +356,16 @@ impl Driver {
         // The store compare-and-set inside the replacement guards a race
         // between this read and the bump.
         run.coordinator_generation = expected;
-        if run.state.is_terminal() {
-            return Err(ServerError::conflict("the run is finished"));
+        // Only a run that coordinates now: a paused or stopping run would
+        // fence its lead with nothing to take over until it resumes.
+        if !matches!(
+            run.state,
+            rookery_core::domain::RunState::Running | rookery_core::domain::RunState::Planning
+        ) {
+            return Err(ServerError::conflict(format!(
+                "run {run_id} is {:?}: resume the run first (`rookery resume {run_id}`)",
+                run.state
+            )));
         }
         Ok(self.spawn_lead_replacement(run))
     }
@@ -394,6 +412,9 @@ impl Driver {
                 "another replacement of task {task_id}'s reviewer is in progress"
             )));
         };
+        // This replacement supersedes a review the ceiling deferred for the
+        // same commit: it is never dispatched again on a later turn end.
+        s.drop_deferred_review(task_id, &submitted).await;
         self.emit_run(
             task.run_id,
             &format!(

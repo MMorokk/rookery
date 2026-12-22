@@ -730,7 +730,20 @@ that check's reason). A task parked for another reason (a failure, a
 recovery needing review) is never completed by a recheck. `task resume`
 queues a task waiting for clarification for another turn (409 while a
 recovery is open: use `recovery resume`), and on a task pending review
-rechecks it and dispatches a reviewer if none ran.
+rechecks it and dispatches a reviewer if none ran. Fix round 1: `task resume` is
+never a requeue. A writer's parked task is handed over through the fenced
+transaction (`Driver::hand_over`: the parked worker is drained and verified
+gone, its workspace captured with its note, the generation bumped), so one
+writer continues with the work; a lead, plan-reviewer or reviewer task is
+refused with the command that applies, and so is a task with no worker. The
+completion park is told apart structurally, never from event text: the
+task's assigned writer is `Idle` and live for that task, with no open
+recovery (a failure park marks the worker `Failed`). An operator reviewer
+replacement drops a deferred review of the same commit, and the deferred
+sweep never reviews a commit that already has a review. `recovery
+replace-lead` is refused unless the run is running or planning. Resuming a
+parked lead record is refused unless it is the current lead's task (the
+replacement recovers that task in place, which replaces the parked record).
 
 **Simulation.** `POST /v1/recovery/simulate` exhausts each candidate route
 of the team's default role in turn (a synthetic `CooldownRecord` added to a

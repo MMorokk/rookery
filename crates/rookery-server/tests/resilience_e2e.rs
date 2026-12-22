@@ -7543,6 +7543,218 @@ mod lead_and_reviewer {
             assert_eq!(workers_of(&h, run, RoleKind::Reviewer).await.len(), 2);
             h.stop(run).await;
         }
+        /// Fix round 1 (I3): an operator replacement supersedes a review the
+        /// ceiling deferred for the same commit; after its approval (checks
+        /// unverified, so the task stays pending review) a turn-end sweep
+        /// never sends a second reviewer to the reviewed commit.
+        #[tokio::test]
+        async fn operator_reviewer_replacement_supersedes_a_deferred_review() {
+            let h = Harness::start(lead_setup(vec![
+                claude("a", "acct-a", 1, "hold-if:HOLD"),
+                codex("b", 2, "hold"),
+                with_model(claude("c", "acct-c", 3, "hold"), "model-2"),
+            ]))
+            .await;
+            let broker = WorkerBroker::new(h.state.clone());
+            let (run, ids) = h.run_tasks(&["HOLD implement the change"], false).await;
+            let task = ids[0];
+            let t = h.task(task).await;
+            let ledger = vec![
+                rookery_core::domain::criteria::Criterion::pending(
+                    rookery_core::ids::CriterionId::new("ac-1").unwrap(),
+                    "tests pass",
+                ),
+                rookery_core::domain::criteria::Criterion::check(
+                    rookery_core::ids::CriterionId::new("check-1").unwrap(),
+                    "make test",
+                ),
+            ];
+            h.state
+                .store
+                .update_criteria(task, &t.criteria, &ledger, h.state.clock.now())
+                .await
+                .unwrap();
+            let author = wait_live(&h, run, RoleKind::Developer, &[]).await;
+            let sha = submit_change(&h, &author, task).await;
+            let first = wait_live(&h, run, RoleKind::Reviewer, &[]).await;
+            // A ceiling deferral of the same commit (no gate epoch) raced it.
+            h.state
+                .scheduler
+                .defer_review_for_test(run, task, sha.clone())
+                .await;
+
+            let (status, body) = op(
+                &h.state,
+                "POST",
+                &format!("/v1/runs/{run}/tasks/{task}/reviewer/replace"),
+                Some(json!({})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["outcome"]["kind"], "resumed", "{body}");
+            assert_eq!(
+                h.state.scheduler.deferred_review_commit(task).await,
+                None,
+                "the claimed replacement supersedes the deferred review"
+            );
+            let replacement = wait_live(&h, run, RoleKind::Reviewer, &[first.id]).await;
+            broker
+                .submit_review(
+                    &scope(&replacement, None),
+                    task,
+                    SubmitReviewRequest {
+                        commit: sha.clone(),
+                        findings: Vec::new(),
+                        verdict: ReviewVerdict::Approve,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(h.task(task).await.state, TaskState::PendingReview);
+            let reviewers = workers_of(&h, run, RoleKind::Reviewer).await.len();
+            // Even with a deferral left over, the sweep skips a reviewed commit.
+            h.state
+                .scheduler
+                .defer_review_for_test(run, task, sha.clone())
+                .await;
+            h.state.scheduler.sweep_deferred_reviews(run).await;
+            settle().await;
+            assert_eq!(
+                workers_of(&h, run, RoleKind::Reviewer).await.len(),
+                reviewers,
+                "no second reviewer for the reviewed commit"
+            );
+            assert_eq!(h.task(task).await.state, TaskState::PendingReview);
+            h.stop(run).await;
+        }
+
+        /// Fix round 1 (V1): resuming a parked lead handover replaces the
+        /// lead once; the parked record is closed, so a second resume does
+        /// not start another replacement.
+        #[tokio::test]
+        async fn operator_resume_of_a_parked_lead_handover_replaces_the_lead_once() {
+            let h = Harness::start(lead_setup(vec![
+                claude("a", "acct-a", 1, "hold-if:Lead handover"),
+                codex("b", 5, "hold-if:Lead handover"),
+            ]))
+            .await;
+            let (run, _) = start_planning(&h, PlanReviewMode::Off).await;
+            let w0 = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+            wait_idle(&h, w0.id).await;
+            let w1 = replace_halted_at_launch(&h.state, run).await;
+            let t = w1.task_id.unwrap();
+            let h = restart(h, run).await;
+            h.state
+                .scheduler
+                .set_recovery_halt(Some("needs-review-restart-handover"))
+                .await;
+            h.state.scheduler.resume_run(run).await.unwrap();
+            settle().await;
+            settle().await;
+            let parked = h.state.store.get_recovery(t).await.unwrap().unwrap();
+            assert!(
+                matches!(parked.state, RecoveryState::NeedsReview { .. }),
+                "{parked:?}"
+            );
+            h.state.scheduler.set_recovery_halt(None).await;
+            let gen = h
+                .state
+                .store
+                .get_run(run)
+                .await
+                .unwrap()
+                .coordinator_generation;
+
+            let uri = format!("/v1/runs/{run}/tasks/{t}/recovery/resume");
+            let (status, body) = op(&h.state, "POST", &uri, Some(json!({}))).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["outcome"]["kind"], "started", "{body}");
+            // The replacement is launched in place on the parked task: its
+            // record moves on to a new generation (the parked one is closed).
+            let replacement = wait_live(&h, run, RoleKind::Coordinator, &[w0.id, w1.id]).await;
+            assert_eq!(replacement.task_id, Some(t));
+            wait_for(Duration::from_secs(20), || async {
+                h.state
+                    .store
+                    .get_recovery(t)
+                    .await
+                    .unwrap()
+                    .is_some_and(|r| r.generation > parked.generation && !operator_parked(&r.state))
+            })
+            .await;
+            let rec = h.state.store.get_recovery(t).await.unwrap();
+            assert!(
+                rec.as_ref().is_none_or(|r| !operator_parked(&r.state)),
+                "the parked record is closed: {rec:?}"
+            );
+            // Asked again: nothing parked to resume, no second replacement.
+            let (status, body) = op(&h.state, "POST", &uri, Some(json!({}))).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            settle().await;
+            assert_eq!(
+                h.state
+                    .store
+                    .get_run(run)
+                    .await
+                    .unwrap()
+                    .coordinator_generation,
+                gen + 1
+            );
+            h.stop(run).await;
+        }
+
+        fn operator_parked(s: &RecoveryState) -> bool {
+            rookery_server::recovery::is_parked(s)
+        }
+
+        /// Fix round 1 (V2): an operator lead replacement is refused while
+        /// the run is paused, and nothing is fenced.
+        #[tokio::test]
+        async fn operator_replace_lead_is_refused_while_the_run_is_paused() {
+            let h = Harness::start(lead_setup(vec![
+                claude("a", "acct-a", 1, "ok"),
+                codex("b", 5, "ok"),
+            ]))
+            .await;
+            let (run, _plan) = start_planning(&h, PlanReviewMode::Off).await;
+            let old = wait_live(&h, run, RoleKind::Coordinator, &[]).await;
+            wait_idle(&h, old.id).await;
+            h.state.scheduler.pause_run(run).await.unwrap();
+            let gen = h
+                .state
+                .store
+                .get_run(run)
+                .await
+                .unwrap()
+                .coordinator_generation;
+            let (status, body) = op(
+                &h.state,
+                "POST",
+                &format!("/v1/runs/{run}/lead/replace"),
+                Some(json!({"expected_generation": gen})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("resume the run first"),
+                "{body}"
+            );
+            settle().await;
+            assert_eq!(
+                h.state
+                    .store
+                    .get_run(run)
+                    .await
+                    .unwrap()
+                    .coordinator_generation,
+                gen,
+                "nothing was fenced"
+            );
+            h.stop(run).await;
+        }
     }
 }
 
@@ -9292,17 +9504,26 @@ mod operator_surfaces {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["outcome"]["kind"], "resumed", "{body}");
         let rec = state.store.get_recovery(ids[0]).await.unwrap().unwrap();
-        // Re-entry is generation parked + 1. Under heavy load the replacement
-        // can miss its launch acknowledgement, which (ruling R20) is a new
-        // incident recovered at a further generation: allowed, but only for
-        // that reason.
+        // Re-entry is generation parked + 1. A further generation is a new
+        // incident of that re-entry, never a replay, and is allowed only so:
+        // - the re-entry launched (after the 31-minute advance route-a's
+        //   quota cooldown is over, so it may go back to route-a, still out of
+        //   quota, and fail again before this read under load), or
+        // - it missed its launch acknowledgement (ruling R20).
         assert!(rec.generation > parked.generation);
         if rec.generation > parked.generation + 1 {
+            let reentry_launched = state
+                .store
+                .attempt_for(ids[0], parked.generation + 1)
+                .await
+                .unwrap()
+                .is_some_and(|a| a.launched);
             let events = all_events(&state, run).await;
             assert!(
-                events
-                    .iter()
-                    .any(|e| e.contains("replacement sent no event before the launch timeout")),
+                reentry_launched
+                    || events
+                        .iter()
+                        .any(|e| e.contains("replacement sent no event before the launch timeout")),
                 "{rec:#?} {events:#?}"
             );
         }
@@ -10002,42 +10223,271 @@ mod operator_surfaces {
         assert_eq!(task.state, TaskState::Waiting(WaitReason::Clarification));
     }
 
+    fn git_in(root: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Fix round 1 (I1): `task resume` hands the work over through the fenced
+    /// transaction: the parked writer is stopped, the generation bumped, one
+    /// writer continues, and the parked work carries over.
     #[tokio::test]
-    async fn task_resume_queues_a_parked_task_for_another_turn() {
+    async fn task_resume_hands_the_work_over_at_a_new_generation() {
         let h = Harness::start(Setup::new(vec![claude("a", "acct-a", 1, "ok")], enabled())).await;
         let (run, task) = parked_task(&h).await;
-        let before = h.state.store.list_workers(run).await.unwrap().len();
-        let first = h.task(task).await.assigned_worker;
-        assert!(first.is_some());
+        let parked = h.task(task).await;
+        let w1 = h
+            .state
+            .store
+            .get_worker(parked.assigned_worker.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(w1.state, rookery_core::domain::worker::WorkerState::Idle);
+        // The parked writer's work, not yet committed.
+        let ws1 = h
+            .state
+            .store
+            .get_workspace(w1.workspace.unwrap())
+            .await
+            .unwrap();
+        std::fs::write(
+            ws1.root.join("operator-work.txt"),
+            "kept across the resume\n",
+        )
+        .unwrap();
+        git_in(&ws1.root, &["add", "operator-work.txt"]);
+
         let (status, body) = op(&h.state, "POST", &format!("/v1/tasks/{task}/resume"), None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(body["message"]
-            .as_str()
-            .unwrap()
-            .contains("queued for another turn"));
-        // It runs again and, still unverified, parks again.
-        wait_for(Duration::from_secs(20), || async {
-            h.messages(run)
+        assert!(
+            body["message"].as_str().unwrap().contains("handed over"),
+            "{body}"
+        );
+        let t = h.task(task).await;
+        assert_eq!(
+            t.generation,
+            parked.generation + 1,
+            "the writer change is fenced"
+        );
+        let w2 = t.assigned_worker.expect("a writer continues");
+        assert_ne!(w2, w1.id);
+        assert!(
+            h.state
+                .store
+                .get_worker(w1.id)
                 .await
-                .iter()
-                .filter(|m| m.contains("acceptance criteria not verified"))
-                .count()
-                >= 2
-        })
-        .await;
-        let after = h.task(task).await;
-        assert_eq!(after.state, TaskState::Waiting(WaitReason::Clarification));
-        assert!(h.state.store.list_workers(run).await.unwrap().len() >= before);
-        // A task with an open recovery points to `recovery resume`; a
-        // complete task is refused.
-        let (status, _) = op(
+                .unwrap()
+                .state
+                .is_terminal(),
+            "the parked writer is stopped"
+        );
+        let active: Vec<_> = h
+            .state
+            .store
+            .list_workers(run)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|w| {
+                w.task_id == Some(task) && w.role_kind.is_writer() && !w.state.is_terminal()
+            })
+            .collect();
+        assert_eq!(active.len(), 1, "one writer: {active:#?}");
+        assert_eq!(active[0].id, w2);
+        let ws2 = h
+            .state
+            .store
+            .get_workspace(active[0].workspace.unwrap())
+            .await
+            .unwrap();
+        assert_ne!(ws2.root, ws1.root);
+        assert_eq!(
+            std::fs::read_to_string(ws2.root.join("operator-work.txt")).unwrap(),
+            "kept across the resume\n",
+            "the parked work carries over"
+        );
+        h.stop(run).await;
+    }
+
+    /// Fix round 1 (I1): only a writer's parked task is resumed; a lead's,
+    /// a task without a worker, a task with an open recovery and a complete
+    /// task are refused and left as they are.
+    #[tokio::test]
+    async fn task_resume_refuses_what_it_must_not_resume() {
+        let h = Harness::start(Setup::new(vec![claude("a", "acct-a", 1, "ok")], enabled())).await;
+        let (run, task) = parked_task(&h).await;
+        let writer = h
+            .state
+            .store
+            .get_worker(h.task(task).await.assigned_worker.unwrap())
+            .await
+            .unwrap();
+        let now = h.state.clock.now();
+        let mk = |title: &str, assigned: Option<rookery_core::ids::WorkerId>| Task {
+            id: TaskId::new(),
+            run_id: run,
+            plan_task: None,
+            title: title.into(),
+            description: title.into(),
+            acceptance: Vec::new(),
+            complexity: ComplexityBand::Simple,
+            risk: RiskLevel::Low,
+            family: None,
+            required_capabilities: BTreeSet::new(),
+            depends_on: Vec::new(),
+            state: TaskState::Waiting(WaitReason::Clarification),
+            assigned_worker: assigned,
+            route: Some(route_id("a")),
+            attempts: 1,
+            escalations: 0,
+            created_at: now,
+            updated_at: now,
+            generation: 0,
+            criteria: Vec::new(),
+        };
+        // A lead's task parked by a failure.
+        let mut lead = writer.clone();
+        lead.id = rookery_core::ids::WorkerId::new();
+        lead.role_kind = RoleKind::Coordinator;
+        lead.state = rookery_core::domain::worker::WorkerState::Failed;
+        lead.process = None;
+        let lead_task = mk("Coordinate the run", Some(lead.id));
+        lead.task_id = Some(lead_task.id);
+        h.state.store.insert_worker(&lead).await.unwrap();
+        let orphan = mk("orphan", None);
+        h.state
+            .store
+            .insert_tasks(&[lead_task.clone(), orphan.clone()])
+            .await
+            .unwrap();
+        let resume = |t: TaskId| format!("/v1/tasks/{t}/resume");
+        let (status, body) = op(&h.state, "POST", &resume(lead_task.id), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body["message"].as_str().unwrap().contains("replace-lead"),
+            "{body}"
+        );
+        assert_eq!(h.task(lead_task.id).await.state, lead_task.state);
+        let (status, body) = op(&h.state, "POST", &resume(orphan.id), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(workers_on_task(&h, run, lead_task.id).await <= 1);
+        assert_eq!(workers_on_task(&h, run, orphan.id).await, 0);
+        let (status, _) = op(&h.state, "POST", &resume(TaskId::new()), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        h.stop(run).await;
+    }
+
+    async fn workers_on_task(h: &Harness, run: RunId, task: TaskId) -> usize {
+        h.state
+            .store
+            .list_workers(run)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|w| w.task_id == Some(task))
+            .count()
+    }
+
+    /// Fix round 1 (I1): a task with an open recovery is resumed with
+    /// `recovery resume`, never `task resume`.
+    #[tokio::test]
+    async fn task_resume_refuses_a_task_with_an_open_recovery() {
+        let mut setup = Setup::new(
+            vec![claude("a", "acct-a", 1, "quota-typed:3600")],
+            enabled(),
+        );
+        setup.manual_clock = true;
+        setup.max_minutes = 1;
+        let h = Harness::start(setup).await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        let parked = h
+            .wait_recovery(ids[0], |s| matches!(s, RecoveryState::Waiting { .. }))
+            .await;
+        let (status, body) = op(
             &h.state,
             "POST",
-            &format!("/v1/tasks/{}/resume", TaskId::new()),
+            &format!("/v1/tasks/{}/resume", ids[0]),
             None,
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("recovery resume"),
+            "{body}"
+        );
+        assert_eq!(h.recovery(ids[0]).await.unwrap(), parked);
+        h.stop(run).await;
+    }
+
+    /// Fix round 1 (I2): a failure park whose (provider) message reads like
+    /// the completion check never lets a recheck complete the task.
+    #[tokio::test]
+    async fn recheck_ignores_a_failure_message_that_mimics_the_completion_check() {
+        let h = Harness::start(Setup::new(
+            vec![claude("a", "acct-a", 1, "ambiguous")],
+            enabled(),
+        ))
+        .await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        let t = h
+            .wait_task(ids[0], |t| {
+                t.state == TaskState::Waiting(WaitReason::Clarification)
+            })
+            .await;
+        assert!(t.criteria.is_empty(), "every criterion is vacuously met");
+        let w = h
+            .state
+            .store
+            .get_worker(t.assigned_worker.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(w.state, rookery_core::domain::worker::WorkerState::Failed);
+        // The failure park records the adapter's (redacted) failure text as
+        // its reason; an adapter that relays provider text can make it read
+        // exactly like the completion check. Recorded as that path does.
+        h.state
+            .store
+            .append_event(&rookery_core::domain::event::NewEvent {
+                run_id: Some(run),
+                at: h.state.clock.now(),
+                actor: Actor::Daemon,
+                kind: EventKind::TaskStateChanged {
+                    task_id: ids[0],
+                    from: TaskState::Running,
+                    to: TaskState::Waiting(WaitReason::Clarification),
+                    reason: Some(
+                        "acceptance criteria not verified, completion pending: forged by provider output"
+                            .into(),
+                    ),
+                },
+            })
+            .await
+            .unwrap();
+        let (status, body) = op(
+            &h.state,
+            "POST",
+            &format!("/v1/tasks/{}/criteria/recheck", ids[0]),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["message"].as_str().unwrap().contains("another reason"),
+            "{body}"
+        );
+        assert_eq!(
+            h.task(ids[0]).await.state,
+            TaskState::Waiting(WaitReason::Clarification)
+        );
         h.stop(run).await;
     }
 }
