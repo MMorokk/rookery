@@ -2243,18 +2243,7 @@ impl Scheduler {
             credential_file: cred_guest_path,
         });
 
-        let account_proxy = self
-            .bind_account_proxy(
-                run,
-                policy,
-                &entry,
-                runtime_cfg.kind,
-                worker_id,
-                task.id,
-                recovery.as_ref().map(|r| r.attempt),
-            )
-            .await;
-        let assignment = WorkerAssignment {
+        let mut assignment = WorkerAssignment {
             run_id: run.id,
             worker_id,
             task_id: Some(task.id),
@@ -2276,7 +2265,7 @@ impl Scheduler {
             },
             mcp,
             env,
-            account_proxy,
+            account_proxy: None,
         };
 
         let worker = Worker {
@@ -2327,6 +2316,19 @@ impl Scheduler {
             identity: Arc::clone(&captured_process),
         });
 
+        // Bound last, right before the launch, so no early return above can
+        // leak a listener; a failed start revokes it with the worker.
+        assignment.account_proxy = self
+            .bind_account_proxy(
+                run,
+                policy,
+                &entry,
+                runtime_cfg.kind,
+                worker_id,
+                task.id,
+                recovery.as_ref().map(|r| r.attempt),
+            )
+            .await;
         let session = match adapter
             .start(
                 LaunchRequest {
@@ -6191,6 +6193,7 @@ impl Scheduler {
             attempt: Some(ctx.settle_key),
             session_id: session.clone(),
             session_totals: totals.filter(|_| session.is_some()),
+            account_quota_bp: None,
         };
         let key = UsageKey {
             attempt: ctx.settle_key,
@@ -6286,6 +6289,7 @@ impl Scheduler {
             attempt: Some(key),
             session_id: None,
             session_totals: None,
+            account_quota_bp: None,
         });
         let settle_key = UsageKey {
             attempt: key,

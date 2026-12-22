@@ -47,7 +47,7 @@ use rookery_core::domain::budget::UsageRecord;
 use rookery_core::domain::event::EventKind;
 use rookery_core::domain::provider::{Actor, BillingMode, HarnessKind};
 use rookery_core::ids::{AttemptId, PoolName, ProfileName, RouteId, RunId, TaskId, WorkerId};
-use rookery_core::redact::{register_secret, unregister_secret};
+use rookery_core::redact::{redact, register_secret, unregister_secret};
 use rookery_core::resilience::{
     parse_retry_after, AccountUsage, BucketScope, Confidence, IncidentReport, QuotaBucket,
     ResetSource, UsageKey,
@@ -74,6 +74,10 @@ pub use switch::{choose_member, FallbackReason, MemberChoice, UsageFraction};
 const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 /// Largest upstream error body the proxy buffers and scrubs.
 const MAX_ERROR_BYTES: usize = 256 * 1024;
+/// Concurrently buffered requests per worker.
+const MAX_CONCURRENT_REQUESTS: usize = 16;
+/// Longest wait for the upstream response head, and for each read after.
+const UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 // ---- secrets ----------------------------------------------------------------
 
@@ -155,6 +159,31 @@ pub const PROXY_COMPAT: [(HarnessKind, ProxyCompat); 5] = [
     (HarnessKind::Opencode, ProxyCompat::Incompatible),
 ];
 
+/// Provider endpoints relayed per harness: method and exact path (query
+/// strings allowed). Everything else gets a generic 403 and never reaches
+/// the upstream (ruling R40). The live check may need to extend this table
+/// (`docs/contracts/account-proxy.md`). Codex paths are relative to
+/// `openai_base_url`, whose upstream is `https://api.openai.com/v1`.
+pub const PROXY_ENDPOINTS: [(HarnessKind, &[(&str, &str)]); 2] = [
+    (
+        HarnessKind::ClaudeCode,
+        &[
+            ("POST", "/v1/messages"),
+            ("POST", "/v1/messages/count_tokens"),
+        ],
+    ),
+    (HarnessKind::Codex, &[("POST", "/responses")]),
+];
+
+/// Whether the proxy relays `method path` for `harness`.
+pub fn endpoint_allowed(harness: HarnessKind, method: &str, path: &str) -> bool {
+    PROXY_ENDPOINTS
+        .iter()
+        .filter(|(h, _)| *h == harness)
+        .flat_map(|(_, eps)| eps.iter())
+        .any(|(m, p)| *m == method && *p == path)
+}
+
 /// Compatibility of `harness`; a harness missing from the table is unverified.
 pub fn compat(harness: HarnessKind) -> ProxyCompat {
     PROXY_COMPAT
@@ -200,6 +229,9 @@ pub enum ProxyError {
     /// unknown expiry).
     #[error("credential for profile `{0}` is unavailable")]
     CredentialUnavailable(ProfileName),
+    /// The pool's members use different harnesses.
+    #[error("account pool `{0}` mixes harnesses")]
+    MixedHarness(PoolName),
     /// The worker already has a proxy.
     #[error("worker {0} already has an account proxy")]
     AlreadyBound(WorkerId),
@@ -312,6 +344,32 @@ pub enum ProxyEvent {
         /// Why.
         reason: FallbackReason,
     },
+    /// A member reached its operator cap and no other member can serve:
+    /// the request is refused (spec 7.8), so usage shows the overshoot.
+    CapReached {
+        /// Worker.
+        worker: WorkerId,
+        /// Run.
+        run: RunId,
+        /// Account label (never a credential).
+        account: String,
+        /// Reported usage fraction.
+        used: f64,
+        /// The operator cap.
+        cap: f64,
+    },
+    /// The upstream refused a member's credential (401/403) before any byte
+    /// reached the worker: the member is skipped for a cooldown.
+    CredentialRejected {
+        /// Worker.
+        worker: WorkerId,
+        /// Run.
+        run: RunId,
+        /// Account label (never a credential).
+        account: String,
+        /// Upstream status.
+        status: u16,
+    },
 }
 
 /// Receives proxy events.
@@ -325,8 +383,8 @@ pub trait ProxySink: Send + Sync {
 /// (`record_usage_once`), switches and fallbacks as daemon events, and
 /// fallbacks flagged for the scheduler's next checkpoint.
 ///
-/// No double counting: a proxy row carries only `quota_units` (the
-/// member's quota growth) under the key `proxy:<worker>:<seq>`; tokens and
+/// No double counting: a proxy row carries only `account_quota_bp` (the
+/// member's quota growth, its own dimension) under the key `proxy:<worker>:<seq>`; tokens and
 /// cost come only from the harness's per-turn report under its own keys,
 /// and the scheduler drops `quota_units`/`quota_used_bp` from the harness
 /// report of a proxied worker.
@@ -337,6 +395,23 @@ pub struct LedgerSink {
 }
 
 impl LedgerSink {
+    async fn diagnostic(&self, run: RunId, level: &str, message: String) {
+        if let Err(e) = self
+            .events
+            .emit(
+                Some(run),
+                Actor::Daemon,
+                EventKind::Diagnostic {
+                    level: level.into(),
+                    message,
+                },
+            )
+            .await
+        {
+            tracing::warn!(error = %redact(&e.to_string()), "account proxy: failed to record an event");
+        }
+    }
+
     /// `fallbacks` is shared with the scheduler, which consumes it at turn end.
     pub fn new(
         store: Arc<SqliteStore>,
@@ -375,17 +450,20 @@ impl ProxySink for LedgerSink {
                     cached_input_tokens: None,
                     image_units: None,
                     tool_calls: None,
-                    quota_units: Some(delta),
+                    quota_units: None,
                     cumulative: false,
                     attempt: Some(o.attempt),
                     session_id: None,
                     session_totals: None,
+                    account_quota_bp: Some(delta),
                 };
                 let key = UsageKey {
                     attempt: o.attempt,
                     provider_event: format!("proxy:{}:{}", o.worker, o.seq),
                 };
-                let _ = self.store.record_usage_once(&record, &key).await;
+                if let Err(e) = self.store.record_usage_once(&record, &key).await {
+                    tracing::warn!(error = %redact(&e.to_string()), "account proxy: failed to record usage");
+                }
             }
             ProxyEvent::Switched {
                 worker,
@@ -394,19 +472,46 @@ impl ProxySink for LedgerSink {
                 to,
                 reason,
             } => {
-                let _ = self
-                    .events
-                    .emit(
-                        Some(run),
-                        Actor::Daemon,
-                        EventKind::Diagnostic {
-                            level: "info".into(),
-                            message: format!(
-                                "account proxy: worker {worker} switched in session from account {from} to account {to} ({reason})"
-                            ),
-                        },
-                    )
-                    .await;
+                self.diagnostic(
+                    run,
+                    "info",
+                    format!(
+                        "account proxy: worker {worker} switched in session from account {from} to account {to} ({reason})"
+                    ),
+                )
+                .await;
+            }
+            ProxyEvent::CapReached {
+                worker,
+                run,
+                account,
+                used,
+                cap,
+            } => {
+                self.diagnostic(
+                    run,
+                    "warn",
+                    format!(
+                        "account proxy: operator cap reached on account {account} for worker {worker}: used {used:.3} of cap {cap:.3}, overshoot {:.3}; no further request is sent on it",
+                        (used - cap).max(0.0)
+                    ),
+                )
+                .await;
+            }
+            ProxyEvent::CredentialRejected {
+                worker,
+                run,
+                account,
+                status,
+            } => {
+                self.diagnostic(
+                    run,
+                    "warn",
+                    format!(
+                        "account proxy: the provider refused the credential of account {account} (HTTP {status}) for worker {worker}; the account is skipped and needs operator attention"
+                    ),
+                )
+                .await;
             }
             ProxyEvent::FellBack {
                 worker,
@@ -418,19 +523,14 @@ impl ProxySink for LedgerSink {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(worker);
-                let _ = self
-                    .events
-                    .emit(
-                        Some(run),
-                        Actor::Daemon,
-                        EventKind::Diagnostic {
-                            level: "warn".into(),
-                            message: format!(
-                                "account proxy: worker {worker} cannot continue in session on pool {pool} ({reason}); its task moves to another route at its next checkpoint"
-                            ),
-                        },
-                    )
-                    .await;
+                self.diagnostic(
+                    run,
+                    "warn",
+                    format!(
+                        "account proxy: worker {worker} cannot continue in session on pool {pool} ({reason}); its task moves to another route at its next checkpoint"
+                    ),
+                )
+                .await;
             }
         }
     }
@@ -447,18 +547,29 @@ struct Inner {
     client: reqwest::Client,
     /// Latest reported fraction per member (shared by every worker).
     usage: Mutex<BTreeMap<ProfileName, f64>>,
-    /// Members with a typed quota exhaustion, until when.
+    /// Members with a typed quota exhaustion or a refused credential, until when.
     hard: Mutex<BTreeMap<ProfileName, Timestamp>>,
+    /// Workers whose listener is live; a revoked worker leaves it at once.
+    bound: Mutex<HashSet<WorkerId>>,
 }
 
 struct WorkerProxy {
     inner: Arc<Inner>,
     worker: WorkerId,
     pool: PoolName,
+    harness: HarnessKind,
+    /// Set on revocation: checked before and after buffering a request and
+    /// before every upstream send, so a connection kept open across the
+    /// revocation cannot use pool credentials.
+    revoked: AtomicBool,
+    /// Bounds concurrently buffered requests.
+    permits: Arc<tokio::sync::Semaphore>,
+    /// Last fraction this worker saw per member (its quota delta base).
+    last_seen: Mutex<BTreeMap<ProfileName, f64>>,
+    cap_reported: AtomicBool,
     upstream: Url,
     token: SecretString,
     ctx: WorkerContext,
-    local_only: AtomicBool,
     attempt: Mutex<AttemptId>,
     current: Mutex<Option<ProfileName>>,
     seq: AtomicU64,
@@ -468,6 +579,23 @@ struct WorkerProxy {
 struct Bound {
     proxy: Arc<WorkerProxy>,
     task: tokio::task::JoinHandle<()>,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Bound {
+    /// Revoke: refuse every later request, stop accepting, and shut the
+    /// open connections down gracefully.
+    fn revoke(self, inner: &Inner) {
+        self.proxy.revoked.store(true, Ordering::SeqCst);
+        inner
+            .bound
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.proxy.worker);
+        let _ = self.shutdown.send(());
+        drop(self.task);
+        unregister_secret(self.proxy.token.expose());
+    }
 }
 
 /// The daemon's account proxy: one loopback listener per bound worker.
@@ -491,8 +619,7 @@ impl Drop for AccountProxy {
     fn drop(&mut self) {
         let workers = std::mem::take(&mut *self.workers.lock().unwrap_or_else(|e| e.into_inner()));
         for (_, b) in workers {
-            b.task.abort();
-            unregister_secret(b.proxy.token.expose());
+            b.revoke(&self.inner);
         }
     }
 }
@@ -513,6 +640,7 @@ impl AccountProxy {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .connect_timeout(Duration::from_secs(30))
+            .read_timeout(UPSTREAM_IDLE_TIMEOUT)
             .build()
             .map_err(|_| ProxyError::Bind("http client".into()))?;
         Ok(Self {
@@ -525,6 +653,7 @@ impl AccountProxy {
                 client,
                 usage: Mutex::new(BTreeMap::new()),
                 hard: Mutex::new(BTreeMap::new()),
+                bound: Mutex::new(HashSet::new()),
             }),
             workers: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-seams")]
@@ -572,7 +701,7 @@ impl AccountProxy {
         if !matches!(upstream.scheme(), "http" | "https") {
             return Err(ProxyError::BadUpstream);
         }
-        {
+        let harness = {
             let cfg = self.inner.config.read().await;
             let p = cfg
                 .machine
@@ -582,6 +711,7 @@ impl AccountProxy {
             if !p.in_session {
                 return Err(ProxyError::InSessionDisabled(pool.clone()));
             }
+            let mut harnesses = BTreeSet::new();
             for m in &p.members {
                 let b = cfg
                     .machine
@@ -591,8 +721,16 @@ impl AccountProxy {
                 if self.compat_of(b.harness) != ProxyCompat::Verified {
                     return Err(ProxyError::Unverified(b.harness));
                 }
+                harnesses.insert(b.harness);
             }
-        }
+            match harnesses.len() {
+                1 => harnesses
+                    .into_iter()
+                    .next()
+                    .ok_or(ProxyError::MixedHarness(pool.clone()))?,
+                _ => return Err(ProxyError::MixedHarness(pool.clone())),
+            }
+        };
         if self
             .workers
             .lock()
@@ -621,9 +759,13 @@ impl AccountProxy {
             inner: Arc::clone(&self.inner),
             worker,
             pool,
+            harness,
+            revoked: AtomicBool::new(false),
+            permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            last_seen: Mutex::new(BTreeMap::new()),
+            cap_reported: AtomicBool::new(false),
             upstream,
             token: token.clone(),
-            local_only: AtomicBool::new(ctx.local_only),
             attempt: Mutex::new(ctx.attempt.unwrap_or_default()),
             current: Mutex::new(ctx.start.clone()),
             seq: AtomicU64::new(0),
@@ -633,13 +775,30 @@ impl AccountProxy {
         let app = Router::new()
             .fallback(handle)
             .with_state(Arc::clone(&proxy));
+        let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop.await;
+                })
+                .await;
         });
+        self.inner
+            .bound
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(worker);
         self.workers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(worker, Bound { proxy, task });
+            .insert(
+                worker,
+                Bound {
+                    proxy,
+                    task,
+                    shutdown,
+                },
+            );
         Ok(ProxyHandle {
             endpoint,
             worker_token: token,
@@ -654,8 +813,7 @@ impl AccountProxy {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&worker);
         if let Some(b) = removed {
-            b.task.abort();
-            unregister_secret(b.proxy.token.expose());
+            b.revoke(&self.inner);
         }
     }
 
@@ -676,19 +834,6 @@ impl AccountProxy {
             .get(&worker)
         {
             *b.proxy.attempt.lock().unwrap_or_else(|e| e.into_inner()) = attempt;
-        }
-    }
-
-    /// Mark a bound worker's project local-only (scope narrowed during the
-    /// run): every later request is refused.
-    pub fn set_local_only(&self, worker: WorkerId, local_only: bool) {
-        if let Some(b) = self
-            .workers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&worker)
-        {
-            b.proxy.local_only.store(local_only, Ordering::SeqCst);
         }
     }
 
@@ -775,6 +920,17 @@ fn skip_request_header(name: &HeaderName) -> bool {
             | "upgrade"
             | "accept-encoding"
     )
+}
+
+/// Header names listed in `Connection` (hop-by-hop, RFC 9110 section 7.6.1).
+fn connection_named(headers: &HeaderMap) -> HashSet<HeaderName> {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|t| HeaderName::from_bytes(t.trim().as_bytes()).ok())
+        .collect()
 }
 
 fn skip_response_header(name: &HeaderName) -> bool {
@@ -878,9 +1034,10 @@ struct Buffered {
 }
 
 fn copy_response_headers(from: &HeaderMap) -> HeaderMap {
+    let hop = connection_named(from);
     let mut out = HeaderMap::new();
     for (k, v) in from {
-        if !skip_response_header(k) {
+        if !skip_response_header(k) && !hop.contains(k) {
             out.append(k.clone(), v.clone());
         }
     }
@@ -937,6 +1094,14 @@ fn label(binding: Option<&ProfileBinding>, profile: &ProfileName) -> String {
         .map_or_else(|| profile.to_string(), |a| a.to_string())
 }
 
+/// Why `view` could not produce a decision.
+enum ViewError {
+    /// The pool is gone from config.
+    NoPool,
+    /// A credential load panicked (caught on the blocking pool).
+    Panicked,
+}
+
 impl WorkerProxy {
     fn authenticated(&self, headers: &HeaderMap) -> bool {
         let presented = headers
@@ -947,11 +1112,27 @@ impl WorkerProxy {
         presented.is_some_and(|t| crate::auth::ct_eq(t, self.token.expose()))
     }
 
-    async fn view(&self) -> Option<View> {
+    /// Not revoked, and still in the proxy's live set.
+    fn live(&self) -> bool {
+        !self.revoked.load(Ordering::SeqCst)
+            && self
+                .inner
+                .bound
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&self.worker)
+    }
+
+    async fn view(&self) -> Result<View, ViewError> {
         let now = self.inner.clock.now();
         let (pool, bindings) = {
             let cfg = self.inner.config.read().await;
-            let pool = cfg.machine.account_pools.get(&self.pool)?.clone();
+            let pool = cfg
+                .machine
+                .account_pools
+                .get(&self.pool)
+                .ok_or(ViewError::NoPool)?
+                .clone();
             let bindings: BTreeMap<_, _> = pool
                 .members
                 .iter()
@@ -959,7 +1140,17 @@ impl WorkerProxy {
                 .collect();
             (pool, bindings)
         };
-        let mut creds = BTreeMap::new();
+        // Login stores are files: read them off the async threads.
+        let source = Arc::clone(&self.inner.creds);
+        let members: Vec<ProfileName> = bindings.keys().cloned().collect();
+        let loaded = tokio::task::spawn_blocking(move || {
+            members
+                .into_iter()
+                .filter_map(|m| source.load(&m).ok().map(|c| (m, c)))
+                .collect::<BTreeMap<_, _>>()
+        })
+        .await
+        .map_err(|_| ViewError::Panicked)?;
         let mut valid = BTreeSet::new();
         let mut cooling = BTreeSet::new();
         let hard = self
@@ -969,11 +1160,8 @@ impl WorkerProxy {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         for (m, b) in &bindings {
-            if let Ok(c) = self.inner.creds.load(m) {
-                if c.is_valid_at(now) {
-                    valid.insert(m.clone());
-                }
-                creds.insert(m.clone(), c);
+            if loaded.get(m).is_some_and(|c| c.is_valid_at(now)) {
+                valid.insert(m.clone());
             }
             if !self.inner.health.is_available(&bucket_of(b))
                 || hard.get(m).is_some_and(|t| *t > now)
@@ -987,10 +1175,10 @@ impl WorkerProxy {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        Some(View {
+        Ok(View {
             pool,
             bindings,
-            creds,
+            creds: loaded,
             valid,
             cooling,
             usage,
@@ -1012,14 +1200,29 @@ impl WorkerProxy {
         }
     }
 
+    /// Whether `member`'s reported usage reached its operator cap.
+    fn at_cap(view: &View, member: &ProfileName) -> Option<(f64, f64)> {
+        let b = view.bindings.get(member)?;
+        b.usage_cap?;
+        let used = *view.usage.get(member)?;
+        let cap = b.effective_cap();
+        (used >= cap).then_some((used, cap))
+    }
+
     /// Record what a response says about `member`.
     async fn observe(&self, view: &View, member: &ProfileName, headers: &HeaderMap, status: u16) {
         let now = self.inner.clock.now();
         let used = usage_fraction(headers);
         let delta = used.map(|u| {
-            let prev = self
-                .inner
+            self.inner
                 .usage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(member.clone(), u);
+            // The growth since this worker last saw the member. Other
+            // workers on the same account in between make it approximate.
+            let prev = self
+                .last_seen
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(member.clone(), u);
@@ -1064,6 +1267,15 @@ impl WorkerProxy {
             .await;
     }
 
+    /// Skip `member` until `until` (proxy-local).
+    fn skip_member(&self, member: &ProfileName, until: Timestamp) {
+        self.inner
+            .hard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(member.clone(), until);
+    }
+
     /// A typed quota exhaustion on `member`: no new request goes to it
     /// until the provider's reset (or the minimum cooldown), and the bucket
     /// cools down for every route.
@@ -1075,11 +1287,7 @@ impl WorkerProxy {
             .and_then(|v| parse_retry_after(v, now));
         let until = retry_after
             .unwrap_or_else(|| now.add(Duration::from_secs(self.ctx.policy.min_cooldown_seconds)));
-        self.inner
-            .hard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(member.clone(), until);
+        self.skip_member(member, until);
         if let Some(b) = view.bindings.get(member) {
             let incident = IncidentReport::new(
                 FailureClass::QuotaExhausted,
@@ -1098,21 +1306,55 @@ impl WorkerProxy {
         }
     }
 
+    /// The upstream refused `member`'s credential: skip it for the minimum
+    /// cooldown (never refreshed) and tell the operator. Not a quota
+    /// incident, and never relayed as an auth error for another account.
+    async fn mark_refused(&self, view: &View, member: &ProfileName, status: u16) {
+        let now = self.inner.clock.now();
+        self.skip_member(
+            member,
+            now.add(Duration::from_secs(self.ctx.policy.min_cooldown_seconds)),
+        );
+        self.inner
+            .sink
+            .record(ProxyEvent::CredentialRejected {
+                worker: self.worker,
+                run: self.ctx.run,
+                account: label(view.bindings.get(member), member),
+                status,
+            })
+            .await;
+    }
+
     async fn serve(self: Arc<Self>, req: Request) -> Response {
-        if !self.authenticated(req.headers()) {
+        if !self.live() || !self.authenticated(req.headers()) {
             return generic(
                 StatusCode::UNAUTHORIZED,
                 "authentication_error",
                 "account proxy: authentication failed",
             );
         }
-        if self.local_only.load(Ordering::SeqCst) {
+        if self.ctx.local_only {
             return generic(
                 StatusCode::FORBIDDEN,
                 "permission_error",
                 "account proxy: not available for this project",
             );
         }
+        if !endpoint_allowed(self.harness, req.method().as_str(), req.uri().path()) {
+            return generic(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "account proxy: endpoint not allowed",
+            );
+        }
+        let Ok(_permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+            return generic(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "account proxy: too many concurrent requests",
+            );
+        };
         let (parts, body) = req.into_parts();
         let Ok(bytes) = axum::body::to_bytes(body, MAX_REQUEST_BYTES).await else {
             return generic(
@@ -1123,12 +1365,18 @@ impl WorkerProxy {
         };
         let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let url = format!("{}{}", self.upstream.as_str().trim_end_matches('/'), path);
+        let hop = connection_named(&parts.headers);
         let mut exhausted = false;
         let mut retried = false;
         let mut last_429: Option<Buffered> = None;
         loop {
-            let Some(view) = self.view().await else {
-                return unavailable();
+            let view = match self.view().await {
+                Ok(v) => v,
+                Err(ViewError::NoPool) => return unavailable(),
+                Err(ViewError::Panicked) => {
+                    tracing::warn!(worker = %self.worker, "account proxy credential load panicked");
+                    return upstream_failed();
+                }
             };
             let secrets: Vec<&str> = view
                 .creds
@@ -1158,6 +1406,13 @@ impl WorkerProxy {
                     *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(next.clone());
                     if let Some(old) = &current {
                         tracing::info!(worker = %self.worker, from = %old, to = %next, "account proxy switched member");
+                        let reason = if exhausted {
+                            "provider refused the account"
+                        } else if Self::at_cap(&view, old).is_some() {
+                            "operator cap"
+                        } else {
+                            "switch point reached or member unavailable"
+                        };
                         self.inner
                             .sink
                             .record(ProxyEvent::Switched {
@@ -1165,11 +1420,7 @@ impl WorkerProxy {
                                 run: self.ctx.run,
                                 from: label(view.bindings.get(old), old),
                                 to: label(view.bindings.get(&next), &next),
-                                reason: if exhausted {
-                                    "provider reported quota exhaustion".into()
-                                } else {
-                                    "switch point reached or member unavailable".into()
-                                },
+                                reason: reason.into(),
                             })
                             .await;
                     }
@@ -1181,22 +1432,41 @@ impl WorkerProxy {
                         return b.into_response(&secrets);
                     }
                     // Never drop work: a turn in flight finishes on the
-                    // current member while its credential works and the
-                    // provider has not refused it; the scheduler moves the
-                    // task at the turn's end.
-                    let now = self.inner.clock.now();
-                    let hard = current.as_ref().is_some_and(|c| {
-                        self.inner
-                            .hard
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(c)
-                            .is_some_and(|t| *t > now)
-                    });
-                    match current {
-                        Some(c) if view.valid.contains(&c) && !hard => c,
-                        _ => return unavailable(),
+                    // current member when only the pool threshold was
+                    // reached. At its operator cap, after a provider
+                    // refusal, or with an invalid credential, the request
+                    // is refused and the scheduler hands the work over
+                    // through the checkpointed path (spec 7.8, 7.9).
+                    let Some(c) = current else {
+                        return unavailable();
+                    };
+                    if let Some((used, cap)) = Self::at_cap(&view, &c) {
+                        if !self.cap_reported.swap(true, Ordering::SeqCst) {
+                            self.inner
+                                .sink
+                                .record(ProxyEvent::CapReached {
+                                    worker: self.worker,
+                                    run: self.ctx.run,
+                                    account: label(view.bindings.get(&c), &c),
+                                    used,
+                                    cap,
+                                })
+                                .await;
+                        }
+                        return unavailable();
                     }
+                    let now = self.inner.clock.now();
+                    let hard = self
+                        .inner
+                        .hard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&c)
+                        .is_some_and(|t| *t > now);
+                    if exhausted || hard || !view.valid.contains(&c) {
+                        return unavailable();
+                    }
+                    c
                 }
             };
             let Some(cred) = view
@@ -1212,7 +1482,7 @@ impl WorkerProxy {
                 .request(parts.method.clone(), &url)
                 .body(bytes.clone());
             for (k, v) in &parts.headers {
-                if !skip_request_header(k) {
+                if !skip_request_header(k) && !hop.contains(k) {
                     rb = rb.header(k, v);
                 }
             }
@@ -1233,9 +1503,17 @@ impl WorkerProxy {
             };
             value.set_sensitive(true);
             rb = rb.header(name, value);
-            let resp = match rb.send().await {
-                Ok(r) => r,
-                Err(_) => {
+            // Revoked while the request was buffered or being decided.
+            if !self.live() {
+                return generic(
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    "account proxy: authentication failed",
+                );
+            }
+            let resp = match tokio::time::timeout(UPSTREAM_IDLE_TIMEOUT, rb.send()).await {
+                Ok(Ok(r)) => r,
+                _ => {
                     tracing::warn!(worker = %self.worker, member = %member, "account proxy upstream unreachable");
                     return upstream_failed();
                 }
@@ -1245,6 +1523,20 @@ impl WorkerProxy {
             self.observe(&view, &member, &headers, status.as_u16())
                 .await;
             tracing::debug!(worker = %self.worker, member = %member, status = status.as_u16(), "account proxy request served");
+            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                // Nothing reached the worker yet: skip the member and try
+                // the next one once. An auth error is never relayed: the
+                // harness would charge it to its launch account.
+                let _ = read_capped(resp).await;
+                self.mark_refused(&view, &member, status.as_u16()).await;
+                if !retried {
+                    retried = true;
+                    exhausted = true;
+                    continue;
+                }
+                self.report_fallback(FallbackReason::NoEligibleMember).await;
+                return unavailable();
+            }
             if status == StatusCode::TOO_MANY_REQUESTS {
                 let body = read_capped(resp).await;
                 let typed = typed_quota(&headers, &body, self.inner.clock.now());

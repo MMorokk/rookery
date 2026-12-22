@@ -8773,6 +8773,7 @@ mod usage_settlement {
             attempt: None,
             session_id: None,
             session_totals: None,
+            account_quota_bp: None,
         }
     }
 

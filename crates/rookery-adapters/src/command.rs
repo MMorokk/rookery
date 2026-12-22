@@ -162,6 +162,26 @@ impl NativeAdapter {
 /// values `CommandSpec`'s `Debug` never prints, never into argv. Only native
 /// runtimes can reach a loopback listener, and only harnesses with a
 /// documented base-URL override are mapped (live gate unverified).
+/// `http://<loopback ip>:<port>` with no user info, path, query or fragment.
+fn loopback_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw) else {
+        return false;
+    };
+    let loopback = match u.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    u.scheme() == "http"
+        && loopback
+        && u.port().is_some()
+        && u.username().is_empty()
+        && u.password().is_none()
+        && matches!(u.path(), "" | "/")
+        && u.query().is_none()
+        && u.fragment().is_none()
+}
+
 fn proxy_env(
     harness: H,
     runtime: RuntimeKind,
@@ -169,10 +189,7 @@ fn proxy_env(
     args: &mut Vec<String>,
     env: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    if runtime != RuntimeKind::Native
-        || !(proxy.base_url.starts_with("http://127.0.0.1:")
-            || proxy.base_url.starts_with("http://[::1]:"))
-    {
+    if runtime != RuntimeKind::Native || !loopback_url(&proxy.base_url) {
         return Err(error(F::UnsupportedCapability));
     }
     match harness {
@@ -265,9 +282,18 @@ mod tests {
     fn proxy_refused_off_loopback_in_containers_and_for_unmapped_harnesses() {
         let mut far = endpoint();
         far.base_url = "http://10.0.0.2:40123".into();
+        let mut userinfo = endpoint();
+        userinfo.base_url = "http://127.0.0.1:80@evil.example:40123".into();
+        let mut creds = endpoint();
+        creds.base_url = "http://user:pw@127.0.0.1:40123".into();
+        let mut lookalike = endpoint();
+        lookalike.base_url = "http://127.0.0.1.evil.example:40123".into();
         for (h, rt, p) in [
             (H::ClaudeCode, RuntimeKind::Oci, endpoint()),
             (H::ClaudeCode, RuntimeKind::Native, far),
+            (H::ClaudeCode, RuntimeKind::Native, userinfo),
+            (H::ClaudeCode, RuntimeKind::Native, creds),
+            (H::ClaudeCode, RuntimeKind::Native, lookalike),
             (H::Antigravity, RuntimeKind::Native, endpoint()),
             (H::QwenCode, RuntimeKind::Native, endpoint()),
         ] {

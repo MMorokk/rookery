@@ -34,8 +34,10 @@ use rookery_store::SqliteStore;
 use tempfile::TempDir;
 use url::Url;
 
-const CANARY: &str = "sk-ant-oat01-CANARY0123456789abcdefCANARY";
-const CRED_B: &str = "sk-ant-oat01-memberB0123456789abcdefBBBB";
+// Ordinary words: no redaction rule matches these, and they are never
+// registered with the redactor, so only "never emitted" keeps them out.
+const CANARY: &str = "lanternharbormeadowcanyonwillowpebblecanaryalpha";
+const CRED_B: &str = "orchardriverbasaltcedarfernquarrymemberbravo";
 
 fn p(s: &str) -> ProfileName {
     ProfileName::new(s).unwrap()
@@ -82,6 +84,8 @@ struct UpstreamState {
     seen: Mutex<Vec<String>>,
     /// Scripted replies per credential; the last one repeats.
     script: Mutex<HashMap<String, VecDeque<Reply>>>,
+    /// Header names of every request, in order.
+    header_names: Mutex<Vec<Vec<String>>>,
 }
 
 impl UpstreamState {
@@ -105,6 +109,12 @@ async fn upstream_handler(State(s): State<Arc<UpstreamState>>, req: Request) -> 
         .to_owned();
     let cred = auth.strip_prefix("Bearer ").unwrap_or("").to_owned();
     s.seen.lock().unwrap().push(cred.clone());
+    s.header_names.lock().unwrap().push(
+        req.headers()
+            .keys()
+            .map(|k| k.as_str().to_owned())
+            .collect(),
+    );
     let reply = {
         let mut script = s.script.lock().unwrap();
         match script.get_mut(&cred) {
@@ -359,7 +369,7 @@ async fn ap02_threshold_switches_member_same_session() {
         .map(|r| {
             (
                 r.route.as_ref().unwrap().to_string(),
-                r.quota_units.unwrap(),
+                r.account_quota_bp.unwrap(),
             )
         })
         .collect();
@@ -367,6 +377,7 @@ async fn ap02_threshold_switches_member_same_session() {
         by_route,
         BTreeMap::from([("route-a".into(), 150), ("route-b".into(), 200)])
     );
+    assert!(rows.iter().all(|r| r.quota_units.is_none()));
     assert!(rows
         .iter()
         .all(|r| r.input_tokens.is_none() && r.spend.is_none()));
@@ -537,13 +548,8 @@ async fn ap05_rejects_local_only_project() {
         .await
         .unwrap_err();
     assert_eq!(err, ProxyError::LocalOnly);
-    // Scope narrowed after binding: every request is refused.
-    e.up.script(CANARY, vec![ok(None)]);
-    let w = WorkerId::new();
-    let h = e.bind(w).await;
-    e.proxy.set_local_only(w, true);
-    assert_eq!(call(&h).await.status, 403);
-    assert!(e.up.seen().is_empty());
+    // Scope narrowing mid-run is covered by tier1_pool and the bind check:
+    // the policy is a run-start snapshot (set_local_only was removed).
 }
 
 #[tokio::test]
@@ -760,5 +766,252 @@ fn tier1_pool_applies_only_to_verified_native_pooled_non_local_workers() {
             verified
         ),
         None
+    );
+}
+
+// ---- fix round 1 ------------------------------------------------------------------
+
+#[tokio::test]
+async fn revoke_closes_kept_alive_connections() {
+    let e = env().await;
+    e.up.script(CANARY, vec![ok(None)]);
+    let w = WorkerId::new();
+    let h = e.bind(w).await;
+    let client = reqwest::Client::new();
+    let bearer = format!("Bearer {}", h.worker_token.expose());
+    let go = || {
+        client
+            .post(format!("http://{}/v1/messages", h.endpoint))
+            .header("authorization", bearer.clone())
+            .body("{}")
+            .send()
+    };
+    let first = go().await.unwrap();
+    assert_eq!(first.status().as_u16(), 200);
+    // Read the body so the connection goes back to the client's pool.
+    first.text().await.unwrap();
+    e.proxy.unbind_worker(w);
+    // The same client reuses its kept-alive connection: the revoked token
+    // must not reach the upstream again.
+    // An error means the listener closed the connection.
+    if let Ok(r) = go().await {
+        assert_eq!(r.status().as_u16(), 401);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(e.up.seen(), [CANARY]);
+}
+
+#[tokio::test]
+async fn only_allowlisted_endpoints_are_relayed() {
+    let e = env().await;
+    e.up.script(CANARY, vec![ok(None)]);
+    let h = e.bind(WorkerId::new()).await;
+    let bearer = format!("Bearer {}", h.worker_token.expose());
+    let client = reqwest::Client::new();
+    for (method, path) in [
+        (reqwest::Method::GET, "/v1/messages"),
+        (reqwest::Method::POST, "/v1/files"),
+        (reqwest::Method::POST, "/v1/organizations/usage"),
+        (reqwest::Method::DELETE, "/v1/messages/count_tokens"),
+    ] {
+        let r = client
+            .request(method.clone(), format!("http://{}{path}", h.endpoint))
+            .header("authorization", &bearer)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 403, "{method} {path}");
+    }
+    assert!(e.up.seen().is_empty());
+    for path in ["/v1/messages?beta=true", "/v1/messages/count_tokens"] {
+        let r = client
+            .post(format!("http://{}{path}", h.endpoint))
+            .header("authorization", &bearer)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn ap06_cap_reached_without_eligible_member_refuses_and_hands_off() {
+    let e = env_with(Some(0.9), true).await;
+    // Member B is unavailable (no credential).
+    e.creds.set(&p("b"), CRED_B, Some(e.clock.now()));
+    e.up.script(CANARY, vec![ok(Some(0.9))]);
+    let w = WorkerId::new();
+    let h = e.bind(w).await;
+    assert_eq!(call(&h).await.status, 200);
+    // At the cap with nowhere to go: refused, not served past the cap.
+    assert_eq!(call(&h).await.status, 503);
+    assert_eq!(e.up.seen(), [CANARY]);
+    assert!(e.fallbacks.lock().unwrap().contains(&w));
+    let caps: Vec<_> = e
+        .sink
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|ev| match ev {
+            ProxyEvent::CapReached { account, cap, .. } => Some((account.clone(), *cap)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(caps, [("acct-a".to_string(), 0.9)]);
+
+    // The plain pool threshold (no cap) still finishes the turn on the
+    // current member.
+    let e = env().await;
+    e.creds.set(&p("b"), CRED_B, Some(e.clock.now()));
+    e.up.script(CANARY, vec![ok(Some(0.985))]);
+    let h = e.bind(WorkerId::new()).await;
+    assert_eq!(call(&h).await.status, 200);
+    assert_eq!(call(&h).await.status, 200);
+    assert_eq!(e.up.seen(), [CANARY, CANARY]);
+
+    // A cap switch says so.
+    let e = env_with(Some(0.9), true).await;
+    e.up.script(CANARY, vec![ok(Some(0.9))]);
+    e.up.script(CRED_B, vec![ok(None)]);
+    let h = e.bind(WorkerId::new()).await;
+    call(&h).await;
+    call(&h).await;
+    let reasons: Vec<_> = e
+        .sink
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|ev| match ev {
+            ProxyEvent::Switched { reason, .. } => Some(reason.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons, ["operator cap"]);
+}
+
+#[tokio::test]
+async fn quota_delta_is_per_worker_and_member() {
+    let e = env().await;
+    e.up.script(CANARY, vec![ok(Some(0.50)), ok(Some(0.60)), ok(Some(0.70))]);
+    let (w1, w2) = (WorkerId::new(), WorkerId::new());
+    let h1 = e.bind(w1).await;
+    let h2 = e.bind(w2).await;
+    call(&h1).await; // w1 first sees 0.50
+    call(&h2).await; // w2 first sees 0.60 (a level, no delta)
+    call(&h1).await; // w1 sees 0.70: its own growth since 0.50
+    let rows = e.store.list_usage(e.run).await.unwrap();
+    let by_worker: Vec<_> = rows
+        .iter()
+        .map(|r| (r.worker_id.unwrap(), r.account_quota_bp.unwrap()))
+        .collect();
+    assert_eq!(by_worker, [(w1, 2000)]);
+}
+
+#[tokio::test]
+async fn auth_rejected_member_is_skipped_and_auth_error_never_relayed() {
+    let mut denied = ok(None);
+    denied.status = 401;
+    denied.body = r#"{"type":"error","error":{"type":"authentication_error"}}"#.into();
+    let e = env().await;
+    e.up.script(CANARY, vec![denied.clone()]);
+    let mut b = ok(None);
+    b.body = "served-by-b".into();
+    e.up.script(CRED_B, vec![b]);
+    let w = WorkerId::new();
+    let h = e.bind(w).await;
+    let got = call(&h).await;
+    assert_eq!((got.status, got.body.as_str()), (200, "served-by-b"));
+    assert_eq!(e.up.seen(), [CANARY, CRED_B]);
+    let rejected = e
+        .sink
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|ev| matches!(ev, ProxyEvent::CredentialRejected { account, .. } if account == "acct-a"))
+        .count();
+    assert_eq!(rejected, 1);
+
+    // Both refused: the worker gets a generic 503, never the upstream 401,
+    // so no AuthRequired lands on the launch route for another account.
+    let e = env().await;
+    let mut forbidden = denied.clone();
+    forbidden.status = 403;
+    e.up.script(CANARY, vec![denied]);
+    e.up.script(CRED_B, vec![forbidden]);
+    let w = WorkerId::new();
+    let h = e.bind(w).await;
+    let got = call(&h).await;
+    assert_eq!(got.status, 503);
+    assert!(!got.body.contains("authentication_error"));
+    assert_eq!(e.up.seen(), [CANARY, CRED_B]);
+    assert!(e.fallbacks.lock().unwrap().contains(&w));
+}
+
+#[tokio::test]
+async fn connection_named_hop_headers_are_stripped() {
+    let e = env().await;
+    e.up.script(CANARY, vec![ok(None)]);
+    let h = e.bind(WorkerId::new()).await;
+    let r = reqwest::Client::new()
+        .post(format!("http://{}/v1/messages", h.endpoint))
+        .header(
+            "authorization",
+            format!("Bearer {}", h.worker_token.expose()),
+        )
+        .header("connection", "keep-alive, x-hop-secret")
+        .header("x-hop-secret", "1")
+        .header("anthropic-version", "2023-06-01")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let names = e.up.header_names.lock().unwrap()[0].clone();
+    assert!(names.contains(&"anthropic-version".to_string()));
+    assert!(!names.contains(&"x-hop-secret".to_string()));
+}
+
+#[tokio::test]
+async fn revoke_stops_a_request_already_in_flight() {
+    let e = env().await;
+    e.up.script(CANARY, vec![ok(None)]);
+    let w = WorkerId::new();
+    let h = e.bind(w).await;
+    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let body = futures::stream::unfold(Some(wait), |w| async move {
+        let w = w?;
+        let _ = w.await;
+        Some((
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{}")),
+            None,
+        ))
+    });
+    let url = format!("http://{}/v1/messages", h.endpoint);
+    let bearer = format!("Bearer {}", h.worker_token.expose());
+    let pending = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(url)
+            .header("authorization", bearer)
+            .body(reqwest::Body::wrap_stream(body))
+            .send()
+            .await
+            .map(|r| r.status().as_u16())
+    });
+    // The request was authenticated and is uploading its body when the
+    // worker is revoked.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    e.proxy.unbind_worker(w);
+    let _ = release.send(());
+    let status = pending.await.unwrap();
+    assert!(status.as_ref().map_or(true, |s| *s == 401), "{status:?}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        e.up.seen().is_empty(),
+        "a revoked token reached the upstream"
     );
 }

@@ -303,6 +303,12 @@ pub struct UsageRecord {
     /// persisted high-water mark of a cumulative counter).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_totals: Option<crate::budget::UsageVector>,
+    /// Growth of the serving account's reported quota window, in basis
+    /// points, as the account proxy observed it (spec 7.7 tier 1). Its own
+    /// dimension: never `quota_units`, never counted by preflight or
+    /// quota holds. Approximate when several workers share the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_quota_bp: Option<u64>,
 }
 
 #[cfg(test)]

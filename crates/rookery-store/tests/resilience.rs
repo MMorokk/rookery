@@ -135,6 +135,7 @@ fn usage(run: RunId) -> UsageRecord {
         attempt: None,
         session_id: None,
         session_totals: None,
+        account_quota_bp: None,
     }
 }
 

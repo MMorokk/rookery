@@ -73,16 +73,25 @@ feature.
   - `in_session = false`
   - any member whose harness is not `Verified`
   - an upstream that is not http(s)
+  - a pool whose members use different harnesses
   - a worker that is already bound
 - Each bound worker gets its own listener on `127.0.0.1:0`. Its token is
   `rkp_` followed by 256 random bits. The token is registered with the
   process-wide redactor while the worker is bound.
-- `unbind_worker` stops the listener and unregisters the token. It runs
-  from `Scheduler::revoke_worker_access`, the single path that revokes a
-  worker's credentials.
+- `unbind_worker` revokes a worker. It sets the worker's `revoked` flag,
+  removes it from the live set, unregisters the token and shuts the
+  listener down gracefully, so open keep-alive connections close. Every
+  request checks the flag and the live set before buffering and again
+  right before the upstream send, so a connection kept open across the
+  revocation gets a `401` and never reaches the upstream. It runs from
+  `Scheduler::revoke_worker_access`, the single path that revokes a
+  worker's credentials. The scheduler binds the proxy last, right before
+  `adapter.start`, so no early return can leak a listener.
 - `set_attempt(worker, settle_key)` is called once the launch's settlement
   key exists.
-- `set_local_only(worker, true)` refuses every later request.
+- There is no mid-run local-only switch. The run's policy is a snapshot
+  taken at run start; `tier1_pool`, the bind check and the per-request
+  check of the bound context cover local-only projects.
 - `tier1_pool(machine, profile, harness, runtime, local_only, compat)`
   returns the pool only when all of these hold:
   - The harness is `Verified`.
@@ -97,15 +106,26 @@ feature.
    `x-api-key: <token>` with a constant-time compare. A missing or wrong
    token gets a generic `401`.
 2. A local-only project gets a generic `403`.
-3. The body is buffered, at most 32 MiB, so that the proxy can retry once.
+3. Only the endpoints in `PROXY_ENDPOINTS` are relayed (method and exact
+   path; a query string is allowed). Anything else gets a generic `403` and
+   never reaches the upstream:
+   - Claude Code: `POST /v1/messages`, `POST /v1/messages/count_tokens`.
+   - Codex: `POST /responses` (relative to `openai_base_url`, whose
+     upstream is `https://api.openai.com/v1`).
+   At most 16 requests per worker are buffered at once; more get a generic
+   `503`. The upstream response head and each later read time out after
+   300 s (`502`).
+4. The body is buffered, at most 32 MiB, so that the proxy can retry once.
 4. The proxy picks a member with `choose_member`. The inputs are:
-   - every member's credential, loaded fresh for each request
+   - every member's credential, loaded fresh for each request on the
+     blocking thread pool (a panic there becomes a generic `502`)
    - cooling, from the health registry (`is_available` on the member's
      account bucket) plus the proxy's own record of typed exhaustions
    - the shared map of usage fractions
 5. The proxy forwards the request:
    - It copies the method, path and query to the upstream.
-   - It copies every header except hop-by-hop headers, `host`, the
+   - It copies every header except hop-by-hop headers (including every
+     header named in `Connection`, in both directions), `host`, the
      worker's `authorization`, `x-api-key` and `proxy-authorization`,
      `content-length`, and `accept-encoding`. Dropping `accept-encoding`
      keeps error bodies identity-encoded so they can be scrubbed.
@@ -131,7 +151,14 @@ feature.
    - A plain throttle is passed through and not retried.
    - When the retry also fails, or when no member remains, the upstream
      `429` goes back to the worker.
-8. Any other `4xx` or `5xx` is buffered and returned. Before that, every
+8. An upstream `401` or `403` is buffered before any byte reaches the
+   worker. The member is skipped for `min_cooldown_seconds` (never
+   refreshed), `ProxyEvent::CredentialRejected` becomes a warning
+   diagnostic, and the request is retried **once** on the next member.
+   When that also fails, the worker gets a generic `503`, never the
+   upstream auth error: the harness would otherwise report `AuthRequired`
+   against its launch route for another account's credential.
+   Any other `4xx` or `5xx` is buffered and returned. Before that, every
    loaded credential and the worker token are replaced with `[redacted]`.
 9. A `2xx` response is streamed through unchanged. Once streaming begins,
    nothing is retried. A stream that breaks mid-way reaches the worker as
@@ -140,11 +167,16 @@ feature.
     - The proxy emits `ProxyEvent::FellBack` once per worker. `LedgerSink`
       flags the worker in `Scheduler::proxy_fallbacks` and emits a warning
       diagnostic.
-    - If the current member's credential is still valid and the provider
-      has not refused it, the in-flight turn finishes on that member and
-      may overshoot slightly (spec 7.8). Otherwise the worker gets a
+    - If the current member reached its operator cap (`effective_cap`),
+      the request is refused with a generic `503` (spec 7.8, "checks
+      before every request"). `ProxyEvent::CapReached` becomes a warning
+      diagnostic with the overshoot, once per worker.
+    - If only the pool threshold was reached, the current member's
+      credential is still valid and the provider has not refused it, the
+      in-flight turn finishes on that member. Otherwise the worker gets a
       generic `503`, its harness reports an error, and the normal
       checkpointed failure path runs.
+    - A switch the cap triggered carries the reason "operator cap".
     - At the end of the turn the scheduler sets `handoff_due`, and the
       spec 7.9 handoff runs.
 11. A panic in the handler is caught. The worker gets a generic `502` and
@@ -160,9 +192,13 @@ never contain credentials, header values or upstream error text.
   `RuntimeRecordStore::record_usage_once`.
   - The key is `UsageKey { attempt: <launch settle key>, provider_event:
     "proxy:<worker>:<seq>" }`.
-  - The row carries only `quota_units`: the growth, in basis points, of
-    the serving member's reported quota fraction since the proxy last saw
-    that member.
+  - The row carries only `account_quota_bp`, its own dimension: the
+    growth, in basis points, of the serving member's reported quota
+    fraction since this worker last saw that member. Preflight and quota
+    holds never read it (they read `quota_units`). The fraction is an
+    account-wide level, so when several workers share one account each
+    worker's delta also contains the others' growth in between:
+    attribution is approximate.
   - The row's `route` is the member's route on the launch model, so the
     usage is attributed to the account that served it.
   - Rows with zero growth are not written.
@@ -284,6 +320,8 @@ request header that carries a credential.
    - `OPENAI_API_KEY` and `tokens.*` in `auth.json`.
 8. **Record and decide.** Update this file, `PROXY_COMPAT`,
    `usage_fraction`, `typed_quota` and `LoginStoreSource` to the confirmed
+   facts, and extend `PROXY_ENDPOINTS` with every endpoint the recorder saw
+   the harness call (the table only lists the documented inference paths).
    facts. Mark a harness `Verified` only if steps 3–7 all pass for it.
    Then add the login-directory machine-config field and install the
    proxy in `DaemonState`.
