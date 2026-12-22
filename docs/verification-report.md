@@ -7,7 +7,7 @@ A passing component check does not establish a live provider result.
 Run Rust commands from the repository root with `nix-shell --run` and
 `CARGO_BUILD_JOBS=3`. Run one Cargo command at a time. The integrated checkout passed
 `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
-and `cargo test --workspace --locked` (195 passed, two opt-in tests skipped by default and passed separately).
+and `cargo test --workspace --locked` (557 passed in 43 suites, 2 ignored, after the final-review fixes of 2026-12-22; the two opt-in tests are skipped by default and passed separately).
 `./dashboard/build.sh` built the web client and `cd dashboard && npm test` passed 19 tests.
 After building the assets, `cargo test --locked -p rookery-server --features embed-dashboard --test api_and_broker` passed seven tests.
 

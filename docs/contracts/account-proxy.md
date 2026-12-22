@@ -116,13 +116,13 @@ feature.
    `503`. The upstream response head and each later read time out after
    300 s (`502`).
 4. The body is buffered, at most 32 MiB, so that the proxy can retry once.
-4. The proxy picks a member with `choose_member`. The inputs are:
+5. The proxy picks a member with `choose_member`. The inputs are:
    - every member's credential, loaded fresh for each request on the
      blocking thread pool (a panic there becomes a generic `502`)
    - cooling, from the health registry (`is_available` on the member's
      account bucket) plus the proxy's own record of typed exhaustions
    - the shared map of usage fractions
-5. The proxy forwards the request:
+6. The proxy forwards the request:
    - It copies the method, path and query to the upstream.
    - It copies every header except hop-by-hop headers (including every
      header named in `Connection`, in both directions), `host`, the
@@ -131,14 +131,14 @@ feature.
      keeps error bodies identity-encoded so they can be scrubbed.
    - It adds the member's credential as one sensitive header value.
    - The HTTP client follows no redirects and ignores `HTTP(S)_PROXY`.
-6. On every response, the proxy reads the member's usage fraction from the
+7. On every response, the proxy reads the member's usage fraction from the
    headers (see below). It then:
    - updates the usage map
    - calls `Registry::observe_usage`
    - calls `record_threshold` at or above the switch point, so tier 2
      routing avoids the member too
    - emits `ProxyEvent::Served`
-7. A `429` is buffered (at most 256 KiB) before any byte reaches the
+8. A `429` is buffered (at most 256 KiB) before any byte reaches the
    worker.
    - It is a typed quota exhaustion if either holds:
      - `rookery_adapters::classify_error` returns `QuotaExhausted` with
@@ -151,7 +151,7 @@ feature.
    - A plain throttle is passed through and not retried.
    - When the retry also fails, or when no member remains, the upstream
      `429` goes back to the worker.
-8. An upstream `401` or `403` is buffered before any byte reaches the
+9. An upstream `401` or `403` is buffered before any byte reaches the
    worker. The member is skipped for `min_cooldown_seconds` (never
    refreshed), `ProxyEvent::CredentialRejected` becomes a warning
    diagnostic, and the request is retried **once** on the next member.
@@ -160,10 +160,10 @@ feature.
    against its launch route for another account's credential.
    Any other `4xx` or `5xx` is buffered and returned. Before that, every
    loaded credential and the worker token are replaced with `[redacted]`.
-9. A `2xx` response is streamed through unchanged. Once streaming begins,
+10. A `2xx` response is streamed through unchanged. Once streaming begins,
    nothing is retried. A stream that breaks mid-way reaches the worker as
    a broken stream.
-10. When `choose_member` returns `FallBackToRoute`:
+11. When `choose_member` returns `FallBackToRoute`:
     - The proxy emits `ProxyEvent::FellBack` once per worker. `LedgerSink`
       flags the worker in `Scheduler::proxy_fallbacks` and emits a warning
       diagnostic.
@@ -179,7 +179,7 @@ feature.
     - A switch the cap triggered carries the reason "operator cap".
     - At the end of the turn the scheduler sets `handoff_due`, and the
       spec 7.9 handoff runs.
-11. A panic in the handler is caught. The worker gets a generic `502` and
+12. A panic in the handler is caught. The worker gets a generic `502` and
     the log gets one warning line with no payload.
 
 Errors the proxy creates are JSON with a fixed message, in the form
@@ -322,9 +322,22 @@ request header that carries a credential.
    `usage_fraction`, `typed_quota` and `LoginStoreSource` to the confirmed
    facts, and extend `PROXY_ENDPOINTS` with every endpoint the recorder saw
    the harness call (the table only lists the documented inference paths).
-   facts. Mark a harness `Verified` only if steps 3–7 all pass for it.
-   Then add the login-directory machine-config field and install the
-   proxy in `DaemonState`.
+   Mark a harness `Verified` only if steps 3–7 all pass for it **and** the
+   blocking prerequisites below are fixed in the same change. Then add the
+   login-directory machine-config field and install the proxy in
+   `DaemonState`.
+
+   Blocking prerequisites (final review, 2026-12-22), fixed before any
+   harness is marked `Verified` or the proxy is installed:
+   - **403 handling.** An upstream `403` is treated as a credential failure
+     and puts a pool-wide cooldown on the member (Task 9 deferred). A `403`
+     can also be a per-request or per-model denial; classify it like the
+     adapters do and cool down only what failed.
+   - **Per-request login-store reads.** `view()` reads every member's login
+     store from disk on every request (M4); cache it with change detection.
+   - **Codex quota classification.** `typed_quota` classifies with
+     `HarnessKind::ClaudeCode` even for Codex members (M4); use the member's
+     harness.
 9. **Not checkable on one account.** A switch between two accounts of one
    provider (AP-02 live) needs a second account. It stays "live gate
    unverified" until one is available.

@@ -77,7 +77,20 @@ replacement, usage settlement, efficiency profiles and the criteria ledger
 build on it. See ADR 0016 and 0017, `docs/contracts/resilience.md` and
 `docs/contracts/account-proxy.md`.
 
-- `resilience.enabled` defaults to false. With it off, behaviour is unchanged.
+- `resilience.enabled` defaults to false. With it off, quota and pause
+  routing is unchanged (a failed route pauses its task, nothing falls back),
+  but these default-path behaviours did change (see the README):
+  - checkpoint stop hands every live writer over through the fenced recovery
+    transaction and resumes it on `rookery resume`; a credential-shaped or
+    over-cap checkpoint quarantines the task, with the operator exits
+    `recovery resume --continue-in-place` and `--discard-work` (R28, ADR 0018);
+  - High and Critical tasks get an automatic independent review (R37);
+  - metered turns without a reported cost are charged an estimated spend, and
+    spend over the API limit rejects metered routes (R31, R33);
+  - a `usage_cap` blocks its account while usage is unknown, which it always
+    is with the shipped adapters (or is never enforced with
+    `allow_unknown_usage`); a startup warning names each such binding;
+  - a configured pool rotates within the pool on the same model (tier 2, R21).
   Account pools exist only when defined in trusted machine config.
 - **Tier 1 is dormant.** Every harness is `ProxyCompat::Unverified`, so
   in-session switching through the loopback account proxy never engages.

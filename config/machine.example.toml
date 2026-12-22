@@ -42,6 +42,10 @@ default_route = "claude-premium"
 # usage_cap = { max_fraction = 0.9 }   # opt-in: use at most 90% of this account's quota
 #                                       # (add allow_unknown_usage = true to keep using it when
 #                                       # usage cannot be measured). Cloud profiles only.
+#   NOTE: no shipped harness reports account usage (live gate unverified), so a
+#   cap cannot be enforced today: without allow_unknown_usage it blocks this
+#   account for good; with it, the cap is never enforced. The daemon warns at
+#   startup for each capped binding.
 
 [bindings.codex-lab]
 provider = "codex"

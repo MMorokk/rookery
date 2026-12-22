@@ -152,6 +152,20 @@ non-finite is treated as unknown.
   otherwise skipped and the reason says "limited confidence"), shared
   capabilities with the previous route, the team cost/latency strategy,
   `RouteId`.
+- With `enabled = false` (pool-only rotation, ruling R21) only `PoolRoute`
+  candidates qualify: another model of the same account, another provider
+  and a local route are all `NotAuthorized`.
+- **Usage caps cannot be enforced with the shipped adapters (live gate
+  unverified).** No shipped harness reports account usage: `quota_used_bp`
+  reads only the fake-driver field `quota_used_fraction`, and tier 1 (the
+  account proxy), the only other measurement, is dormant. Every capped
+  binding therefore has unknown usage. Without `allow_unknown_usage` the
+  cap blocks its account for good (dispatch synthesizes a `QuotaExhausted`
+  incident, "usage unknown, operator cap cannot be enforced"; with resilience
+  off the task waits in `Waiting(Quota)` and no turn ever runs to report
+  usage). With `allow_unknown_usage = true` the cap is never enforced. At
+  startup the daemon logs a `warn` for each capped binding whose usage is not
+  reported, and `routes health` marks it unenforceable.
 - `routing::binding_digest` excludes `usage_cap`: changing a cap does not
   invalidate probes.
 
@@ -372,10 +386,16 @@ non-finite is treated as unknown.
     drain). Its workspace is
     captured with its handoff note, and the record stays `Checkpointed`,
     holding no slots, while the run is not `Running`.
-  - A refused capture (secret-shaped content: `Dirty`, or an unverifiable
-    checkout) is `NeedsReview` with the task in
+  - A refused capture is `NeedsReview` with the task in
     `Waiting { Clarification }`. The workspace stays as it was, and no
-    continuation launches.
+    continuation launches. Capture refuses (`Dirty`) a high-confidence
+    credential (`redact::contains_credential`: key blocks, provider key
+    prefixes, JWTs, URL user-info, registered secrets; never the log
+    redactor's `key = value` rule), inputs over the scan caps (16 MiB per
+    input, 64 MiB in total; fail closed, nothing skipped), or an
+    unrepresentable state; an unverifiable checkout is refused too (ADR 0018).
+    The operator exits are `recovery resume --continue-in-place` and
+    `--discard-work` (below).
 - On resume (in process or after a restart), the dispatch pass resumes
   each record. The same route is used when it is available, otherwise the
   failover rules apply (tier 2 with a pool, tier 3 with
@@ -706,6 +726,19 @@ again from scratch. A parked lead record is a lead replacement. A task
 pending review with no recovery record and no live reviewer (a closed merge
 gate) gets an operator reviewer replacement. Any failed check is a 409 with
 the reason and changes nothing.
+
+A quarantined task recovery (`NeedsReview`, not a lead) also takes one of
+two exits (ADR 0018), after the same checks. `continue_in_place`
+(`--continue-in-place`) re-enters at `Checkpointed` with
+`RecoveryRecord.in_place` set and no checkpoint: only the original route
+qualifies, and the replacement takes the original worktree back through
+`RuntimeManager::adopt_workspace`, which re-verifies it (after a restart only
+a native worktree) and moves its ownership to the new worker. It is refused
+when a verified checkpoint exists. `discard_work` (`--discard-work`)
+re-enters with no checkpoint, no handoff note and no workspace: the
+replacement starts fresh from the base, and the parked worktree stays on
+disk. Both flags together are a 400; either flag on any other recovery is a
+409.
 
 **Operator replacement.** Lead: compare-and-set on the coordinator
 generation the operator saw, then the same replacement as RF-02, run in the
