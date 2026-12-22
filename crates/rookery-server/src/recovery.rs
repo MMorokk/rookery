@@ -665,7 +665,7 @@ impl Driver {
             if let Some(h) = live.broker_task {
                 h.abort();
             }
-            s.auth.revoke_worker(worker_id).await;
+            s.revoke_worker_access(worker_id).await;
             let _ = s
                 .runtime
                 .terminate_tree(live.runtime_process, Duration::from_secs(1))
@@ -690,7 +690,7 @@ impl Driver {
             .await;
             Some(live.workspace)
         } else {
-            s.auth.revoke_worker(worker_id).await;
+            s.revoke_worker_access(worker_id).await;
             // After a restart or once the process exited: a process record
             // still marked running must be confirmed gone.
             let running = s

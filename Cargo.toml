@@ -66,6 +66,8 @@ tempfile = "3.27.0"
 rustix = "1.1.6"
 tower = "0.5.3"
 tower-http = "0.7.1"
+# Zeroes secrets held in memory on drop (account proxy, ruling R6).
+zeroize = "1.9.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

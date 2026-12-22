@@ -259,6 +259,29 @@ impl std::fmt::Debug for McpServerSpec {
     }
 }
 
+/// The daemon-owned loopback account proxy a worker sends its provider API
+/// traffic through (spec 7.7 tier 1; `docs/contracts/account-proxy.md`).
+/// The adapter maps it to the harness's base-URL and credential variables
+/// in the command environment, never argv. The token is a per-worker proxy
+/// secret, not a provider credential: `Debug` never prints it and the field
+/// that holds this type is never serialized.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccountProxyEndpoint {
+    /// Loopback base URL of the worker's proxy listener (`http://127.0.0.1:<port>`).
+    pub base_url: String,
+    /// Per-worker proxy token the harness presents to the proxy.
+    pub token: String,
+}
+
+impl std::fmt::Debug for AccountProxyEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountProxyEndpoint")
+            .field("base_url", &self.base_url)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
 /// Fully resolved, authorized worker assignment (spec 6.8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerAssignment {
@@ -296,6 +319,10 @@ pub struct WorkerAssignment {
     pub mcp: Option<McpServerSpec>,
     /// Non-secret extra environment.
     pub env: BTreeMap<String, String>,
+    /// Account proxy to send provider traffic through (spec 7.7 tier 1).
+    /// Never serialized: it carries a per-worker secret.
+    #[serde(skip)]
+    pub account_proxy: Option<AccountProxyEndpoint>,
 }
 
 /// Launch or resume request.

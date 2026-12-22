@@ -136,6 +136,9 @@ impl NativeAdapter {
                 _ => {}
             }
         }
+        if let Some(proxy) = &a.account_proxy {
+            proxy_env(self.harness, a.workspace.kind, proxy, &mut args, &mut env)?;
+        }
         if let Some(id) = &r.resume {
             if !valid_id(&id.0) {
                 return Err(error(F::ProtocolMismatch));
@@ -151,6 +154,45 @@ impl NativeAdapter {
             cwd: a.workspace.root.clone(),
         })
     }
+}
+
+/// Point the harness at the daemon's loopback account proxy (spec 7.7 tier
+/// 1; `docs/contracts/account-proxy.md`). The base URL is not secret; the
+/// per-worker proxy token goes only into the command environment, whose
+/// values `CommandSpec`'s `Debug` never prints, never into argv. Only native
+/// runtimes can reach a loopback listener, and only harnesses with a
+/// documented base-URL override are mapped (live gate unverified).
+fn proxy_env(
+    harness: H,
+    runtime: RuntimeKind,
+    proxy: &AccountProxyEndpoint,
+    args: &mut Vec<String>,
+    env: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    if runtime != RuntimeKind::Native
+        || !(proxy.base_url.starts_with("http://127.0.0.1:")
+            || proxy.base_url.starts_with("http://[::1]:"))
+    {
+        return Err(error(F::UnsupportedCapability));
+    }
+    match harness {
+        H::ClaudeCode => {
+            // Documented: ANTHROPIC_AUTH_TOKEN ranks above ANTHROPIC_API_KEY
+            // and the saved login; drop any key so the proxy token is used.
+            env.remove("ANTHROPIC_API_KEY");
+            env.insert("ANTHROPIC_BASE_URL".into(), proxy.base_url.clone());
+            env.insert("ANTHROPIC_AUTH_TOKEN".into(), proxy.token.clone());
+        }
+        H::Codex => {
+            args.extend([
+                "-c".into(),
+                format!("openai_base_url={}", json!(proxy.base_url)),
+            ]);
+            env.insert("OPENAI_API_KEY".into(), proxy.token.clone());
+        }
+        _ => return Err(error(F::UnsupportedCapability)),
+    }
+    Ok(())
 }
 
 pub(crate) fn valid_id(s: &str) -> bool {
@@ -171,4 +213,67 @@ pub(crate) fn resume(args: &mut Vec<String>, h: H, id: &SessionId) {
         .into(),
         id.0.clone(),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint() -> AccountProxyEndpoint {
+        AccountProxyEndpoint {
+            base_url: "http://127.0.0.1:40123".into(),
+            token: "rkp_canary_token_value".into(),
+        }
+    }
+
+    #[test]
+    fn claude_proxy_token_goes_to_env_never_argv() {
+        let (mut args, mut env) = (Vec::new(), BTreeMap::new());
+        env.insert("ANTHROPIC_API_KEY".into(), "stale".into());
+        proxy_env(
+            H::ClaudeCode,
+            RuntimeKind::Native,
+            &endpoint(),
+            &mut args,
+            &mut env,
+        )
+        .unwrap();
+        assert!(args.is_empty());
+        assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:40123");
+        assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], "rkp_canary_token_value");
+        assert!(!env.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!format!("{:?}", endpoint()).contains("canary"));
+    }
+
+    #[test]
+    fn codex_proxy_url_in_config_token_in_env() {
+        let (mut args, mut env) = (Vec::new(), BTreeMap::new());
+        proxy_env(
+            H::Codex,
+            RuntimeKind::Native,
+            &endpoint(),
+            &mut args,
+            &mut env,
+        )
+        .unwrap();
+        assert_eq!(args, ["-c", "openai_base_url=\"http://127.0.0.1:40123\""]);
+        assert!(args.iter().all(|a| !a.contains("canary")));
+        assert_eq!(env["OPENAI_API_KEY"], "rkp_canary_token_value");
+    }
+
+    #[test]
+    fn proxy_refused_off_loopback_in_containers_and_for_unmapped_harnesses() {
+        let mut far = endpoint();
+        far.base_url = "http://10.0.0.2:40123".into();
+        for (h, rt, p) in [
+            (H::ClaudeCode, RuntimeKind::Oci, endpoint()),
+            (H::ClaudeCode, RuntimeKind::Native, far),
+            (H::Antigravity, RuntimeKind::Native, endpoint()),
+            (H::QwenCode, RuntimeKind::Native, endpoint()),
+        ] {
+            let (mut args, mut env) = (Vec::new(), BTreeMap::new());
+            assert!(proxy_env(h, rt, &p, &mut args, &mut env).is_err());
+            assert!(env.is_empty() && args.is_empty());
+        }
+    }
 }

@@ -338,6 +338,14 @@ pub struct Scheduler {
     deferred_reviews: Mutex<BTreeMap<TaskId, DeferredReview>>,
     /// Runs whose plan review the efficiency ceiling deferred.
     deferred_plan_reviews: Mutex<BTreeSet<RunId>>,
+    /// Daemon-owned account proxy (spec 7.7 tier 1); `None` keeps tier 1
+    /// off. Every harness is unverified, so it binds no worker today.
+    account_proxy: std::sync::Mutex<Option<Arc<crate::account_proxy::AccountProxy>>>,
+    /// Workers whose proxy reported `FallBackToRoute`: handed over at the
+    /// end of their current turn (tier 2/3, ruling R21).
+    proxy_fallbacks: Arc<std::sync::Mutex<HashSet<WorkerId>>>,
+    /// Workers whose provider traffic goes through the proxy.
+    proxied: std::sync::Mutex<HashSet<WorkerId>>,
 }
 
 /// Breaker trips in one turn after which a lead's turn is cancelled and the
@@ -423,6 +431,9 @@ impl Scheduler {
             governors: Mutex::new(HashMap::new()),
             deferred_reviews: Mutex::new(BTreeMap::new()),
             deferred_plan_reviews: Mutex::new(BTreeSet::new()),
+            account_proxy: std::sync::Mutex::new(None),
+            proxy_fallbacks: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            proxied: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -435,6 +446,124 @@ impl Scheduler {
     /// Clear extra worker environment variables.
     pub async fn clear_worker_env(&self) {
         self.worker_env.lock().await.clear();
+    }
+
+    /// Install the daemon's account proxy (spec 7.7 tier 1). Build its
+    /// `LedgerSink` with [`Scheduler::proxy_fallbacks`] so a fallback reaches
+    /// the worker's next checkpoint.
+    pub fn set_account_proxy(&self, proxy: Arc<crate::account_proxy::AccountProxy>) {
+        *self.account_proxy.lock().unwrap_or_else(|e| e.into_inner()) = Some(proxy);
+    }
+
+    /// The set the proxy's sink flags fallen-back workers in.
+    pub fn proxy_fallbacks(&self) -> Arc<std::sync::Mutex<HashSet<WorkerId>>> {
+        Arc::clone(&self.proxy_fallbacks)
+    }
+
+    fn account_proxy(&self) -> Option<Arc<crate::account_proxy::AccountProxy>> {
+        self.account_proxy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn is_proxied(&self, worker: WorkerId) -> bool {
+        self.proxied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&worker)
+    }
+
+    fn take_proxy_fallback(&self, worker: WorkerId) -> bool {
+        self.proxy_fallbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&worker)
+    }
+
+    /// Revoke every daemon-issued credential of a worker: its worker API
+    /// credential and its account proxy token (the listener stops).
+    pub(crate) async fn revoke_worker_access(&self, worker: WorkerId) {
+        self.auth.revoke_worker(worker).await;
+        if let Some(proxy) = self.account_proxy() {
+            proxy.unbind_worker(worker);
+        }
+        self.proxied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&worker);
+    }
+
+    /// Tier 1 (spec 7.7): bind the account proxy for a pooled worker when
+    /// [`crate::account_proxy::tier1_pool`] allows it. Any refusal leaves the
+    /// worker on its own account; tier 2/3 then applies at its checkpoints
+    /// (ruling R21).
+    #[allow(clippy::too_many_arguments)]
+    async fn bind_account_proxy(
+        &self,
+        run: &Run,
+        policy: &EffectivePolicy,
+        entry: &rookery_core::domain::catalog::RouteEntry,
+        runtime: RuntimeKind,
+        worker_id: WorkerId,
+        task_id: TaskId,
+        attempt: Option<AttemptId>,
+    ) -> Option<rookery_core::traits::adapter::AccountProxyEndpoint> {
+        use crate::account_proxy::{default_upstream, tier1_pool, WorkerContext};
+        let proxy = self.account_proxy()?;
+        let local_only = policy.limits.data_policy == DataPolicy::LocalOnly;
+        let (pool, member_routes) = {
+            let cfg = self.config.read().await;
+            let pool = tier1_pool(
+                &cfg.machine,
+                &entry.profile,
+                entry.harness,
+                runtime,
+                local_only,
+                |h| proxy.compat_of(h),
+            )?;
+            let model = match &entry.model {
+                ModelSelector::Provider { model_id } => Some(model_id.clone()),
+                ModelSelector::Local { .. } => None,
+            };
+            let members = cfg.machine.account_pools.get(&pool)?.members.clone();
+            let member_routes = members
+                .iter()
+                .filter_map(|m| {
+                    cfg.machine
+                        .model_routes
+                        .iter()
+                        .find(|(_, rc)| rc.profile == *m && rc.model_id == model)
+                        .map(|(id, _)| (m.clone(), id.clone()))
+                })
+                .collect();
+            (pool, member_routes)
+        };
+        let upstream = default_upstream(entry.harness)?;
+        let resilience = self.resilience_for(run).await.unwrap_or_default();
+        let ctx = WorkerContext {
+            run: run.id,
+            task: Some(task_id),
+            attempt,
+            local_only,
+            start: Some(entry.profile.clone()),
+            billing_mode: entry.billing_mode,
+            member_routes,
+            policy: resilience,
+        };
+        match proxy.bind_worker(worker_id, pool, upstream, ctx).await {
+            Ok(handle) => {
+                self.proxied
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(worker_id);
+                Some(handle.assignment_endpoint())
+            }
+            Err(e) => {
+                tracing::info!(worker = %worker_id, error = %e, "account proxy not used; tier 2/3 applies");
+                None
+            }
+        }
     }
 
     /// Validate that a set of tasks forms a DAG with no cycles or missing deps.
@@ -2114,6 +2243,17 @@ impl Scheduler {
             credential_file: cred_guest_path,
         });
 
+        let account_proxy = self
+            .bind_account_proxy(
+                run,
+                policy,
+                &entry,
+                runtime_cfg.kind,
+                worker_id,
+                task.id,
+                recovery.as_ref().map(|r| r.attempt),
+            )
+            .await;
         let assignment = WorkerAssignment {
             run_id: run.id,
             worker_id,
@@ -2136,6 +2276,7 @@ impl Scheduler {
             },
             mcp,
             env,
+            account_proxy,
         };
 
         let worker = Worker {
@@ -2205,7 +2346,7 @@ impl Scheduler {
                     .store
                     .update_worker(&failed_w, WorkerState::Starting)
                     .await;
-                self.auth.revoke_worker(worker_id).await;
+                self.revoke_worker_access(worker_id).await;
                 if let Some(h) = broker_task {
                     h.abort();
                 }
@@ -2260,7 +2401,7 @@ impl Scheduler {
                 })
                 .await
             {
-                self.auth.revoke_worker(worker_id).await;
+                self.revoke_worker_access(worker_id).await;
                 if let Some(h) = broker_task {
                     h.abort();
                 }
@@ -2287,7 +2428,7 @@ impl Scheduler {
                     timeout: Duration::from_secs(2),
                 })
                 .await;
-            self.auth.revoke_worker(worker_id).await;
+            self.revoke_worker_access(worker_id).await;
             if let Some(h) = broker_task {
                 h.abort();
             }
@@ -2332,7 +2473,7 @@ impl Scheduler {
                 .runtime
                 .terminate_tree(runtime_process_id, Duration::from_secs(1))
                 .await;
-            self.auth.revoke_worker(worker_id).await;
+            self.revoke_worker_access(worker_id).await;
             if let Some(h) = broker_task {
                 h.abort();
             }
@@ -2397,6 +2538,9 @@ impl Scheduler {
             || AttemptId::from_uuid(*proc_record_id.as_uuid()),
             |r| r.attempt,
         );
+        if let Some(proxy) = self.account_proxy().filter(|_| self.is_proxied(worker_id)) {
+            proxy.set_attempt(worker_id, settle_key);
+        }
         let spend_price = if entry.billing_mode == BillingMode::Api && !reservations.is_empty() {
             self.store
                 .list_reservations(run.id, Some(ReservationState::Held))
@@ -2668,11 +2812,19 @@ impl Scheduler {
                     // Breaker trips count per turn (R38).
                     self.with_governor(run_id, |g| g.end_turn(worker_id)).await;
                     turns += 1;
-                    let mut handoff_due = false;
-                    if let Some(u) = usage {
+                    // A proxy fallback hands the work over at this turn end.
+                    let mut handoff_due = self.take_proxy_fallback(worker_id);
+                    if let Some(mut u) = usage {
+                        if self.is_proxied(worker_id) {
+                            // The proxy is authoritative for quota (it saw which
+                            // account served each request); tokens and cost stay
+                            // with the harness report. No dimension is counted twice.
+                            u.quota_units = None;
+                            u.quota_used_bp = None;
+                        }
                         self.record_turn_usage(&ctx, turns, &u, now).await;
                         if let Some(bp) = u.quota_used_bp {
-                            handoff_due = self.observe_usage(&ctx, bp).await;
+                            handoff_due |= self.observe_usage(&ctx, bp).await;
                         }
                     }
 
@@ -2755,7 +2907,7 @@ impl Scheduler {
                             &live.observed,
                         )
                         .await;
-                        self.auth.revoke_worker(worker_id).await;
+                        self.revoke_worker_access(worker_id).await;
                     }
                     if claimed {
                         self.mark_worker_terminal(worker_id, WorkerState::Failed, self.clock.now())
@@ -3086,7 +3238,7 @@ impl Scheduler {
                 &live.observed,
             )
             .await;
-            self.auth.revoke_worker(worker_id).await;
+            self.revoke_worker_access(worker_id).await;
         }
 
         match class.permitted_action() {

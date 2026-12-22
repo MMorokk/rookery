@@ -663,3 +663,8 @@ least two trials and provider telemetry, so the simulated single-trial suite
 never enables an optimization (ADR 0017). The simulation counts a blocked
 repeated call as run. Task 12 wraps `record_baseline` in
 `rookery recovery simulate --fixture quality-baseline` (ruling R7).
+
+## Account proxy (spec 7.7 tier 1)
+
+See `docs/contracts/account-proxy.md`. Every harness is `Unverified` (live
+gate unverified), so tier 1 is inactive and pooled work uses tier 2/3.

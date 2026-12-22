@@ -153,6 +153,7 @@ fn assignment(root: &Path, h: H) -> WorkerAssignment {
         permission_mode: PermissionMode::ReadOnly,
         mcp: None,
         env: Default::default(),
+        account_proxy: None,
     }
 }
 // A concurrently forked process can inherit a writable copy descriptor

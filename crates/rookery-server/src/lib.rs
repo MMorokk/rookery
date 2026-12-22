@@ -11,6 +11,7 @@
 //! - `docs/contracts/routing.md`
 //! - `docs/contracts/planning-and-scope.md`
 
+pub mod account_proxy;
 pub mod auth;
 pub mod broker;
 pub mod dashboard;

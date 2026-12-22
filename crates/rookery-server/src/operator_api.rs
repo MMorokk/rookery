@@ -614,6 +614,7 @@ async fn probe_profile_binding(
         permission_mode: PermissionMode::ReadOnly,
         mcp: None,
         env: Default::default(),
+        account_proxy: None,
     };
 
     let report = adapter
@@ -836,6 +837,7 @@ async fn models_doctor(
             permission_mode: PermissionMode::ReadOnly,
             mcp: None,
             env: Default::default(),
+            account_proxy: None,
         };
         match adapter.discover_models(&launcher, &assignment).await {
             Ok(models) => {
@@ -1057,6 +1059,7 @@ async fn discover_catalog(
         permission_mode: PermissionMode::ReadOnly,
         mcp: None,
         env: Default::default(),
+        account_proxy: None,
     };
 
     let models = match adapter.discover_models(&launcher, &assignment).await {
