@@ -16,7 +16,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
-repository = "https://example.invalid/rookery"
+repository = "https://github.com/MMorokk/rookery"
 publish = false
 
 # Versions shared by every crate. Crates inherit with `{ workspace = true }`

@@ -56,3 +56,7 @@ Account pools are absent unless you define `[account_pools.NAME]` in the machine
 Inspect and steer with `rookery routes health`, `rookery recovery ...`, `rookery pools show`, `rookery usage RUN_ID --by ...` and `rookery task resume`. Live gates (a real provider quota, two accounts of one provider, the proxy against a real API) are unverified: see [verification results](docs/verification-report.md).
 
 See [installation and rollback](docs/installation.md), [operator API](docs/contracts/operator-api.md) and [verification results and limitations](docs/verification-report.md).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option. Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in this project, as defined in the Apache-2.0 license, is dual licensed as above, without any additional terms or conditions.
