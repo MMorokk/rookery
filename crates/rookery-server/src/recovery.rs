@@ -42,7 +42,7 @@ use crate::error::ServerError;
 use crate::scheduler::{LaunchRecovery, LeadGate, PlannerDispatch, ReviewGate, Scheduler};
 
 mod operator;
-pub use operator::{is_parked, OperatorOutcome, MAX_DEADLINE_EXTENSION_MINUTES};
+pub use operator::{is_parked, OperatorOutcome, ResumeWork, MAX_DEADLINE_EXTENSION_MINUTES};
 
 /// Result of one pass of the recovery driver.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +191,7 @@ impl Driver {
             handoff_note: note,
             role: Some(worker.role.clone()),
             role_kind: Some(worker.role_kind),
+            in_place: None,
             updated_at: s.clock.now(),
         };
         driver.begin(task, rec, false).await
@@ -276,6 +277,7 @@ impl Driver {
             handoff_note: note,
             role: None,
             role_kind: None,
+            in_place: None,
             updated_at: s.clock.now(),
         };
         self.begin(task, rec, true).await
@@ -314,6 +316,7 @@ impl Driver {
             handoff_note: None,
             role: None,
             role_kind: None,
+            in_place: None,
             updated_at: self.sched.clock.now(),
         };
         // The incident came from the bucket's own cooldown: recording it again
@@ -612,8 +615,10 @@ impl Driver {
                     return self
                         .quarantine(
                             rec,
-                            "workspace quarantined: secret-shaped content or an unrepresentable state; checkpoint refused"
-                                .into(),
+                            format!(
+                                "workspace quarantined, checkpoint refused: {}; the work stays in the task's worktree. Exits: `rookery recovery resume --continue-in-place` (same worktree, nothing persisted), `--discard-work` (fresh from the base), or cancel the task",
+                                e.message
+                            ),
                         )
                         .await
                         .map(Some);
@@ -840,6 +845,11 @@ impl Driver {
             local_only: policy.limits.data_policy == DataPolicy::LocalOnly,
             input: 1024,
             output: 512,
+            // Continue-in-place reuses the original route's worktree and
+            // runtime: only that route qualifies (it waits for it otherwise).
+            candidates: rec
+                .in_place
+                .map(|_| BTreeSet::from([rec.from_route.clone()])),
             ..Default::default()
         };
         let ceiling = router.ceiling();
@@ -1326,6 +1336,23 @@ impl Driver {
             .map(|r| r.id)
             .collect();
 
+        // Operator continue-in-place: the replacement takes the original
+        // worktree back (the runtime re-verifies it); nothing was captured.
+        let in_place = match rec.in_place {
+            None => None,
+            Some(id) => match s.store.get_workspace(id).await {
+                Ok(ws) => Some(ws),
+                Err(e) => {
+                    self.release_held(rec, &to_route).await;
+                    return self
+                        .quarantine(
+                            rec,
+                            format!("the worktree to continue in place is unknown: {e}"),
+                        )
+                        .await;
+                }
+            },
+        };
         let old_worker = task_now.assigned_worker;
         // A replacement lead takes the lead role before it starts, so its
         // first calls are fenced and gated (spec 7.3).
@@ -1366,6 +1393,7 @@ impl Driver {
             manifest,
             note: rec.handoff_note.clone(),
             lead: lead_text,
+            in_place,
         };
         // Persist the launching mark first: after a crash the attempt is known
         // to have started, so restart reconciles it instead of launching again.
@@ -2007,6 +2035,7 @@ impl Driver {
             handoff_note: note,
             role: Some(lead.role.clone()),
             role_kind: Some(RoleKind::Coordinator),
+            in_place: None,
             updated_at: now,
         };
         // The interrupted record (a restart handover) is closed once this

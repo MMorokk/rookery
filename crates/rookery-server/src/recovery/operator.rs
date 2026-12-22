@@ -26,6 +26,21 @@ use crate::error::ServerError;
 /// Most minutes an operator may add to a run deadline in total (30 days).
 pub const MAX_DEADLINE_EXTENSION_MINUTES: u32 = 30 * 24 * 60;
 
+/// What an operator resume does with the parked work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResumeWork {
+    /// Carry it over through the checkpoint (captured again when missing).
+    #[default]
+    Checkpoint,
+    /// `--continue-in-place`: relaunch on the original worktree without
+    /// capturing a checkpoint (ADR 0018): the exit for a refused capture
+    /// whose content the operator reviewed. Nothing is persisted.
+    ContinueInPlace,
+    /// `--discard-work`: relaunch fresh from the run's base; the parked
+    /// worktree stays on disk, untouched, for the operator.
+    DiscardWork,
+}
+
 /// Whether `state` is parked for the operator (no timer moves it on).
 pub fn is_parked(state: &RecoveryState) -> bool {
     matches!(
@@ -53,6 +68,10 @@ impl Driver {
     ///   artifacts exist; without a checkpoint, the old worktree exists and
     ///   is captured again (a refused capture quarantines again).
     ///
+    /// `work` picks what happens to the parked work of a quarantined task
+    /// recovery ([`ResumeWork`]); both exits still re-enter at a new
+    /// generation behind every check above.
+    ///
     /// Re-entry bumps the fence generation (`begin_recovery`): the stale
     /// dispatch intent of the parked generation is retired (its holds are
     /// released) and never replayed, and the routing runs again from
@@ -62,6 +81,7 @@ impl Driver {
         &self,
         task_id: TaskId,
         extend_minutes: Option<u32>,
+        work: ResumeWork,
     ) -> Result<OperatorOutcome, ServerError> {
         let s = &self.sched;
         let task = s.store.get_task(task_id).await?;
@@ -105,6 +125,15 @@ impl Driver {
         if !is_parked(&rec.state) && !capacity {
             return Err(ServerError::conflict(format!(
                 "recovery of task {task_id} is in progress ({:?}); only a parked recovery (deadline, review, needs review) or a capacity wait is resumed by the operator",
+                rec.state
+            )));
+        }
+        if work != ResumeWork::Checkpoint
+            && (!matches!(rec.state, RecoveryState::NeedsReview { .. })
+                || rec.role_kind == Some(RoleKind::Coordinator))
+        {
+            return Err(ServerError::conflict(format!(
+                "`--continue-in-place` and `--discard-work` apply only to a quarantined (needs review) task recovery; task {task_id} is {:?}",
                 rec.state
             )));
         }
@@ -178,7 +207,26 @@ impl Driver {
             ))
         })?;
         self.verify_no_live_writer(&task).await?;
-        let reenter = self.verify_checkpoint(&rec, &task).await?;
+        let mut next = rec.clone();
+        let reenter = match work {
+            ResumeWork::Checkpoint => self.verify_checkpoint(&rec, &task).await?,
+            ResumeWork::ContinueInPlace => {
+                if rec.checkpoint.is_some() {
+                    return Err(ServerError::conflict(
+                        "a verified checkpoint exists: resume without `--continue-in-place`",
+                    ));
+                }
+                next.in_place = Some(self.original_worktree(&task).await?);
+                RecoveryState::Checkpointed
+            }
+            ResumeWork::DiscardWork => {
+                s.discard_checkpoint(&rec).await;
+                next.checkpoint = None;
+                next.handoff_note = None;
+                next.in_place = None;
+                RecoveryState::Checkpointed
+            }
+        };
         self.retire_stale_intent(&rec).await;
 
         // The driver continues from Waiting(Quota), like any recovery.
@@ -192,15 +240,19 @@ impl Driver {
             .await?;
         }
         let task = s.store.get_task(task_id).await?;
-        let mut next = rec.clone();
         next.state = reenter;
         next.to_route = None;
         next.updated_at = s.clock.now();
         self.emit(
             &rec,
             format!(
-                "operator resumed the recovery of task {task_id} from {:?}: re-entering at generation {} (the intent of generation {} is retired)",
+                "operator resumed the recovery of task {task_id} from {:?}{}: re-entering at generation {} (the intent of generation {} is retired)",
                 rec.state,
+                match work {
+                    ResumeWork::Checkpoint => "",
+                    ResumeWork::ContinueInPlace => " on its original worktree, without a checkpoint",
+                    ResumeWork::DiscardWork => " discarding the parked work (fresh from the base)",
+                },
                 rec.generation + 1,
                 rec.generation
             ),
@@ -294,6 +346,31 @@ impl Driver {
             ));
         }
         Ok(RecoveryState::Draining)
+    }
+
+    /// The task's original worktree, for `--continue-in-place`: it must still
+    /// exist on disk.
+    async fn original_worktree(
+        &self,
+        task: &Task,
+    ) -> Result<rookery_core::ids::WorkspaceId, ServerError> {
+        let s = &self.sched;
+        let ws = match task.assigned_worker {
+            Some(w) => s.store.get_worker(w).await?.workspace,
+            None => None,
+        };
+        let Some(ws) = ws else {
+            return Err(ServerError::conflict(
+                "the task has no worktree to continue in place; use `--discard-work`",
+            ));
+        };
+        let ws = s.store.get_workspace(ws).await?;
+        if tokio::fs::metadata(&ws.root).await.is_err() {
+            return Err(ServerError::conflict(
+                "the task's worktree is missing; use `--discard-work`",
+            ));
+        }
+        Ok(ws.id)
     }
 
     /// Release the holds of the parked generation's dispatch intent: it is

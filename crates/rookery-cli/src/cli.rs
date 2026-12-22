@@ -520,6 +520,14 @@ pub enum RecoveryCommand {
         /// Minutes to add to the run deadline first.
         #[arg(long)]
         extend_minutes: Option<u32>,
+        /// Quarantined task: relaunch on its original worktree without
+        /// capturing a checkpoint (after you reviewed the refused content).
+        #[arg(long, conflicts_with = "discard_work")]
+        continue_in_place: bool,
+        /// Quarantined task: relaunch fresh from the run base; the parked
+        /// worktree is left on disk, untouched.
+        #[arg(long)]
+        discard_work: bool,
     },
     /// Simulate recovery on synthetic fixtures (no provider calls).
     Simulate {

@@ -318,6 +318,11 @@ pub struct RecoveryRecord {
     /// Kind of [`RecoveryRecord::role`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_kind: Option<RoleKind>,
+    /// Operator `recovery resume --continue-in-place` (ADR 0018): the
+    /// replacement continues on this existing workspace of the task, with no
+    /// checkpoint captured. Absent for every other recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_place: Option<crate::ids::WorkspaceId>,
     /// Last change.
     pub updated_at: Timestamp,
 }

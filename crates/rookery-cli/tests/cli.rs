@@ -73,6 +73,22 @@ fn parses_every_command_in_spec_6_4() {
         vec![
             "rookery",
             "recovery",
+            "resume",
+            &run_id,
+            &task_id,
+            "--continue-in-place",
+        ],
+        vec![
+            "rookery",
+            "recovery",
+            "resume",
+            &run_id,
+            &task_id,
+            "--discard-work",
+        ],
+        vec![
+            "rookery",
+            "recovery",
             "simulate",
             "--fixture",
             "quality-baseline",
@@ -316,6 +332,19 @@ fn rejects_invalid_ids_and_conflicting_flags() {
     assert!(
         Cli::try_parse_from(["rookery", "plan", "approve", &plan_id, "--revision", "0"]).is_err()
     );
+
+    // The two operator exits of a quarantined recovery exclude each other.
+    let run_id = RunId::new().to_string();
+    assert!(Cli::try_parse_from([
+        "rookery",
+        "recovery",
+        "resume",
+        &run_id,
+        &task_id,
+        "--continue-in-place",
+        "--discard-work",
+    ])
+    .is_err());
 
     // Dashboard requires exactly one of --terminal or --web.
     assert!(Cli::try_parse_from(["rookery", "dashboard"]).is_err());

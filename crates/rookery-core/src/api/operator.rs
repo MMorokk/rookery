@@ -1066,6 +1066,14 @@ pub struct ResumeRecoveryRequest {
     /// deadline passed).
     #[serde(default)]
     pub extend_minutes: Option<u32>,
+    /// Continue on the task's original worktree without capturing a
+    /// checkpoint (a refused capture's true positive; ADR 0018).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_in_place: bool,
+    /// Relaunch fresh from the run's base: the parked work is not carried
+    /// over (it stays on disk for the operator).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discard_work: bool,
 }
 
 /// Outcome of an operator recovery action.

@@ -61,3 +61,56 @@ fn redact_masks_canary_inside_json_and_env_dumps() {
     assert!(!out.contains("canary-value-123456"), "{out}");
     assert!(out.contains(r#""note":"ok""#), "{out}");
 }
+
+/// The checkpoint gate (ADR 0018) blocks only high-confidence credential
+/// shapes, never ordinary identifiers that the log redactor over-matches.
+#[test]
+fn credential_detector_ignores_ordinary_code() {
+    use rookery_core::redact::contains_credential;
+    for text in [
+        "max_tokens: 1024,",
+        "let token = parse(x);",
+        "password_hash: String,",
+        "input_tokens: usage.input,\nfn f() { x }",
+        "secret_name = \"db\"",
+        "Authorization: Bearer {token}",
+        "url = format!(\"https://{}:{}@{}\", user, pass, host);",
+        "DATABASE_URL=postgres://user:${DB_PASSWORD}@localhost/app",
+        "const HEADER: &str = \"-----BEGIN RSA PRIVATE KEY-----\";",
+        "task-0123456789abcdefghij and risk-assessment-framework-module",
+    ] {
+        assert!(!contains_credential(text), "false positive: {text}");
+        // The log redactor is unchanged and may still mask some of these.
+        let _ = redact(text);
+    }
+    assert_ne!(redact("max_tokens: 1024,"), "max_tokens: 1024,");
+}
+
+#[test]
+fn credential_detector_finds_high_confidence_shapes() {
+    use rookery_core::redact::contains_credential;
+    let pem = "+-----BEGIN OPENSSH PRIVATE KEY-----\n+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n+-----END OPENSSH PRIVATE KEY-----\n";
+    let jwt = format!(
+        "{}.{}.{}",
+        "eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJmaXh0dXJlIn0", "c2lnbmF0dXJlLWZpeHR1cmU"
+    );
+    for text in [
+        pem,
+        "key sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV\n",
+        "OPENAI=sk-proj-FAKEFAKE0123456789abcdef",
+        "ghp_FAKE0123456789FAKE0123456789ab",
+        "github_pat_FAKE0123456789_FAKE0123456789",
+        "aws AKIAFAKE0123456789AB",
+        "xoxb-0123456789-FAKEFAKEFAKE",
+        "AIzaFAKE0123456789FAKE0123456789FAKE012",
+        "ya29.FAKE0123456789FAKE0123",
+        jwt.as_str(),
+        "remote = https://deploy:hunter2fake@example.invalid/repo.git",
+    ] {
+        assert!(contains_credential(text), "missed: {text}");
+    }
+    let registered = "pool-cred-CANARY-0c4e1f9a";
+    assert!(!contains_credential(&format!("x {registered} y")));
+    register_secret(registered);
+    assert!(contains_credential(&format!("x {registered} y")));
+}

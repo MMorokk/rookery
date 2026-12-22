@@ -90,6 +90,7 @@ fn recovery(t: &Task) -> RecoveryRecord {
         handoff_note: None,
         role: None,
         role_kind: None,
+        in_place: None,
         updated_at: at(20),
     }
 }

@@ -1814,10 +1814,21 @@ async fn resume_recovery(
     ApiJson(req): ApiJson<ResumeRecoveryRequest>,
 ) -> Result<Json<RecoveryActionResponse>, ServerError> {
     run_task(&state, run_id, task_id).await?;
+    use crate::recovery::ResumeWork;
+    let work = match (req.continue_in_place, req.discard_work) {
+        (true, true) => {
+            return Err(ServerError::bad_request(
+                "`continue_in_place` and `discard_work` are mutually exclusive",
+            ))
+        }
+        (true, false) => ResumeWork::ContinueInPlace,
+        (false, true) => ResumeWork::DiscardWork,
+        (false, false) => ResumeWork::Checkpoint,
+    };
     let outcome = state
         .scheduler
         .recovery_driver()
-        .operator_resume(task_id, req.extend_minutes)
+        .operator_resume(task_id, req.extend_minutes, work)
         .await?;
     Ok(Json(crate::operator_ops::operator_response(outcome)))
 }

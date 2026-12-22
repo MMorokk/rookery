@@ -732,10 +732,15 @@ async fn run_recovery_command<W: Write>(
             run_id,
             task_id,
             extend_minutes,
+            continue_in_place,
+            discard_work,
         } => {
-            let resp = client
-                .recovery_resume(&run_id, &task_id, &ResumeRecoveryRequest { extend_minutes })
-                .await?;
+            let req = ResumeRecoveryRequest {
+                extend_minutes,
+                continue_in_place,
+                discard_work,
+            };
+            let resp = client.recovery_resume(&run_id, &task_id, &req).await?;
             emit(mode, stdout, &resp, fmt_recovery_action)?;
         }
         RecoveryCommand::Simulate {

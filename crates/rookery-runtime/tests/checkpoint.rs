@@ -681,3 +681,176 @@ async fn no_diff_attribute_in_patches_does_not_hide_secret() {
         .unwrap_err();
     assert_dirty_and_empty(&fx, &src, err);
 }
+
+/// ADR 0018: identifiers the log redactor over-matches (`max_tokens: 1024`,
+/// `let token = ...`, `password_hash: ...`) are ordinary code. In a diff, a
+/// commit (content and message) and an untracked file they never refuse the
+/// checkpoint, and the capture restores faithfully.
+#[tokio::test]
+async fn ordinary_identifiers_are_not_credentials() {
+    let fx = fixture().await;
+    let src = fx.manager.provision(fx.req.clone()).await.unwrap();
+    let r = &src.root;
+    let lines = "max_tokens: 1024,\nlet token = parse(x);\npassword_hash: String,\n";
+    fs::write(r.join("model.rs"), lines).unwrap();
+    git(r, &["add", "model.rs"]);
+    git(
+        r,
+        &[
+            "commit",
+            "-m",
+            "let token = parse(x);\n\nmax_tokens: 1024, password_hash: String,",
+        ],
+    );
+    fs::write(r.join("a"), lines).unwrap();
+    fs::write(r.join("notes.txt"), lines).unwrap();
+    let m = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 1)
+        .await
+        .expect("ordinary code is checkpointed");
+    let dst = second_slot(&fx).await;
+    fx.manager.restore_checkpoint(&dst, &m).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(dst.root.join("notes.txt")).unwrap(),
+        lines
+    );
+    assert_eq!(fs::read_to_string(dst.root.join("a")).unwrap(), lines);
+    assert_eq!(status(&src.root), status(&dst.root));
+}
+
+/// A file over the per-file scan cap is never skipped: the capture fails
+/// closed with a reason naming the limit, and leaves nothing behind.
+#[tokio::test]
+async fn file_over_the_scan_cap_fails_closed() {
+    let fx = fixture().await;
+    let src = fx.manager.provision(fx.req.clone()).await.unwrap();
+    let big = vec![b'x'; (rookery_runtime::DEFAULT_CHECKPOINT_SCAN_FILE_BYTES + 1) as usize];
+    fs::write(src.root.join("big.bin"), &big).unwrap();
+    let err = fx
+        .manager
+        .capture_checkpoint(&src, TaskId::new(), 1)
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("scan limit"), "{err}");
+    assert_dirty_and_empty(&fx, &src, err);
+}
+
+/// Files each under the per-file cap that together exceed the aggregate
+/// cap fail closed too; so does committed history over the cap.
+#[tokio::test]
+async fn aggregate_over_the_scan_cap_fails_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let fx = fixture().await;
+    let limits = rookery_runtime::CheckpointScanLimits {
+        per_file_bytes: 4096,
+        total_bytes: 10_000,
+    };
+    let runtime = RuntimeLabel::new("pilot").unwrap();
+    let cfg = RuntimeConfig {
+        kind: RuntimeKind::Native,
+        attended: true,
+        engine: None,
+        image: None,
+        launcher: None,
+        env_allowlist: vec![],
+    };
+    let manager = Manager::new(&temp.path().join("slots"), BTreeMap::from([(runtime, cfg)]))
+        .await
+        .unwrap()
+        .with_checkpoint_scan_limits(limits);
+    let src = manager.provision(fx.req.clone()).await.unwrap();
+    for i in 0..3 {
+        fs::write(src.root.join(format!("part{i}.txt")), vec![b'a' + i; 4000]).unwrap();
+    }
+    let err = manager
+        .capture_checkpoint(&src, TaskId::new(), 1)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::Dirty, "{err}");
+    assert!(err.message.contains("scan limit"), "{err}");
+    let run_dir = temp
+        .path()
+        .join("slots/checkpoints")
+        .join(src.run_id.to_string());
+    assert_eq!(fs::read_dir(&run_dir).map(|d| d.count()).unwrap_or(0), 0);
+    // Under the caps the same workspace (two parts) is captured.
+    fs::remove_file(src.root.join("part2.txt")).unwrap();
+    manager
+        .capture_checkpoint(&src, TaskId::new(), 2)
+        .await
+        .expect("under the caps");
+    // Committed history over the per-file cap fails closed.
+    for i in 0..2 {
+        fs::remove_file(src.root.join(format!("part{i}.txt"))).unwrap();
+    }
+    fs::write(src.root.join("hist.txt"), vec![b'z'; 5000]).unwrap();
+    git(&src.root, &["add", "hist.txt"]);
+    git(&src.root, &["commit", "-m", "big"]);
+    let err = manager
+        .capture_checkpoint(&src, TaskId::new(), 3)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::Dirty, "{err}");
+    assert!(err.message.contains("scan limit"), "{err}");
+}
+
+/// `recovery resume --continue-in-place`: a fresh manager (a restarted
+/// daemon) re-adopts the original worktree from disk, only for its own
+/// repository, and can work with it again; nothing is captured.
+#[tokio::test]
+async fn worktree_is_adopted_in_place_after_a_restart() {
+    let fx = fixture().await;
+    let src = fx.manager.provision(fx.req.clone()).await.unwrap();
+    fs::write(src.root.join("work.txt"), "kept in place\n").unwrap();
+    // Same daemon: the live slot is adopted as is.
+    fx.manager
+        .adopt_workspace(&src, &fx.req.repository, src.worker_id)
+        .await
+        .unwrap();
+    let runtime = RuntimeLabel::new("pilot").unwrap();
+    let cfg = RuntimeConfig {
+        kind: RuntimeKind::Native,
+        attended: true,
+        engine: None,
+        image: None,
+        launcher: None,
+        env_allowlist: vec![],
+    };
+    let restarted = Manager::new(
+        &fx._temp.path().join("slots"),
+        BTreeMap::from([(runtime, cfg)]),
+    )
+    .await
+    .unwrap();
+    // Unknown to the new manager until adopted.
+    assert!(restarted.checkpoint(&src).await.is_err());
+    // Never for another repository.
+    let other = fx._temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-b", "main"]);
+    let err = restarted
+        .adopt_workspace(&src, &other, src.worker_id)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::Isolation, "{err}");
+    // Never with tampered directories.
+    let mut moved = src.clone();
+    moved.root = fx._temp.path().join("repo");
+    assert!(restarted
+        .adopt_workspace(&moved, &fx.req.repository, src.worker_id)
+        .await
+        .is_err());
+    let next = WorkerId::new();
+    let adopted = restarted
+        .adopt_workspace(&src, &fx.req.repository, next)
+        .await
+        .unwrap();
+    assert_eq!(adopted.worker_id, next, "ownership moves to the new worker");
+    assert_eq!(adopted.root, src.root);
+    restarted.checkpoint(&adopted).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(src.root.join("work.txt")).unwrap(),
+        "kept in place\n"
+    );
+}

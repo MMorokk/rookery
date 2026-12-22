@@ -331,6 +331,24 @@ pub trait RuntimeManager: Send + Sync {
             "checkpoint restore unsupported",
         ))
     }
+    /// Take an existing, quiescent workspace back for a new worker in place
+    /// (operator `recovery resume --continue-in-place`, ADR 0018), also after
+    /// a daemon restart. `repository` is the trusted project repository it
+    /// must belong to. Ownership moves to `worker` (the returned workspace
+    /// carries it); the previous owner must be stopped. Nothing is captured
+    /// or persisted. Default: unsupported.
+    async fn adopt_workspace(
+        &self,
+        workspace: &Workspace,
+        repository: &std::path::Path,
+        worker: crate::ids::WorkerId,
+    ) -> Result<Workspace, RuntimeError> {
+        let _ = (workspace, repository, worker);
+        Err(RuntimeError::new(
+            RuntimeErrorKind::Unsupported,
+            "continuing a workspace in place is unsupported",
+        ))
+    }
     /// Remove a workspace safely.
     async fn cleanup(
         &self,

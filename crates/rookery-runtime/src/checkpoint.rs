@@ -6,7 +6,8 @@
 //! Restore verifies every artifact hash before it changes the target, and the
 //! resulting tree and index against the manifest afterwards. Symlinks are
 //! recorded as link text and never followed.
-use super::git::{git, head, status, verify};
+use super::git::{git, git_capped, head, status, verify};
+use super::CheckpointScanLimits;
 use super::*;
 use rookery_core::ids::TaskId;
 use rookery_core::resilience::checkpoint::{
@@ -63,7 +64,7 @@ async fn paths(root: &Path, args: &[&str]) -> Result<Vec<PathBuf>> {
     Ok(list)
 }
 
-async fn describe(root: &Path, rel: &Path) -> Result<FileEntry> {
+async fn describe(root: &Path, rel: &Path, cap: Option<u64>) -> Result<FileEntry> {
     let full = root.join(rel);
     let meta = fs::symlink_metadata(&full).await.map_err(io)?;
     if meta.file_type().is_symlink() {
@@ -80,6 +81,9 @@ async fn describe(root: &Path, rel: &Path) -> Result<FileEntry> {
     }
     if !meta.is_file() {
         return Err(unsupported("untracked entry is not a regular file"));
+    }
+    if cap.is_some_and(|c| meta.len() > c) {
+        return Err(over_limit());
     }
     if meta.len() > MAX_UNTRACKED_BYTES {
         return Err(unsupported("untracked file too large to checkpoint"));
@@ -112,12 +116,15 @@ fn diff_args<'a>(scan: bool, extra: &[&'a str]) -> Vec<&'a str> {
     args
 }
 
-async fn snapshot(root: &Path) -> Result<Snapshot> {
-    let staged = git(root, &diff_args(false, &["--cached"])).await?;
-    let unstaged = git(root, &diff_args(false, &[])).await?;
+/// `cap` bounds each patch and untracked file of a capture (the scan caps);
+/// a restore verification passes `None`.
+async fn snapshot(root: &Path, cap: Option<u64>) -> Result<Snapshot> {
+    let limit = cap.unwrap_or(u64::MAX);
+    let staged = git_capped(root, &diff_args(false, &["--cached"]), limit, over_limit).await?;
+    let unstaged = git_capped(root, &diff_args(false, &[]), limit, over_limit).await?;
     let mut untracked = Vec::new();
     for rel in paths(root, &["ls-files", "--others", "--exclude-standard", "-z"]).await? {
-        untracked.push(describe(root, &rel).await?);
+        untracked.push(describe(root, &rel, cap).await?);
     }
     untracked.sort_by(|a, b| a.path.cmp(&b.path));
     let mut deletions = paths(root, &["ls-files", "--deleted", "-z"]).await?;
@@ -174,16 +181,17 @@ pub(super) async fn capture(
     state_root: &Path,
     task: TaskId,
     generation: u64,
+    limits: CheckpointScanLimits,
 ) -> Result<CheckpointManifest> {
     let w = &slot.workspace;
     verify(slot).await?;
     quiescent(&w.root).await?;
-    let snap = snapshot(&w.root).await?;
+    let snap = snapshot(&w.root, Some(limits.per_file_bytes)).await?;
     let dir = state_root
         .join("checkpoints")
         .join(w.run_id.to_string())
         .join(format!("{task}-g{generation}-{}", WorkspaceId::new()));
-    let result = write_capture(slot, &dir, snap, task, generation).await;
+    let result = write_capture(slot, &dir, snap, task, generation, limits).await;
     if result.is_err() {
         let _ = fs::remove_dir_all(&dir).await;
     }
@@ -220,33 +228,81 @@ async fn quiescent(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Credentials must never be persisted: anything redaction would change
-/// quarantines the workspace instead of being written to an artifact.
-/// Invalid UTF-8 is scanned lossily, never skipped: one latin-1 byte must not
-/// disable the scan of everything else in the buffer.
-fn clean_text(bytes: &[u8]) -> Result<()> {
-    let text = String::from_utf8_lossy(bytes);
-    if rookery_core::redact::redact(&text) != text {
-        return Err(dirty());
-    }
-    Ok(())
+/// The checkpoint inputs exceed a scan cap: fail closed, never skip.
+fn over_limit() -> RuntimeError {
+    RuntimeError::new(
+        Dirty,
+        "checkpoint scan limit exceeded (a file, diff or the committed history is larger than the per-file or total scan cap); nothing was skipped, the checkpoint is refused",
+    )
 }
 
-/// Scan a `--text` rendering of the staged and unstaged changes: the
+/// Bytes scanned so far against the caps (ADR 0018).
+struct Budget {
+    limits: CheckpointScanLimits,
+    used: u64,
+}
+
+impl Budget {
+    /// The largest next input that can still fit.
+    fn room(&self) -> u64 {
+        self.limits
+            .per_file_bytes
+            .min(self.limits.total_bytes.saturating_sub(self.used))
+    }
+    fn charge(&mut self, bytes: &[u8]) -> Result<()> {
+        let n = bytes.len() as u64;
+        if n > self.limits.per_file_bytes || self.used.saturating_add(n) > self.limits.total_bytes {
+            return Err(over_limit());
+        }
+        self.used += n;
+        Ok(())
+    }
+}
+
+/// Credentials must never be persisted (AGENTS.md). The gate is the
+/// high-confidence detector [`rookery_core::redact::contains_credential`],
+/// not the over-matching log redactor (ADR 0018, amending R17/R18): a hit
+/// quarantines the workspace instead of being written to an artifact.
+/// Invalid UTF-8 is scanned lossily, never skipped. Runs on the blocking
+/// pool: the inputs can be tens of MiB.
+async fn scan<T: AsRef<[u8]> + Send + 'static>(inputs: Vec<T>) -> Result<Vec<T>> {
+    let (found, inputs) = tokio::task::spawn_blocking(move || {
+        let found = inputs.iter().any(|b| {
+            rookery_core::redact::contains_credential(&String::from_utf8_lossy(b.as_ref()))
+        });
+        (found, inputs)
+    })
+    .await
+    .map_err(|_| RuntimeError::new(Io, "checkpoint scan failed"))?;
+    if found {
+        return Err(RuntimeError::new(
+            Dirty,
+            "secret-shaped content (a high-confidence credential pattern) in the work to checkpoint",
+        ));
+    }
+    Ok(inputs)
+}
+
+/// Render the staged and unstaged changes as `--text` for the scan: the
 /// persisted `--binary` patches show base85 for anything git (or a
 /// repository-controlled attribute) deems binary. The persisted patches are
 /// re-rendered afterwards so the scanned text describes the same state.
-async fn clean_patches(root: &Path, snap: &Snapshot) -> Result<()> {
-    clean_text(&snap.staged)?;
-    clean_text(&snap.unstaged)?;
-    clean_text(&git(root, &diff_args(true, &["--cached"])).await?)?;
-    clean_text(&git(root, &diff_args(true, &[])).await?)?;
-    if git(root, &diff_args(false, &["--cached"])).await? != snap.staged
-        || git(root, &diff_args(false, &[])).await? != snap.unstaged
+async fn text_patches(root: &Path, snap: &Snapshot, budget: &mut Budget) -> Result<Vec<Vec<u8>>> {
+    budget.charge(&snap.staged)?;
+    budget.charge(&snap.unstaged)?;
+    let mut out = Vec::new();
+    for extra in [&["--cached"][..], &[]] {
+        let text = git_capped(root, &diff_args(true, extra), budget.room(), over_limit).await?;
+        budget.charge(&text)?;
+        out.push(text);
+    }
+    let cap = budget.limits.per_file_bytes;
+    if git_capped(root, &diff_args(false, &["--cached"]), cap, over_limit).await? != snap.staged
+        || git_capped(root, &diff_args(false, &[]), cap, over_limit).await? != snap.unstaged
     {
         return Err(RuntimeError::new(Io, "checkout changed during checkpoint"));
     }
-    Ok(())
+    Ok(out)
 }
 
 async fn write_capture(
@@ -255,42 +311,50 @@ async fn write_capture(
     snap: Snapshot,
     task: TaskId,
     generation: u64,
+    limits: CheckpointScanLimits,
 ) -> Result<CheckpointManifest> {
     let w = &slot.workspace;
-    clean_patches(&w.root, &snap).await?;
+    let mut budget = Budget { limits, used: 0 };
+    let mut texts = text_patches(&w.root, &snap, &mut budget).await?;
     for e in &snap.untracked {
         if let Some(t) = &e.symlink_target {
-            clean_text(t.to_string_lossy().as_bytes())?;
+            let t = t.to_string_lossy().into_owned().into_bytes();
+            budget.charge(&t)?;
+            texts.push(t);
         }
     }
-    let blobs = dir.join("blobs");
-    private_dir(&blobs).await?;
-    let staged_patch = artifact(dir.join("staged.patch"), &snap.staged).await?;
-    let unstaged_patch = artifact(dir.join("unstaged.patch"), &snap.unstaged).await?;
+    // Untracked blobs, deduplicated by content; scanned before any write.
+    let mut blobs_in: Vec<(String, Vec<u8>)> = Vec::new();
     for entry in snap.untracked.iter().filter(|e| e.symlink_target.is_none()) {
-        let blob = blobs.join(&entry.sha256);
-        if fs::try_exists(&blob).await.map_err(io)? {
+        if blobs_in.iter().any(|(s, _)| *s == entry.sha256) {
             continue;
+        }
+        let meta = fs::symlink_metadata(w.root.join(&entry.path))
+            .await
+            .map_err(io)?;
+        if meta.len() > budget.room() {
+            return Err(over_limit());
         }
         // Re-hash: the file must not change between listing and copying.
         let bytes = fs::read(w.root.join(&entry.path)).await.map_err(io)?;
         if sha(&bytes) != entry.sha256 {
             return Err(RuntimeError::new(Io, "checkout changed during checkpoint"));
         }
-        clean_text(&bytes)?;
-        write_atomic(&blob, &bytes, 0o600).await?;
+        budget.charge(&bytes)?;
+        blobs_in.push((entry.sha256.clone(), bytes));
     }
     if snap.head != head(&w.root).await?.as_str() {
         return Err(RuntimeError::new(Io, "checkout changed during checkpoint"));
     }
-    // Commits made after base travel in a bundle so restore needs no access
-    // to the source object store (clone isolation, deleted branches, gc).
-    let commits = if snap.head != w.base_commit.as_str() {
+    let committed = snap.head != w.base_commit.as_str();
+    if committed {
         // The bundle persists every commit and blob in the range, so scan each
         // commit (merges included), not just the net diff: a credential added
-        // and removed in later commits is still in the bundle.
+        // and removed in later commits is still in the bundle. Deleted lines
+        // are omitted (`--irreversible-delete`): their content is either in
+        // base (never bundled) or was added, and scanned, in the range.
         let range = format!("{}..{}", w.base_commit.as_str(), snap.head);
-        let history = git(
+        let history = git_capped(
             &w.root,
             &[
                 "log",
@@ -299,6 +363,7 @@ async fn write_capture(
                 // `--text`, not `--binary`: a committed `-diff`/`binary`
                 // attribute would otherwise hide content as base85.
                 "--text",
+                "--irreversible-delete",
                 "--full-index",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -307,9 +372,26 @@ async fn write_capture(
                 "-m",
                 &range,
             ],
+            budget.room(),
+            over_limit,
         )
         .await?;
-        clean_text(&history)?;
+        budget.charge(&history)?;
+        texts.push(history);
+    }
+    scan(texts).await?;
+    let blobs_in = scan(blobs_in.into_iter().map(|(s, b)| Blob(s, b)).collect()).await?;
+
+    let blobs = dir.join("blobs");
+    private_dir(&blobs).await?;
+    let staged_patch = artifact(dir.join("staged.patch"), &snap.staged).await?;
+    let unstaged_patch = artifact(dir.join("unstaged.patch"), &snap.unstaged).await?;
+    for Blob(digest, bytes) in &blobs_in {
+        write_atomic(&blobs.join(digest), bytes, 0o600).await?;
+    }
+    // Commits made after base travel in a bundle so restore needs no access
+    // to the source object store (clone isolation, deleted branches, gc).
+    let commits = if committed {
         let tmp = dir.join(".commits.bundle.tmp");
         git(
             &w.root,
@@ -508,7 +590,7 @@ pub(super) async fn restore(slot: &Slot, state_root: &Path, m: &CheckpointManife
         }
     }
 
-    let got = snapshot(root).await?;
+    let got = snapshot(root, None).await?;
     if got.head != m.head
         || sha(&got.staged) != m.staged_patch.sha256
         || sha(&got.unstaged) != m.unstaged_patch.sha256
@@ -524,4 +606,12 @@ fn sorted<T: Clone, K: Ord>(items: &[T], key: impl Fn(&T) -> K) -> Vec<T> {
     let mut v = items.to_vec();
     v.sort_by_key(key);
     v
+}
+
+/// An untracked file's content and digest, scanned as its bytes.
+struct Blob(String, Vec<u8>);
+impl AsRef<[u8]> for Blob {
+    fn as_ref(&self) -> &[u8] {
+        &self.1
+    }
 }

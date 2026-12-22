@@ -173,6 +173,9 @@ pub(crate) struct LaunchRecovery {
     /// Handover text for a replacement lead (plan snapshot, unresolved
     /// decisions and the acknowledgement it must send).
     pub(crate) lead: Option<String>,
+    /// Continue on this existing workspace instead of provisioning one
+    /// (operator `--continue-in-place`, ADR 0018). Never with a manifest.
+    pub(crate) in_place: Option<Workspace>,
 }
 
 /// The code-review gate of a task: its current reviewer (`None` while a
@@ -2149,19 +2152,35 @@ impl Scheduler {
             None
         };
 
-        let workspace = self
-            .runtime
-            .provision(WorkspaceRequest {
-                run_id: run.id,
-                worker_id,
-                runtime: binding.runtime.clone(),
-                repository: repo_path,
-                base_commit,
-                branch,
-                isolation,
-                read_only: workspace_read_only,
-            })
-            .await?;
+        let in_place = recovery.as_ref().and_then(|r| r.in_place.clone());
+        let workspace = match in_place {
+            // Operator continue-in-place (ADR 0018): the original worktree,
+            // re-verified by the runtime, with no checkpoint restored.
+            Some(ws) => {
+                if ws.run_id != run.id || ws.runtime != binding.runtime || ws.read_only {
+                    return Err(ServerError::conflict(
+                        "the worktree to continue in place does not fit the route's runtime",
+                    ));
+                }
+                self.runtime
+                    .adopt_workspace(&ws, &repo_path, worker_id)
+                    .await?
+            }
+            None => {
+                self.runtime
+                    .provision(WorkspaceRequest {
+                        run_id: run.id,
+                        worker_id,
+                        runtime: binding.runtime.clone(),
+                        repository: repo_path,
+                        base_commit,
+                        branch,
+                        isolation,
+                        read_only: workspace_read_only,
+                    })
+                    .await?
+            }
+        };
         if let Some(manifest) = &restore_manifest {
             // restore_checkpoint verifies every artifact and the resulting tree;
             // after any error the target is undefined and is discarded.
@@ -2174,12 +2193,13 @@ impl Scheduler {
             }
         }
         self.store.upsert_workspace(&workspace).await?;
-        self.run_workspaces
-            .lock()
-            .await
-            .entry(run.id)
-            .or_default()
-            .push(workspace.clone());
+        {
+            let mut all = self.run_workspaces.lock().await;
+            let list = all.entry(run.id).or_default();
+            if !list.iter().any(|w| w.id == workspace.id) {
+                list.push(workspace.clone());
+            }
+        }
 
         // Provision short-lived worker credential inside workspace.config_dir.
         let cred_host_path = workspace.config_dir.join("mcp.cap");

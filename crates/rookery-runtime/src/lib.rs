@@ -27,6 +27,33 @@ use tokio::{
 };
 
 use RuntimeErrorKind::*;
+
+/// Default cap on the bytes of one scanned checkpoint input (a file, a
+/// rendered diff or the committed history): 16 MiB.
+pub const DEFAULT_CHECKPOINT_SCAN_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Default cap on all bytes one checkpoint capture scans: 64 MiB.
+pub const DEFAULT_CHECKPOINT_SCAN_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Byte caps of the checkpoint credential scan (ADR 0018). A capture whose
+/// inputs exceed either cap fails closed (`Dirty`, "scan limit"); nothing is
+/// ever skipped unscanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointScanLimits {
+    /// Largest single scanned input.
+    pub per_file_bytes: u64,
+    /// Largest total of scanned inputs.
+    pub total_bytes: u64,
+}
+
+impl Default for CheckpointScanLimits {
+    fn default() -> Self {
+        Self {
+            per_file_bytes: DEFAULT_CHECKPOINT_SCAN_FILE_BYTES,
+            total_bytes: DEFAULT_CHECKPOINT_SCAN_TOTAL_BYTES,
+        }
+    }
+}
+
 type Result<T> = std::result::Result<T, RuntimeError>;
 fn io(_: std::io::Error) -> RuntimeError {
     RuntimeError::new(Io, "runtime I/O failed")
@@ -76,6 +103,7 @@ pub struct Manager {
     configs: BTreeMap<RuntimeLabel, RuntimeConfig>,
     slots: RwLock<HashMap<WorkspaceId, Arc<Mutex<Slot>>>>,
     processes: RwLock<HashMap<ProcessId, Arc<Mutex<process::Tracked>>>>,
+    scan_limits: CheckpointScanLimits,
 }
 
 impl Manager {
@@ -90,7 +118,13 @@ impl Manager {
             configs,
             slots: Default::default(),
             processes: Default::default(),
+            scan_limits: CheckpointScanLimits::default(),
         })
+    }
+    /// Use these checkpoint scan caps instead of the defaults.
+    pub fn with_checkpoint_scan_limits(mut self, limits: CheckpointScanLimits) -> Self {
+        self.scan_limits = limits;
+        self
     }
     /// Attach only a named, operator-managed OCI network. Engine modes and
     /// colon/comma options cannot be expressed as a prefixed RuntimeLabel.
@@ -258,7 +292,7 @@ impl RuntimeManager for Manager {
         let slot = self.slot(w).await?;
         self.idle(&slot).await?;
         #[cfg(unix)]
-        return checkpoint::capture(&slot, &self.root, task, generation).await;
+        return checkpoint::capture(&slot, &self.root, task, generation, self.scan_limits).await;
         #[cfg(not(unix))]
         {
             let _ = (task, generation);
@@ -275,6 +309,43 @@ impl RuntimeManager for Manager {
             let _ = m;
             Err(RuntimeError::new(Unsupported, "checkpoint unsupported"))
         }
+    }
+    async fn adopt_workspace(
+        &self,
+        w: &Workspace,
+        repository: &Path,
+        worker: rookery_core::ids::WorkerId,
+    ) -> Result<Workspace> {
+        let existing = self.slots.read().await.get(&w.id).cloned();
+        if let Some(slot) = existing {
+            let mut slot = slot.lock().await;
+            slot.validate(w).await?;
+            self.idle(&slot).await?;
+            if fs::canonicalize(repository).await.map_err(io)? != slot.repository {
+                return Err(isolation());
+            }
+            git::verify(&slot).await?;
+            slot.workspace.worker_id = worker;
+            return Ok(slot.workspace.clone());
+        }
+        // After a restart only a native worktree is re-verified from disk:
+        // its `.git` file and common directory tie it to `repository`.
+        let cfg = self.configs.get(&w.runtime).ok_or_else(isolation)?;
+        if cfg.kind != RuntimeKind::Native || w.kind != RuntimeKind::Native || w.read_only {
+            return Err(RuntimeError::new(
+                Unsupported,
+                "only a native worktree can be continued in place after a restart",
+            ));
+        }
+        let mut slot = git::adopt(&self.root, w, repository).await?;
+        slot.workspace.worker_id = worker;
+        let adopted = slot.workspace.clone();
+        let mut slots = self.slots.write().await;
+        if slots.contains_key(&w.id) {
+            return Err(isolation());
+        }
+        slots.insert(w.id, Arc::new(Mutex::new(slot)));
+        Ok(adopted)
     }
     async fn cleanup(&self, w: &Workspace, mode: CleanupMode) -> Result<CleanupReport> {
         let mut slot = self.slot(w).await?;

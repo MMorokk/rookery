@@ -10598,3 +10598,212 @@ async fn all_events(state: &DaemonState, run: RunId) -> Vec<String> {
         .map(|e| format!("{:?}", e.kind))
         .collect()
 }
+
+// ---- final review C1: the checkpoint credential gate (ADR 0018) --------------
+
+mod c1_checkpoint_gate {
+    use super::operator_surfaces::op;
+    use super::*;
+    use axum::http::StatusCode;
+
+    const ORDINARY: &str = "max_tokens: 1024,\nlet token = parse(x);\npassword_hash: String,\n";
+    const REAL_SHAPED: &str = "token sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUV\n";
+
+    fn git_in(root: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+
+    fn resume_uri(run: RunId, task: TaskId) -> String {
+        format!("/v1/runs/{run}/tasks/{task}/recovery/resume")
+    }
+
+    /// A checkpoint stop whose work is a real-shaped key: quarantined.
+    async fn quarantined() -> (Harness, RunId, TaskId, Worker) {
+        let h = Harness::start(Setup::new(
+            vec![claude("a", "acct-a", 1, "progress-hold")],
+            None,
+        ))
+        .await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        let old = leave_work(&h.state, run, &ids, |_| REAL_SHAPED.to_owned()).await;
+        h.set_mode("a", "ok");
+        h.state
+            .scheduler
+            .stop_run(run, StopMode::Checkpoint)
+            .await
+            .unwrap();
+        let rec = h.recovery(ids[0]).await.expect("a recovery record");
+        assert!(
+            matches!(&rec.state, RecoveryState::NeedsReview { reason }
+                if reason.contains("secret-shaped") && reason.contains("--continue-in-place")),
+            "{rec:?}"
+        );
+        assert!(rec.checkpoint.is_none());
+        (h, run, ids[0], old.into_iter().next().unwrap())
+    }
+
+    /// The default graceful stop: a diff, a commit (content and message)
+    /// and an untracked file full of identifiers the log redactor matches
+    /// are checkpointed, not quarantined, and the run resumes and completes.
+    #[tokio::test]
+    async fn ordinary_identifiers_checkpoint_and_resume() {
+        let h = Harness::start(Setup::new(
+            vec![claude("a", "acct-a", 1, "progress-hold")],
+            None,
+        ))
+        .await;
+        let (run, ids) = h.run_tasks(&["implement the change"], false).await;
+        let old = leave_work(&h.state, run, &ids, |_| ORDINARY.to_owned()).await;
+        let root = workspace_root(&h.state, &old[0]).await;
+        std::fs::write(root.join("model.rs"), ORDINARY).unwrap();
+        git_in(&root, &["add", "model.rs"]);
+        git_in(
+            &root,
+            &[
+                "commit",
+                "-m",
+                "let token = parse(x);\n\nmax_tokens: 1024, password_hash: String,",
+            ],
+        );
+        let money = format!("def format_cents(v):\n    return ''\n{ORDINARY}");
+        std::fs::write(root.join("money.py"), &money).unwrap();
+        h.set_mode("a", "ok");
+        h.state
+            .scheduler
+            .stop_run(run, StopMode::Checkpoint)
+            .await
+            .unwrap();
+        let rec = h.recovery(ids[0]).await.expect("a recovery record");
+        assert_eq!(rec.state, RecoveryState::Checkpointed, "{rec:?}");
+        assert!(rec.checkpoint.is_some());
+
+        h.state.scheduler.resume_run(run).await.unwrap();
+        h.wait_run(run, RunState::Completed).await;
+        assert_eq!(h.task(ids[0]).await.state, TaskState::Complete);
+        let workers = task_workers(&h.state, run, ids[0]).await;
+        assert_eq!(workers.len(), 2, "exactly one continuation");
+        let cont = workspace_root(&h.state, &workers[1]).await;
+        assert_ne!(cont, root);
+        assert_eq!(
+            std::fs::read_to_string(cont.join("work.txt")).unwrap(),
+            ORDINARY
+        );
+        assert_eq!(
+            std::fs::read_to_string(cont.join("model.rs")).unwrap(),
+            ORDINARY
+        );
+        assert_eq!(
+            std::fs::read_to_string(cont.join("money.py")).unwrap(),
+            money
+        );
+    }
+
+    /// A true positive keeps its quarantine; the operator, having reviewed
+    /// it, continues on the original worktree after a daemon restart: a new
+    /// generation, the same workspace, nothing captured.
+    #[tokio::test]
+    async fn continue_in_place_after_a_restart() {
+        let (h, run, task, old) = quarantined().await;
+        let parked = h.recovery(task).await.unwrap();
+        let (dir, state) = kill_and_reopen(h, None).await;
+        state.scheduler.resume_run(run).await.unwrap();
+        let (status, body) = op(
+            &state,
+            "POST",
+            &resume_uri(run, task),
+            Some(json!({"continue_in_place": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["outcome"]["kind"], "resumed", "{body}");
+        wait_run_state(&state, run, RunState::Completed).await;
+        let rec = state.store.get_recovery(task).await.unwrap().unwrap();
+        assert_eq!(rec.generation, parked.generation + 1, "a new fence");
+        assert!(rec.checkpoint.is_none(), "nothing captured");
+        let workers = task_workers(&state, run, task).await;
+        assert_eq!(workers.len(), 2, "exactly one continuation");
+        assert_eq!(workers[1].workspace, old.workspace, "the same worktree");
+        assert_eq!(workers[1].route, Some(route_id("a")));
+        let root = workspace_root(&state, &old).await;
+        assert_eq!(
+            std::fs::read_to_string(root.join("work.txt")).unwrap(),
+            REAL_SHAPED
+        );
+        // Nothing of the key reached a checkpoint artifact.
+        let cp = dir.path().join("state");
+        let mut stack = vec![cp];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if p.file_name().is_some_and(|n| n == "repo") {
+                        continue;
+                    }
+                    stack.push(p);
+                } else if p.to_string_lossy().contains("checkpoints") {
+                    let bytes = std::fs::read(&p).unwrap_or_default();
+                    assert!(!String::from_utf8_lossy(&bytes).contains("ABCDEFGHIJKLMNOPQRSTUV"));
+                }
+            }
+        }
+        assert_eq!(
+            state.store.get_task(task).await.unwrap().state,
+            TaskState::Complete
+        );
+    }
+
+    /// The other exit: relaunch fresh from the base; the parked worktree
+    /// stays on disk, untouched. The two exits exclude each other, and
+    /// neither applies to a recovery that is not quarantined.
+    #[tokio::test]
+    async fn discard_work_relaunches_fresh_from_the_base() {
+        let (h, run, task, old) = quarantined().await;
+        h.state.scheduler.resume_run(run).await.unwrap();
+        let (status, body) = op(
+            &h.state,
+            "POST",
+            &resume_uri(run, task),
+            Some(json!({"continue_in_place": true, "discard_work": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) = op(
+            &h.state,
+            "POST",
+            &resume_uri(run, task),
+            Some(json!({"discard_work": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        h.wait_run(run, RunState::Completed).await;
+        let workers = task_workers(&h.state, run, task).await;
+        assert_eq!(workers.len(), 2, "exactly one continuation");
+        assert_ne!(workers[1].workspace, old.workspace);
+        let fresh = workspace_root(&h.state, &workers[1]).await;
+        assert!(
+            !fresh.join("work.txt").exists(),
+            "the parked work is not carried"
+        );
+        let parked = workspace_root(&h.state, &old).await;
+        assert_eq!(
+            std::fs::read_to_string(parked.join("work.txt")).unwrap(),
+            REAL_SHAPED
+        );
+        assert!(h.recovery(task).await.unwrap().handoff_note.is_none());
+        // Done now: an exit flag on a closed recovery is refused.
+        let (status, _) = op(
+            &h.state,
+            "POST",
+            &resume_uri(run, task),
+            Some(json!({"discard_work": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+}
