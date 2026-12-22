@@ -17,7 +17,7 @@ use rookery_core::{
     api::operator::{
         ApprovalDecision, OperatorMessageRequest, ResolveApprovalRequest, RunControlResponse,
     },
-    ids::{ApprovalId, RunId, WorkerId},
+    ids::{ApprovalId, RunId, TaskId, WorkerId},
 };
 
 /// Sanitized, display-ready state returned by the authenticated operator API.
@@ -34,6 +34,13 @@ pub struct DashboardSnapshot {
     pub events: Vec<String>,
     pub paused: bool,
     pub run_state: String,
+    /// Run health summary (healthy | degraded | blocked-on-dependencies |
+    /// waiting-user | completed).
+    pub health: String,
+    /// Open recoveries, read-only (one action: resume a capacity wait).
+    pub recoveries: Vec<RecoveryRow>,
+    /// Route health and pools, read-only.
+    pub routes: Vec<String>,
 }
 #[derive(Clone, Debug)]
 pub struct WorkerRow {
@@ -47,6 +54,13 @@ pub struct TaskRow {
     pub name: String,
     pub state: String,
     pub route_reason: String,
+}
+#[derive(Clone, Debug)]
+pub struct RecoveryRow {
+    pub task_id: TaskId,
+    pub line: String,
+    /// A capacity wait: the only recovery the dashboard resumes.
+    pub capacity: bool,
 }
 #[derive(Clone, Debug)]
 pub struct ApprovalRow {
@@ -72,6 +86,8 @@ pub trait OperatorClient: Send + Sync {
         id: ApprovalId,
         request: ResolveApprovalRequest,
     ) -> Result<(), String>;
+    /// Resume a capacity-blocked recovery now (the daemon re-evaluates it).
+    async fn resume_recovery(&self, run: RunId, task: TaskId) -> Result<String, String>;
 }
 
 /// Dashboard state bound to one run. All controls call the operator API.
@@ -130,6 +146,59 @@ impl<C: OperatorClient> Dashboard<C> {
             .await
             .err();
     }
+    /// Resume the first capacity-blocked recovery (explicit key press only).
+    /// Parked recoveries (deadline, review) are resumed with the CLI, which
+    /// carries the revalidation options; pools are never changed here.
+    pub async fn resume_capacity(&mut self) {
+        let Some(row) = self.snapshot.recoveries.iter().find(|r| r.capacity) else {
+            self.notice = Some("No capacity-blocked recovery to resume".into());
+            return;
+        };
+        match self.client.resume_recovery(self.run, row.task_id).await {
+            Ok(message) => {
+                self.refresh().await;
+                self.notice = Some(message);
+            }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+}
+
+/// A time with how it is known ("estimated" when predicted, "unknown"
+/// without one).
+pub fn wake_text(
+    at: Option<rookery_core::timestamp::Timestamp>,
+    label: rookery_core::api::operator::ResetLabel,
+) -> String {
+    use rookery_core::api::operator::ResetLabel;
+    match (at, label) {
+        (Some(t), ResetLabel::Unknown) => format!("unknown (next check {})", t.to_rfc3339()),
+        (Some(t), l) => format!("{} ({})", t.to_rfc3339(), l.as_str()),
+        (None, _) => "unknown".into(),
+    }
+}
+
+/// One display line for an open recovery.
+pub fn recovery_row(r: &rookery_core::api::operator::RecoveryView) -> RecoveryRow {
+    use rookery_core::resilience::{RecoveryState, RecoveryWait};
+    let (state, capacity) = match &r.state {
+        RecoveryState::Waiting { reason, .. } => (
+            format!("waiting ({reason:?})"),
+            *reason == RecoveryWait::Capacity,
+        ),
+        RecoveryState::NeedsReview { .. } => ("needs review".into(), false),
+        s => (format!("{s:?}"), false),
+    };
+    RecoveryRow {
+        task_id: r.task_id,
+        line: format!(
+            "{} · {state} · {} · wakes {}",
+            r.title,
+            r.blocked_reason.as_deref().unwrap_or("-"),
+            wake_text(r.wake_at, r.wake)
+        ),
+        capacity,
+    }
 }
 
 pub fn render(frame: &mut Frame<'_>, data: &DashboardSnapshot) {
@@ -139,11 +208,13 @@ fn render_area(frame: &mut Frame<'_>, data: &DashboardSnapshot, area: ratatui::l
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5),
+            Constraint::Length(6),
             Constraint::Min(8),
+            Constraint::Length(7),
             Constraint::Length(7),
         ])
         .split(area);
+    render_recovery(frame, data, rows[2]);
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
@@ -169,6 +240,14 @@ fn render_area(frame: &mut Frame<'_>, data: &DashboardSnapshot, area: ratatui::l
             ]),
             Line::from(format!("Goal: {}", safe(&data.goal))),
             Line::from(format!("Plan: {}", safe(&data.plan_state))),
+            Line::from(format!(
+                "Health: {}",
+                if data.health.is_empty() {
+                    "unknown"
+                } else {
+                    data.health.as_str()
+                }
+            )),
         ])
         .block(Block::default().borders(Borders::ALL).title("Run")),
         rows[0],
@@ -257,9 +336,38 @@ fn render_area(frame: &mut Frame<'_>, data: &DashboardSnapshot, area: ratatui::l
                 .borders(Borders::ALL)
                 .title("Recent events and messages"),
         ),
-        rows[2],
+        rows[3],
     );
 }
+/// Open recoveries, route health and pools: read-only (the only action is
+/// `r`, resuming a capacity wait).
+fn render_recovery(frame: &mut Frame<'_>, data: &DashboardSnapshot, area: ratatui::layout::Rect) {
+    let mut lines = data
+        .recoveries
+        .iter()
+        .map(|r| {
+            Line::from(format!(
+                "Recovery · {}{}",
+                safe(&r.line),
+                if r.capacity { " [r resumes]" } else { "" }
+            ))
+        })
+        .collect::<Vec<_>>();
+    lines.extend(
+        data.routes
+            .iter()
+            .map(|s| Line::from(format!("Route · {}", safe(s)))),
+    );
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Recovery / route health / pools (read-only)"),
+        ),
+        area,
+    );
+}
+
 fn safe(s: &str) -> String {
     rookery_core::redact::redact(s)
         .chars()
@@ -306,6 +414,9 @@ mod tests {
             events: vec!["connected".into()],
             paused: false,
             run_state: "Running".into(),
+            health: "degraded".into(),
+            recoveries: vec![],
+            routes: vec![],
         };
         t.draw(|f| render(f, &d)).unwrap();
         let b = t.backend();
@@ -319,5 +430,152 @@ mod tests {
         assert!(text.contains("reviewer"));
         assert!(text.contains("inspect"));
         assert!(!text.contains("secret-canary-123"));
+    }
+
+    fn view(
+        state: rookery_core::resilience::RecoveryState,
+    ) -> rookery_core::api::operator::RecoveryView {
+        use rookery_core::api::operator::{RecoveryView, ResetLabel};
+        RecoveryView {
+            task_id: TaskId::new(),
+            title: "implement the change".into(),
+            task_state: rookery_core::domain::task::TaskState::Waiting(
+                rookery_core::domain::task::WaitReason::Quota,
+            ),
+            generation: 2,
+            state,
+            from_route: rookery_core::ids::RouteId::new("claude-a").unwrap(),
+            to_route: None,
+            tier: rookery_core::resilience::SwitchTier::Provider,
+            incident: rookery_core::traits::adapter::FailureClass::QuotaExhausted,
+            evidence: "quota exhausted".into(),
+            wake_at: None,
+            wake: ResetLabel::Unknown,
+            blocked_reason: Some("no capacity: every qualified route is exhausted".into()),
+            resumable: true,
+        }
+    }
+
+    #[test]
+    fn recovery_panel_shows_blocked_reason_and_wake_time() {
+        use rookery_core::api::operator::ResetLabel;
+        use rookery_core::resilience::{RecoveryState, RecoveryWait};
+        let at = rookery_core::timestamp::Timestamp::from_unix_millis(1_766_000_000_000).unwrap();
+        let mut capacity = view(RecoveryState::Waiting {
+            wake_at: Some(at),
+            reason: RecoveryWait::Capacity,
+        });
+        capacity.wake_at = Some(at);
+        capacity.wake = ResetLabel::Estimated;
+        let mut deadline = view(RecoveryState::Waiting {
+            wake_at: None,
+            reason: RecoveryWait::Deadline,
+        });
+        deadline.blocked_reason = Some("run deadline passed".into());
+        let rows = vec![recovery_row(&capacity), recovery_row(&deadline)];
+        assert!(rows[0].capacity);
+        assert!(
+            !rows[1].capacity,
+            "a parked recovery is resumed with the CLI"
+        );
+        assert!(rows[0]
+            .line
+            .contains(&format!("{} (estimated)", at.to_rfc3339())));
+        assert!(rows[1].line.ends_with("wakes unknown"), "{}", rows[1].line);
+
+        let mut t = Terminal::new(TestBackend::new(200, 40)).unwrap();
+        let d = DashboardSnapshot {
+            health: "waiting-user".into(),
+            recoveries: rows,
+            routes: vec![
+                "claude-a Exhausted reset unknown cap 50.0% (unenforced: usage unknown)".into(),
+            ],
+            run_state: "Running".into(),
+            ..Default::default()
+        };
+        t.draw(|f| render(f, &d)).unwrap();
+        let text = t
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(text.contains("Health: waiting-user"));
+        assert!(text.contains("no capacity: every qualified"));
+        assert!(text.contains("[r resumes]"));
+        assert!(text.contains("unenforced"));
+    }
+
+    struct Fake {
+        resumed: std::sync::Mutex<Vec<TaskId>>,
+    }
+
+    #[async_trait]
+    impl OperatorClient for Fake {
+        async fn refresh(&self, _run: RunId) -> Result<DashboardSnapshot, String> {
+            Err("offline".into())
+        }
+        async fn send_message(
+            &self,
+            _run: RunId,
+            _agent: WorkerId,
+            _request: OperatorMessageRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn pause(&self, _run: RunId) -> Result<RunControlResponse, String> {
+            Err("no".into())
+        }
+        async fn resume(&self, _run: RunId) -> Result<RunControlResponse, String> {
+            Err("no".into())
+        }
+        async fn resolve_approval(
+            &self,
+            _id: ApprovalId,
+            _request: ResolveApprovalRequest,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn resume_recovery(&self, _run: RunId, task: TaskId) -> Result<String, String> {
+            self.resumed.lock().unwrap().push(task);
+            Ok("waiting: capacity".into())
+        }
+    }
+
+    #[test]
+    fn resume_key_only_resumes_a_capacity_wait() {
+        use rookery_core::resilience::{RecoveryState, RecoveryWait};
+        let fake = Fake {
+            resumed: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut d = Dashboard::new(fake, RunId::new());
+        let parked = recovery_row(&view(RecoveryState::NeedsReview {
+            reason: "deadline".into(),
+        }));
+        d.snapshot.recoveries = vec![parked];
+        futures_lite(d.resume_capacity());
+        assert!(d.client.resumed.lock().unwrap().is_empty());
+        assert!(d.notice.as_deref().unwrap().contains("No capacity-blocked"));
+        let capacity = recovery_row(&view(RecoveryState::Waiting {
+            wake_at: None,
+            reason: RecoveryWait::Capacity,
+        }));
+        let id = capacity.task_id;
+        d.snapshot.recoveries.push(capacity);
+        futures_lite(d.resume_capacity());
+        assert_eq!(*d.client.resumed.lock().unwrap(), vec![id]);
+    }
+
+    /// Poll a future to completion on this thread (the fake never pends).
+    fn futures_lite<F: std::future::Future>(f: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut f = std::pin::pin!(f);
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+        }
     }
 }

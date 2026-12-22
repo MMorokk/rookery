@@ -668,3 +668,77 @@ repeated call as run. Task 12 wraps `record_baseline` in
 
 See `docs/contracts/account-proxy.md`. Every harness is `Unverified` (live
 gate unverified), so tier 1 is inactive and pooled work uses tier 2/3.
+`rookery routes health` and `rookery pools show` print each harness's
+compatibility state with its reason.
+
+## Operator surfaces (Task 12)
+
+Endpoints and CLI commands are listed in `docs/contracts/operator-api.md`.
+Only the operator API reaches these paths; agent or peer text never does.
+
+**Reset and wake labels.** `ResetLabel::{Provider, Estimated, Unknown}`. A
+provider-reported time is `provider`; a time the daemon computed (backoff,
+cooldown floor) is `estimated`; no time is `unknown`. An exhausted bucket
+with no reported reset is `unknown` even though it carries the daemon's next
+capacity check as `until` (shown as "unknown (next capacity check T)").
+
+**Run summary** (`RunHealthSummary`), first match wins: terminal run →
+`completed`; operator needed (review wait, pending approval, paused or
+interrupted run, parked recovery, task waiting for clarification or
+approval) → `waiting-user`; nothing running or assigned but something waiting
+→ `blocked-on-dependencies`; an open recovery or any failover →
+`degraded`; otherwise `healthy`.
+
+**`recovery resume`** (`Driver::operator_resume`). A capacity wait is
+re-evaluated now (`Driver::resume`). `Waiting{Deadline}` and `NeedsReview`
+are revalidated, in order: the run is active (resume it first); the deadline
+— `created_at + max_minutes + Run.deadline_extension_minutes` — has not
+passed (`--extend-minutes` adds to the persisted extension, at most 30 days
+in total); the task's role is still authorized by the current policy; no
+writer of the task is live or has a process not confirmed gone; the
+checkpoint manifest matches its digest and its artifacts exist (re-enter at
+`Checkpointed`), or without a checkpoint the old worktree exists and is
+captured again (re-enter at `Draining`). Every Held reservation of the task
+is released (the stale intent is retired) and `begin_recovery` bumps the
+generation, so a committed dispatch intent of the parked generation is never
+replayed; the routing (caps, cooldowns, data policy, failover limits) runs
+again from scratch. A parked lead record is a lead replacement. A task
+pending review with no recovery record and no live reviewer (a closed merge
+gate) gets an operator reviewer replacement. Any failed check is a 409 with
+the reason and changes nothing.
+
+**Operator replacement.** Lead: compare-and-set on the coordinator
+generation the operator saw, then the same replacement as RF-02, run in the
+background (it waits for the new lead's acknowledgement). Code reviewer: the
+submitted commit only; the review gate is claimed at a new epoch (a
+concurrent replacement is a 409); the old reviewer's route, every reviewer
+of that submission that failed and a deferred replacement's exclusions are
+excluded, and the authors are excluded by the independent-reviewer rule.
+Plan reviewer: the current revision only.
+
+**Criteria (ruling R36).** `CriterionStatus::Waived` (serialized `waived`)
+counts as met; its evidence is `waived by operator: <reason>` (redacted, one
+line, at most 500 bytes) and `criteria::status_label` shows it as "waived by
+operator", never "passed". A new commit or environment returns it to
+pending like any result; a later approving review may pass a waived review
+criterion. `criteria recheck` executes nothing (no daemon check runner; plan
+check commands are untrusted; live gate unverified): it completes a task
+only when every criterion is met and the task is pending review with an
+approving review of its submitted commit, or was parked by the turn-end
+completion check (its latest move into `Waiting(Clarification)` carries
+that check's reason). A task parked for another reason (a failure, a
+recovery needing review) is never completed by a recheck. `task resume`
+queues a task waiting for clarification for another turn (409 while a
+recovery is open: use `recovery resume`), and on a task pending review
+rechecks it and dispatches a reviewer if none ran.
+
+**Simulation.** `POST /v1/recovery/simulate` exhausts each candidate route
+of the team's default role in turn (a synthetic `CooldownRecord` added to a
+copy of the live cooldowns) and asks the failover router for the
+replacement; `quota-and-budget` also marks the budget overrun. Nothing is
+launched, recorded or reserved (`adapter_launches: 0`). The quality
+baseline runs in the CLI.
+
+**Dashboards.** The web dashboard (`RecoveryView`) and the TUI show the same
+data read-only; the one action is resuming a capacity-blocked recovery.
+Pools have no write endpoint, so no UI can change one.

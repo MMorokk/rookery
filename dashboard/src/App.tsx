@@ -22,13 +22,14 @@ import { DiagnosticsView } from "./components/DiagnosticsView";
 import { EventsView } from "./components/EventsView";
 import { InventoryView } from "./components/InventoryView";
 import { PlanViewPanel } from "./components/PlanView";
+import { RecoveryView } from "./components/RecoveryView";
 import { RoutingView } from "./components/RoutingView";
 import { RunsView } from "./components/RunsView";
 import { SafeText } from "./components/SafeText";
 import { StatusBadge } from "./components/StatusBadge";
 
 export type DashboardTab =
-  "runs" | "plan" | "approvals" | "routing" | "inventory" | "events" | "diagnostics";
+  "runs" | "plan" | "approvals" | "routing" | "recovery" | "inventory" | "events" | "diagnostics";
 
 const MAX_EVENTS = 500;
 
@@ -358,6 +359,7 @@ export function App({ fetchImpl, disableSse = false }: AppProps) {
     { id: "plan", label: "Plan & Debate" },
     { id: "approvals", label: "Approvals", badge: pendingApprovalsCount },
     { id: "routing", label: "Routing & Budget" },
+    { id: "recovery", label: "Recovery & Health" },
     { id: "inventory", label: "Inventory" },
     { id: "events", label: "Messages & Events" },
     { id: "diagnostics", label: "Diagnostics" },
@@ -517,6 +519,8 @@ export function App({ fetchImpl, disableSse = false }: AppProps) {
               onSelectTask={setSelectedTaskId}
             />
           )}
+
+          {activeTab === "recovery" && <RecoveryView client={client} runId={selectedRunId} />}
 
           {activeTab === "inventory" && (
             <InventoryView
