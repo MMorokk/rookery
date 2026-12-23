@@ -2,6 +2,8 @@
 
 Rookery is a Rust daemon and CLI for coordinating coding agents in separate Git workspaces. This development build targets Linux. Provider logins, inference servers and isolated runtimes are provisioned separately.
 
+**New here? Read the [user guides](docs/guides/README.md)**: getting started, configuration, running work, resilience and troubleshooting.
+
 ## Try it without provider credentials
 
 Run these commands from the repository root in the Nix development shell. The first builds the dashboard and binary. The second runs a disposable Git fixture through the daemon with a fake provider.
